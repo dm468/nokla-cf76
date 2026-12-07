@@ -22,6 +22,7 @@
 #include "timers.h"
 #include "hwlink.h"
 #include "mem.h"
+#include "fb.h"
 
 int btuart_link_state(void);      /* dev/btuart.c: 0 off, 1 on, 2 ACL link up */
 
@@ -352,23 +353,26 @@ static void draw(const sublcd_info_t *in)
     s.draws++;
 }
 
-static uint64_t lit_since;           /* host_now_ns() of the last switch-on */
 
 static void set_lit(int on, const char *why)
 {
     if (on == s.lit || (on && s.exiting)) return;
     uint64_t t0 = host_now_ns();
     if (on) {
+        /* the main panel (fb0) must be off before the outer one powers up: fb.h fb_outer_begin (shared SPI + switch) */
+        fb_outer_begin(1);
         if (s.blanked) { int r = ioctl(s.fd, FBIOBLANK, FB_BLANK_UNBLANK); if (r) LOGW("sublcd", "unblank: %s", strerror(errno)); s.blanked = 0; }
         sublcd_info_t in;
         gather(&in);
         draw(&in);
+        fb_outer_end(1);
         bl_write(s.bl_on);
         s.wakes++;
-        lit_since = host_now_ns();
     } else {
         bl_write(0);
+        fb_outer_begin(0);
         if (!s.blanked) { int r = ioctl(s.fd, FBIOBLANK, FB_BLANK_POWERDOWN); if (r) LOGW("sublcd", "blank: %s", strerror(errno)); s.blanked = 1; }
+        fb_outer_end(0);
     }
     s.lit = on;
     LOGI("sublcd", "outer screen %s (%s, %.0f ms)", on ? "on" : "off", why, (host_now_ns() - t0) / 1e6);
@@ -377,7 +381,7 @@ static void set_lit(int on, const char *why)
 static void *sublcd_thread(void *arg)
 {
     (void)arg;
-    uint64_t off_at = 0, drawn_at = 0;
+    uint64_t off_at = 0;
     int closed = hwlink_slider_closed(), chg = charger_online();
     s.flip_closed = closed;
     if (closed) { set_lit(1, "flip closed at start"); off_at = host_now_ns() + (uint64_t)s.on_s * 1000000000ull; }
@@ -387,7 +391,6 @@ static void *sublcd_thread(void *arg)
         if (s.lit) {                               /* until the off time, at most to the next minute / 1 s checks */
             int64_t ms = (int64_t)(off_at - now) / 1000000 + 1;
             to = ms < 1000 ? (int)(ms < 1 ? 1 : ms) : 1000;
-            if (now - lit_since < 2000000000ull && to > 200) to = 200;   /* right after switching on: see below */
         } else if (closed) to = 1000;              /* closed and dark: charger plug check */
         else to = 2000;                            /* open: only re-check the slider pin (no evdev = no events) */
         struct pollfd p = { s.wake[0], POLLIN, 0 };
@@ -420,15 +423,11 @@ static void *sublcd_thread(void *arg)
         }
         if (s.lit && now >= off_at) { set_lit(0, "timeout"); continue; }
         if (s.lit) {
-            /* fb.c closes fb0 when the flip closes (main panel off, ~150-300 ms after our switch-on): that resets the
-             * shared mdss SPI path and the outer panel then shows a plain beige field until the next PAN.  So redraw
-             * every 200 ms during the first 2 s after switching on, and at least once a second after that. */
+            /* (the "beige outer screen" was the main panel's power-off running into our switch-on: fixed by the
+             * order in fb_outer_begin, a redraw cannot wake a panel that got the sleep-in command) */
             sublcd_info_t in;
             gather(&in);
-            if (memcmp(&in, &s.shown, sizeof in) || now - lit_since < 2000000000ull || now - drawn_at >= 1000000000ull) {
-                draw(&in);    /* minute, battery, charger, BT, or a refresh */
-                drawn_at = now;
-            }
+            if (memcmp(&in, &s.shown, sizeof in)) draw(&in);    /* minute, battery, charger, BT */
         }
     }
     return NULL;

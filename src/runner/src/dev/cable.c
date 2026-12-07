@@ -11,7 +11,12 @@
  *   up to 300 ms for the firmware to switch the detector off, then are dropped.
  *   DMA (DMAE) is not modelled (the EL71 AT/OBEX driver uses PIO; a DMAE write is logged).
  * Host side: env EL71_CABLE=PORT (or HOST:PORT; default host 127.0.0.1) -> thread "cable" listens there, one client at
- * a time ("cable plugged" while connected).  Without EL71_CABLE the model behaves like the old stub (TX logged,
+ * a time ("cable plugged" while connected).
+ * Cable detect: the firmware sees the DCA-510 data cable through the slot lines AC_RX/AC_RTS (GPIO inputs, 1 = cable).
+ *   An attached accessory makes it lock the vibra (A0544C30 "Vibra locked"; the user saw "DCA" in his status all the time
+ *   because the pins were fixed at 1 as on the emu board).  Now both are 1 only while a client is connected
+ *   (EL71_CABLE_PLUG=auto, default) or never (EL71_CABLE_PLUG=off: el71.sh with /data/local/el71n/NO_CABLE); applied
+ *   on thread F from the 1 ms tick.  Without EL71_CABLE the model behaves like the old stub (TX logged,
  * nothing received).  EL71_CABLE_TRACE=1 journals register writes and the byte stream (hex) at INFO. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -61,6 +66,7 @@ static struct {
     pthread_mutex_t mu;
     ring_t rx, tx;             /* rx: host -> fw, tx: fw -> host */
     int connected;
+    int plugged, plug_off;              /* cable detect lines state (thread F); EL71_CABLE_PLUG=off */
     int wake[2];
     htimer_t *tick, *txdone;
     uint64_t n_conn, tx_drop;
@@ -348,6 +354,17 @@ static void txdone(void *o)
 static void tick(void *o)
 {
     (void)o;
+    int want = u.connected && !u.plug_off;
+    if (want != u.plugged) {            /* cable detect lines (thread F, like every other GPIO input change) */
+        u.plugged = want;
+        gpio_set_input(GPIO_PIN_AC_RX, want);
+        gpio_set_input(GPIO_PIN_AC_RTS, want);
+        if (!want) {                    /* RX line falls to 0 = a break on the receiver; CTS drops */
+            if (u.con & USART_CON_FEN) u.con |= USART_CON_FE;
+            pmod_srb_set_isr(&u.srb, USART_ISR_ERR | USART_ISR_CTS);
+        }
+        LOGI("cable", "cable detect lines AC_RX/AC_RTS -> %d (%s)", want, want ? "data cable plugged" : "nothing plugged");
+    }
     if (u.rxn < rx_cap() || (u.abcon & USART_ABCON_ABEN)) rx_pump();
     else if (rx_irq_cond()) pmod_srb_set_isr(&u.srb, USART_ISR_RX);
 }
@@ -440,6 +457,7 @@ static void cable_reset(void)
     u.rxn = 0;
     u.ab_pending = 0;
     u.nline = 0;
+    u.plugged = 0;                      /* gpio reset: detect lines 0 */
 }
 
 static int cable_init(void)
@@ -455,7 +473,10 @@ static int cable_init(void)
     const char *rt = getenv("EL71_CABLE_RATE");
     u.rate = rt ? (unsigned)strtoul(rt, NULL, 0) : 46000;
     if (u.rate < 1000) u.rate = 1000;
+    const char *pl = getenv("EL71_CABLE_PLUG");
+    u.plug_off = pl && (!strcmp(pl, "off") || !strcmp(pl, "0"));
     if (!e || !*e || !strcmp(e, "0")) return 0;
+    if (u.plug_off) LOGI("cable", "EL71_CABLE_PLUG=%s: the cable is never shown as plugged (vibra stays usable)", pl);
     static struct sockaddr_in sa;
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

@@ -26,6 +26,7 @@
 #include "timers.h"
 #include "sysregs.h"
 #include "hwlink.h"
+#include "mem.h"
 #include "hle.h"
 #include "cpu_regs.h"
 
@@ -150,13 +151,35 @@ static void dump_fw(const char *why)
     uint32_t base = *(const volatile uint32_t *)0xA8D84358u;
     char buf[256];
     int n = 0;
-    static const uint8_t q[][2] = { { 0, 9 }, { 1, 3 }, { 0, 2 }, { 0, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 2, 0 } };
+    static const uint8_t q[][2] = { { 0, 9 }, { 1, 3 }, { 0, 2 }, { 0, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 2, 0 }, { 3, 3 }, { 0, 3 } };
     for (unsigned i = 0; i < sizeof q / sizeof q[0] && n < (int)sizeof buf - 32; i++) {
         uint8_t idx = tab[q[i][0] * 10 + q[i][1]];
         int v = -1;
         if (idx < 0x80 && base >= 0xA8000000u && base < 0xA9000000u)
             v = *(const volatile uint16_t *)(uintptr_t)(base + idx * 8u + 2);
         n += snprintf(buf + n, sizeof buf - n, " (%u,%u)=%d", q[i][0], q[i][1], v);
+    }
+    {   /* attached accessories (A0544C30 = "an accessory blocks the vibra": list at *(A8E26FCC+8), type byte at +4) */
+        char ab[256];
+        int an = 0;
+        ab[0] = 0;
+        uint32_t node = *(const volatile uint32_t *)0xA8E26FD4u;
+        for (int k = 0; k < 8 && node >= 0xA8000000u && node < 0xAE000000u && mem_readable(node, 8); k++) {
+            char nm[24] = "", id[24] = "";
+            for (int f = 0; f < 2; f++) {      /* +8 ID string, +12 name string (A0544EF0 " %s\n ID: %s") */
+                uint32_t sp = *(const volatile uint32_t *)(uintptr_t)(node + (f ? 8 : 12));
+                char *d = f ? id : nm;
+                for (int i = 0; i < 23 && sp >= 0xA0000000u && mem_readable(sp + i, 1); i++) {
+                    char c = *(const volatile char *)(uintptr_t)(sp + i);
+                    if (!c) break;
+                    d[i] = c >= 32 && c < 127 ? c : '?';
+                }
+            }
+            an += snprintf(ab + an, sizeof ab - an, " %02x \"%s\" id \"%s\"",
+                           *(const volatile uint8_t *)(uintptr_t)(node + 4), nm, id);
+            node = *(const volatile uint32_t *)(uintptr_t)node;
+        }
+        LOGI("hw", "fw accessories: on=%u list%s", *(const volatile uint8_t *)0xA8E26FCCu, an ? ab : " (none)");
     }
     LOGI("hw", "fw state: chgflag(A8D837A4)=%u chgstate(A8E07366)=%u icon(A8D83784)=%u A8D83786=%u",
          *(const volatile uint32_t *)0xA8D837A4u, *(const volatile uint8_t *)0xA8E07366u,

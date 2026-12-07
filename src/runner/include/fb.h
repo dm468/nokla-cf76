@@ -31,5 +31,16 @@ extern int fb_opt_rot;            /* 0 or 180 */
 
 void fb_init(void);               /* main.c after ipc_init(); dies if the device cannot be used */
 
+/* Power order of the two Nokia panels (sublcd.c = outer fb1, fb.c = main fb0).  Both hang on one SPI controller of
+ * mdss_spi and a GPIO switch (gpio 93: 1 = outer "gc9104_second", 0 = main "st7789vx2") routes the commands; the
+ * main panel's power-off (last close of fb0: display off + sleep-in commands, reset) does NOT set that switch, so when
+ * it runs while the outer panel is being switched on (FBIOBLANK UNBLANK = switch -> outer, init sequence), its
+ * commands land on the outer panel: it goes to sleep and shows a plain beige field, and a PAN does not wake it.
+ * Rule: the outer panel is switched on only while fb0 is closed, fb0 is opened only while the outer panel is off;
+ * every transition runs under one lock.  fb_outer_begin(on) takes the lock (for on: first waits up to 1.5 s for the
+ * fb thread to close fb0), fb_outer_end(now_on) records the state and releases it.  Without --fb: no waiting. */
+void fb_outer_begin(int on);
+void fb_outer_end(int now_on);
+
 /* PMIC light registers -> backlight value 0..255 (exposed for tests) */
 int fb_bl_from_pmic(uint8_t light_ctl, uint8_t pwm, int bl_max);

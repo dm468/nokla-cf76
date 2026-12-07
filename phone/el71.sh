@@ -30,6 +30,21 @@ WL=/sys/power/wake_lock
 UD=/data/local/service/updater
 cd $P || exit 1
 running() { pgrep -x el71run >/dev/null; }
+# the user's start has priority (2026-12-07): kill test runs of other tasks (anything not started from $P) without
+# letting their wrappers restore KaiOS, and restart an EL71-mode session that is still running
+kill_tests() {
+    for w in $(pgrep -f "/data/local/tmp/.*runh.sh|sh /data/local/tmp/.*wd.sh"); do kill -9 $w 2>/dev/null; done
+    for r in $(pgrep -x el71run); do
+        case "$(readlink /proc/$r/exe 2>/dev/null)" in $P/*) ;; *) kill -9 $r 2>/dev/null ;; esac
+    done
+    pkill -9 -x evinj 2>/dev/null
+    sleep 1
+}
+take_over() {
+    kill_tests
+    if running; then sh $P/el71.sh stop >/dev/null 2>&1; sleep 1; fi
+    if running; then echo "el71: the previous runner did not stop"; exit 1; fi
+}
 kaios() { echo "b2g=$(getprop init.svc.b2g) composer=$(getprop init.svc.vendor.hwcomposer-2-1)"; }
 # ---- memory card settings (card ...) ----
 CONF=$P/mmc.conf
@@ -104,7 +119,7 @@ card_start_arg() {
 }
 case "$1" in
 start)
-    if running; then echo "el71: already running (EL71 mode or a test run)"; exit 0; fi
+    take_over
     H=${2:-6}
     TO=$((H * 3600))
     for f in el71run runh.sh wd.sh hle.tsv img/el71-native.bin img/patches.bin img/el71-native.bin.esn; do
@@ -127,9 +142,12 @@ start)
     [ -f $P/DSP_LLE ] && EL71_ARGS="${EL71_ARGS:-} --dsp=lle"
     # data cable (USART0: AT + OBEX) on tcp 127.0.0.1:2771 for tools/el71-obex.sh on the PC; EL71_CABLE=0 disables
     export EL71_CABLE=${EL71_CABLE:-2771}
+    # cable detect (runner dev/cable.c): "auto" = EL71 sees the cable (DCA-510) only while a PC client is connected,
+    # the file $P/NO_CABLE ('card cable off', app item «Кабель») = never; a plugged cable locks the EL71 vibra
+    [ -f $P/NO_CABLE ] && export EL71_CABLE_PLUG=off
     # Bluetooth (dev/btuart.c): EL71's BT stack on the Nokia controller (/dev/smd3+smd2); EL71_BT=off disables
     export EL71_BT=${EL71_BT:-smd}
-    # own BD address instead of the EL71's (from the flash EEPROM): file $P/BT_ADDR
+    # own BD address instead of the EL71's (EEPROM 00:0D:41:21:76:1D, = the user's real EL71): file $P/BT_ADDR
     # (xx:xx:xx:xx:xx:xx, written once 2026-12-07; survives reboots) or EL71_BT_ADDR
     [ -z "${EL71_BT_ADDR:-}" ] && [ -f $P/BT_ADDR ] && EL71_BT_ADDR=$(cat $P/BT_ADDR)
     [ -n "${EL71_BT_ADDR:-}" ] && export EL71_BT_ADDR
@@ -169,7 +187,7 @@ flash)
     # screen shows the state; the EL71 is "off" until its power key = the GREEN key (or EL71_BOOT_KEY / the file
     # $P/BOOT_KEY: green|red|ok|auto) is pressed; "back" or red held 1 s = exit -> KaiOS.  Session limit HOURS (default 2).
     # tests: EL71_WORK=FILE = another working copy (never the user's user.work).
-    if running; then echo "el71: already running (EL71 mode or a test run)"; exit 0; fi
+    take_over
     H=${2:-2}
     TO=$((H * 3600))
     for f in el71run runh.sh wd.sh img/el71-native.bin img/patches.bin img/el71-native.bin.esn; do
@@ -287,7 +305,16 @@ card)
         esac
         if [ -f $P/DSP_LLE ]; then echo "dsp on"; else echo "dsp off"; fi
         ;;
-    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]"; exit 1 ;;
+    cable)  # data cable detect: auto (plugged while a PC client is connected) | off (flag $P/NO_CABLE); next EL71 start
+        case "${3:-get}" in
+        auto) rm -f $P/NO_CABLE ;;
+        off) touch $P/NO_CABLE ;;
+        get) ;;
+        *) echo "error: card cable [auto|off]"; exit 1 ;;
+        esac
+        if [ -f $P/NO_CABLE ]; then echo "cable off"; else echo "cable auto"; fi
+        ;;
+    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]|cable [auto|off]"; exit 1 ;;
     esac
     ;;
 hook-on)

@@ -282,7 +282,7 @@ static uint64_t lcd_kick_sent, lcd_kick_skipped;
 static void lcd_kick_stats(void)
 {
     if (lcd_kick_sent || lcd_kick_skipped)
-        LOGI("hle", "display job queue: %llu kicks sent (idle machine), %llu surplus kicks dropped (busy machine)",
+        LOGI("hle", "display job queue: %llu kicks sent, %llu surplus kicks dropped (machine in the DMA wait)",
              (unsigned long long)lcd_kick_sent, (unsigned long long)lcd_kick_skipped);
 }
 static void hle_lcd_job_kick(cpu_regs_t *r)
@@ -292,7 +292,10 @@ static void hle_lcd_job_kick(cpu_regs_t *r)
     uint32_t blk = *(volatile uint32_t *)0xA051E5FCu;     /* A8E0B428 */
     r->r[1] = r->r[11];                                    /* mov r1, fp (= 0x1843) */
     r->r[0] = 0x9500;                                      /* mov r0, #0x9500 */
-    if (r->r[7] == blk) { lcd_kick_skipped++; r->r[15] = 0xA051E56Cu; }
+    /* drop only while the machine waits for the frame DMA (state 20): the HISR's 0x1843 surely continues it.
+     * Every other busy state may need this kick: e.g. state 17 (A051EFF0) sets state 7 and returns WITHOUT
+     * re-sending (camera viewfinder: dropping the kick there froze the display, 2026-12-07 22:xx). */
+    if (r->r[7] == blk && *(volatile uint8_t *)(uintptr_t)(blk + 1) == 20) { lcd_kick_skipped++; r->r[15] = 0xA051E56Cu; }
     else { lcd_kick_sent++; r->r[15] = 0xA051E568u; }
     r->cpsr &= ~0x20u;                                     /* ARM */
 }

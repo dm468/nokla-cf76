@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <linux/fb.h>
@@ -161,19 +162,66 @@ static int pan(void)
  * open()/close() power the panel without a blank event (mdss_spi_display_on/off, as at the session start and end), so
  * the check never starts.  (FBIOBLANK(POWERDOWN) + re-open does not work: open then leaves the panel off, PAN EPERM.)
  * Thread fb only (fb.fd / fb.mem are used nowhere else after fb_init). */
+/* panel power arbitration with sublcd.c (fb.h fb_outer_begin): main_on = fb0 open, outer_on = fb1 unblanked */
+static pthread_mutex_t pw_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pw_cv = PTHREAD_COND_INITIALIZER;
+static int main_on, outer_on;
+
+/* wait (pw_mx held) until *flag is 0, at most ms; returns the ms waited, -1 on timeout */
+static int pw_wait_clear(const int *flag, int ms)
+{
+    uint64_t t0 = host_now_ns(), end = t0 + (uint64_t)ms * 1000000ull;
+    while (*flag) {
+        uint64_t now = host_now_ns();
+        if (now >= end) return -1;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t d = end - now > 50000000ull ? 50000000ull : end - now;   /* re-check at least every 50 ms */
+        ts.tv_nsec += (long)d;
+        while (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ts.tv_sec++; }
+        pthread_cond_timedwait(&pw_cv, &pw_mx, &ts);
+    }
+    return (int)((host_now_ns() - t0) / 1000000u);
+}
+
+void fb_outer_begin(int on)
+{
+    pthread_mutex_lock(&pw_mx);
+    if (!on || !main_on) return;
+    int w = pw_wait_clear(&main_on, 1500);
+    if (w < 0) LOGW("fb", "outer panel on: fb0 still open after 1.5 s, going on anyway");
+    else LOGI("fb", "outer panel on: waited %d ms for the main panel to go off", w);
+}
+
+void fb_outer_end(int now_on)
+{
+    outer_on = now_on;
+    pthread_cond_broadcast(&pw_cv);
+    pthread_mutex_unlock(&pw_mx);
+}
+
 static void fb_panel_off(void)
 {
     if (fb.mem) munmap(fb.mem, fb.memlen);
     fb.mem = NULL;
+    pthread_mutex_lock(&pw_mx);
     if (fb.fd >= 0) close(fb.fd);       /* last fd on fb0 (KaiOS stopped): mdss_spi_display_off, backlight -> 0 */
     fb.fd = -1;
+    main_on = 0;
+    pthread_cond_broadcast(&pw_cv);
+    pthread_mutex_unlock(&pw_mx);
     fb.bl_set = -1;                     /* the driver touched the backlight: write it again */
 }
 
 static int fb_panel_on(void)
 {
     uint64_t t0 = host_now_ns();
+    pthread_mutex_lock(&pw_mx);
+    int w = pw_wait_clear(&outer_on, 1500);  /* the outer panel must be off first (fb.h fb_outer_begin) */
+    if (w < 0) LOGW("fb", "flip open: outer panel still on after 1.5 s, opening fb0 anyway");
     fb.fd = open(fb_opt_dev, O_RDWR | O_CLOEXEC);  /* first open: mdss_spi_display_on (~160 ms) */
+    main_on = fb.fd >= 0;
+    pthread_mutex_unlock(&pw_mx);
     if (fb.fd < 0) { LOGW("fb", "re-open %s: %s", fb_opt_dev, strerror(errno)); return -1; }
     void *m = mmap(NULL, fb.memlen, PROT_READ | PROT_WRITE, MAP_SHARED, fb.fd, 0);
     if (m == MAP_FAILED) {
@@ -184,7 +232,8 @@ static int fb_panel_on(void)
     fb.mem = m;
     if (madvise(fb.mem, fb.memlen, MADV_DONTFORK)) LOGW("fb", "madvise DONTFORK: %s", strerror(errno));
     fb.bl_set = -1;
-    LOGI("fb", "flip open: panel on (open %s, %.0f ms)", fb_opt_dev, (host_now_ns() - t0) / 1e6);
+    LOGI("fb", "flip open: panel on (open %s, %.0f ms%s)", fb_opt_dev, (host_now_ns() - t0) / 1e6,
+         w > 0 ? ", waited for the outer panel" : "");
     return 0;
 }
 
@@ -263,6 +312,7 @@ void fb_init(void)
     fb_t0 = t0;
     fb.fd = open(fb_opt_dev, O_RDWR | O_CLOEXEC);
     if (fb.fd < 0) die("fb: open %s: %s", fb_opt_dev, strerror(errno));
+    main_on = 1;                        /* sublcd starts later (main.c): no lock needed yet */
     uint64_t t_open = host_now_ns() - t0;
     struct fb_fix_screeninfo fix;
     if (ioctl(fb.fd, FBIOGET_VSCREENINFO, &fb.var) || ioctl(fb.fd, FBIOGET_FSCREENINFO, &fix))

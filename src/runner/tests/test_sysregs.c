@@ -76,7 +76,7 @@ TEST(sysregs_scu)
 TEST(sysregs_gpio_exti)
 {
     CHECK_EQ(R(GPIO + GPIO_ID), 0xF023C032);
-    /* board inputs: HWID 407 = TYPE1..4 0,0,0,1; slider open; cable detect; no card */
+    /* board inputs: HWID 407 = TYPE1..4 0,0,0,1; slider open; no cable (AC_RX 0); no card */
     CHECK_EQ(R(GPIO + GPIO_PIN0 + 4 * 68) & GPIO_DATA, 0);
     CHECK_EQ(R(GPIO + GPIO_PIN0 + 4 * 67) & GPIO_DATA, 0);
     CHECK_EQ(R(GPIO + GPIO_PIN0 + 4 * 66) & GPIO_DATA, 0);
@@ -84,7 +84,7 @@ TEST(sysregs_gpio_exti)
     CHECK_EQ(R(GPIO + GPIO_PIN0 + 4 * 39) & GPIO_DATA, 0);                /* slider open: SW2 0, SW1 1 */
     CHECK_EQ(R(GPIO + GPIO_PIN0 + 4 * 99) & GPIO_DATA, GPIO_DATA_HIGH);
     CHECK_EQ(gpio_slider_closed(), 0);
-    CHECK_EQ(R(GPIO + GPIO_PIN0 + 4 * 11) & GPIO_DATA, GPIO_DATA_HIGH);
+    CHECK_EQ(R(GPIO + GPIO_PIN0 + 4 * 11) & GPIO_DATA, 0);                /* no data cable (dev/cable.c plugs it) */
     CHECK_EQ(R(GPIO + GPIO_PIN0 + 4 * 77) & GPIO_DATA, 0);
     /* slider pin 39 as EXTI1 (IS = 3 = ALT2, as the EL71 firmware sets it), any edge, SRC enabled -> IRQ 49 */
     W(SCU + SCU_EXTI_EDGE, SCU_EXTI_EDGE_EXT1_ANY);

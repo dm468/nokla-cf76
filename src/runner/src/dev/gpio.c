@@ -1,6 +1,7 @@
 /* dev/gpio.c — GPIO / Port Control Logic F4300000 (PMB8876, 114 pins).  M1-T6a.
  * Port of pmb887x-emu gpio.c (GPL-2.0) + the fixed inputs of bsp board siemens-el71.toml / siemens-sg2-elka.toml:
- *   AC_RTS=1 AC_RX=1 (cable detect), HW_DET_MOB_TYPE1..4 = 0,0,0,1 (HWID 407), HW_DET_BLUETOOTH=0, BAND_SEL=0,
+ *   AC_RTS/AC_RX (cable detect; the emu board has 1 = data cable DCA-510 plugged; here 0 = nothing plugged, dev/cable.c
+ *   raises both only while a PC client is connected: a plugged cable is an accessory that locks the vibra), HW_DET_MOB_TYPE1..4 = 0,0,0,1 (HWID 407), HW_DET_BLUETOOTH=0, BAND_SEL=0,
  *   everything else 0 (MMC_CD=0: no card, as in the emu).
  * Slider (Nokia flip): two hall sensors OPEN_CLOSE_SW1 (pin 99) / SW2 (pin 39), see sysregs.h gpio_slider_set.
  *   The emu toml has only "OPEN_CLOSE_SW2 = 1" (SW1 = 0), which the firmware decodes as CLOSED (keypad
@@ -126,8 +127,8 @@ static void gpio_reset(void)
         g.out[i] = -1;
     }
     /* board fixed inputs (siemens-sg2-elka.toml + siemens-el71.toml) */
-    g.in[GPIO_PIN_AC_RTS] = 1;
-    g.in[GPIO_PIN_AC_RX] = 1;
+    g.in[GPIO_PIN_AC_RTS] = 0;                  /* no data cable (dev/cable.c plugs it while a client is connected) */
+    g.in[GPIO_PIN_AC_RX] = 0;
     g.in[GPIO_PIN_HW_DET_TYPE1] = 0;
     g.in[GPIO_PIN_HW_DET_TYPE2] = 0;
     g.in[GPIO_PIN_HW_DET_TYPE3] = 0;

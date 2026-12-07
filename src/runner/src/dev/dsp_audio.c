@@ -425,12 +425,20 @@ void dsp_audio_com_clear(uint32_t bits)
  * cos(2 pi f / 8000) in Q15 (digit 5: 3FC4 = 1336 Hz, 694B = 770 Hz), p2 = level (0x0800 for key tones); the same
  * command with p4 = p5 = 0 stops it (key tone: after 0.3 s).  Synthesised here at 8 kHz, 20 ms blocks, volume =
  * voiceband level (cmd 40). */
-static struct { bool on; double c[2], y1[2], y2[2], amp; htimer_t *t; uint64_t n; unsigned total; } tg;
+static struct { bool on; double c[2], y1[2], y2[2], amp; htimer_t *t; uint64_t n, until; unsigned total; } tg;
+/* safety (2026-12-07, user report: a shrill endless beep while a Java game hung the UI): a tone the firmware forgets
+ * to stop ends by itself after TONE_MAX_NS; single high tones (cf05 = ~2.5 kHz "error" beep) are 12 dB quieter */
+#define TONE_MAX_NS 1500000000ull
 static void tone_tick(void *o)
 {
     if (!tg.on) return;
     static int16_t blk[160];
     uint64_t now = host_now_ns();
+    if (now >= tg.until) {
+        LOGI("dspa", "tone auto-off after %.1f s (no stop command)", TONE_MAX_NS / 1e9);
+        tg.on = false;
+        return;
+    }
     while (tg.on && snd_fill_frames() < TARGET_FRAMES) {
         for (int i = 0; i < 160; i++) {
             double v = 0;
@@ -466,6 +474,9 @@ static void tone_cmd(const uint16_t *par)
         tg.y1[k] = 0, tg.y2[k] = q ? -sw : 0;
     }
     tg.amp = (par[2] ? par[2] : 0x800) * 4.0;     /* 0x0800 -> 8192 per sine: -6 dBFS peak for two tones */
+    /* a single sine above 2 kHz (cos(2 pi f / 8000) < 0) -> quarter amplitude */
+    if ((!tg.c[0] || !tg.c[1]) && (tg.c[0] + tg.c[1]) < 0.0) tg.amp *= 0.25;
+    tg.until = host_now_ns() + TONE_MAX_NS;
     if (!tg.on && tg.total++ < 20) LOGI("dspa", "tone on: %04x %04x level %04x", par[4], par[5], par[2]);
     tg.on = true;
     tg.n = 0;

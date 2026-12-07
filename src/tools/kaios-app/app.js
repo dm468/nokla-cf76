@@ -1,6 +1,7 @@
 // EL71 launcher: "Запустить EL71" = start(), "Режим прошивки" = startFlash(), "Карта памяти" = settings of the EL71
 // memory card 4:\ (card(args) -> el71.sh card ...: image file + size + on/off, folder browser over /data/local/el71n,
-// the Nokia's internal storage and a mounted microSD).  All calls go to the api-daemon remote service "El71" (root,
+// the Nokia's internal storage and a mounted microSD), "Кабель: авто/выкл" = the EL71 data cable (card('cable auto|off'),
+// flag NO_CABLE: авто = plugged only while a PC program is connected to it, выкл = never; a plugged cable locks the vibra).  All calls go to the api-daemon remote service "El71" (root,
 // /data/local/service/api-daemon/remote/El71, installed by tools/el71-phone.sh install) — the way OStore calls
 // Sideload.  KaiOS stops while EL71 runs; exit = switch EL71 off (hold the red key), KaiOS comes back by itself.
 var msg = document.getElementById('msg');
@@ -78,24 +79,38 @@ function render() {
 function go(s) { scr = s; if (scr.sel >= scr.items.length) scr.sel = 0; render(); }
 
 // ---- main
-var mainSel = 0, cardLine = '';   // sound always on, microphone on (no switches: user 2026-12-07)
+var mainSel = 0, cardLine = '', cableMode = '';   // sound always on, microphone on (no switches: user 2026-12-07)
 function mainScreen() {
   var c = kv(cardLine);
   var ct = 'Карта памяти' + (c.on === '1' ? ': ' + (c.exists === '1' ? c.size_mb : c.mb) + ' МБ' : c.on === '0' ? ': выкл' : '');
   go({
     sel: mainSel, sk: ['', 'ВЫБОР', 'Выход'],
-    items: [{ t: 'Запустить EL71', k: 'run' }, { t: 'Режим прошивки', k: 'flash' }, { t: ct, k: 'card' }],
+    items: [{ t: 'Запустить EL71', k: 'run' }, { t: 'Режим прошивки', k: 'flash' }, { t: ct, k: 'card' },
+            { t: 'Кабель: ' + (cableMode === 'off' ? 'выкл' : 'авто'), k: 'cable' }],
     onSel: function (it) {
       mainSel = scr.sel;
       if (busy) return;
       if (it.k === 'run') show('EL71 на экране Nokia.\nВыход: выключите EL71 — держите красную клавишу.' + cardNote());
       else if (it.k === 'flash') show('Режим прошивки: EL71 ждёт siepatcher / V_Klay через кабель USB (adb).\nНа ПК: tools/el71-flash.sh\n' +
         'Выход: красная клавиша или «Назад».');
+      else if (it.k === 'cable') show('Дата-кабель EL71 (связь с ПК: OBEX, AT).\nавто — EL71 видит кабель только пока ' +
+        'к нему подключена программа на ПК; выкл — никогда.\nПока кабель «вставлен», EL71 не вибрирует.\nOK — переключить ' +
+        '(действует со следующего запуска EL71).');
       else show('Карта памяти EL71 (диск 4:\\) — файл-образ в памяти Nokia или на её карте microSD.\nOK — настройки.');
     },
     onKey: function (key, it) {
       if (key === 'Enter') {
         if (it.k === 'card') cardScreen();
+        else if (it.k === 'cable') {
+          if (busy) return;
+          busy = true;
+          card('cable ' + (cableMode === 'off' ? 'auto' : 'off')).then(function (out) {
+            busy = false;
+            var m = /cable (auto|off)/.exec(out || '');
+            if (m) cableMode = m[1];
+            mainScreen();
+          }, function (e) { busy = false; fail(e); });
+        }
         else start(it.k === 'flash');
       }
       else if (key === 'Back') window.close();
@@ -110,7 +125,9 @@ function cardNote() {
   return '\n\nКарта 4:\\: ' + c.path + ' (' + c.size_mb + ' МБ)';
 }
 function refreshCard() {
-  return card('get').then(function (out) { cardLine = getLine(out, 'on='); }, function () { cardLine = ''; });
+  return card('get').then(function (out) { cardLine = getLine(out, 'on='); }, function () { cardLine = ''; })
+    .then(function () { return card('cable'); })
+    .then(function (out) { var m = /cable (auto|off)/.exec(out || ''); cableMode = m ? m[1] : ''; }, function () {});
 }
 var startConfirmed = false;
 function start(flash) {
