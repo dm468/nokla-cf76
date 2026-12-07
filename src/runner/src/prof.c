@@ -22,6 +22,13 @@ static struct { uint32_t pc, n; } tab[PSIZE];
 static volatile uint32_t n_guest, n_host, n_dropped;
 static struct { uint32_t pc, n; } ltab[PSIZE];   /* EL71_PROF_LR=1: guest samples by lr (call sites of leaf code) */
 static int lr_on;
+/* EL71_PROF_SNAP=LO:HI (hex guest pcs): keep up to 8 register + stack snapshots of samples with LO <= pc < HI (>= 0.5 s
+ * apart, after the --prof start time), logged at exit -- arguments of a guest function that spins */
+#define SNAP_N 8
+#define SNAP_W 96
+static uint32_t snap_lo, snap_hi, snap_n, snap_ticks;
+static volatile int snap_armed;
+static struct { uint32_t r[16], cpsr, st[SNAP_W]; } snaps[SNAP_N];
 
 static void on_prof(int sig, siginfo_t *si, void *ctx)
 {
@@ -30,6 +37,15 @@ static void on_prof(int sig, siginfo_t *si, void *ctx)
     if (host_pc(pc)) n_host++;
     else {
         n_guest++;
+        if (snap_armed && pc >= snap_lo && pc < snap_hi && snap_n < SNAP_N && ++snap_ticks >= 500) {
+            const uint32_t *g = (const uint32_t *)&((ucontext_t *)ctx)->uc_mcontext.arm_r0;
+            snap_ticks = 0;
+            for (int i = 0; i < 16; i++) snaps[snap_n].r[i] = g[i];
+            snaps[snap_n].cpsr = g[16];
+            const volatile uint32_t *sp = (const volatile uint32_t *)(uintptr_t)(g[13] & ~3u);
+            for (int i = 0; i < SNAP_W; i++) snaps[snap_n].st[i] = sp[i];
+            snap_n++;
+        }
         if (lr_on) {
             uint32_t lr = ((ucontext_t *)ctx)->uc_mcontext.arm_lr;
             uint32_t g = (lr * 2654435761u) >> (32 - PBITS);
@@ -53,6 +69,15 @@ static void prof_dump(void)
     memset(&off, 0, sizeof off);
     setitimer(ITIMER_PROF, &off, NULL);
     uint32_t tot = n_guest + n_host;
+    for (uint32_t k = 0; k < snap_n; k++) {
+        const uint32_t *r = snaps[k].r;
+        LOGI("prof", "snap %u: r0-r7 %08x %08x %08x %08x %08x %08x %08x %08x", k, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        LOGI("prof", "snap %u: r8-pc %08x %08x %08x %08x %08x sp=%08x lr=%08x pc=%08x cpsr=%08x", k, r[8], r[9], r[10], r[11],
+             r[12], r[13], r[14], r[15], snaps[k].cpsr);
+        for (int i = 0; i < SNAP_W; i += 8)
+            LOGI("prof", "snap %u: [sp+%03x] %08x %08x %08x %08x %08x %08x %08x %08x", k, 4 * i, snaps[k].st[i], snaps[k].st[i + 1],
+                 snaps[k].st[i + 2], snaps[k].st[i + 3], snaps[k].st[i + 4], snaps[k].st[i + 5], snaps[k].st[i + 6], snaps[k].st[i + 7]);
+    }
     if (!tot) return;
     LOGI("prof", "%u samples: guest %.1f %%, host %.1f %% (dropped %u)", tot, 100.0 * n_guest / tot,
          100.0 * n_host / tot, n_dropped);
@@ -90,6 +115,7 @@ static void prof_reset(void *o)
     pthread_sigmask(SIG_BLOCK, &s, &old);
     memset(tab, 0, sizeof tab);
     memset(ltab, 0, sizeof ltab);
+    snap_armed = snap_hi != 0;
     n_guest = n_host = n_dropped = 0;
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     LOGI("prof", "samples reset");
@@ -99,6 +125,13 @@ void prof_start(unsigned hz, unsigned start_s)
 {
     if (!hz) hz = 997;
     lr_on = getenv("EL71_PROF_LR") != NULL;
+    const char *sn = getenv("EL71_PROF_SNAP");
+    if (sn) {
+        char *e;
+        snap_lo = (uint32_t)strtoul(sn, &e, 16);
+        if (*e == ':') snap_hi = (uint32_t)strtoul(e + 1, NULL, 16);
+        snap_armed = !start_s && snap_hi != 0;
+    }
     if (start_s) htimer_mod_in(htimer_new("prof-reset", prof_reset, NULL), (uint64_t)start_s * 1000000000ull);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);

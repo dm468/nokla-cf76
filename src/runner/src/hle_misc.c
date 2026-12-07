@@ -2,8 +2,12 @@
  * to their owner's module when there is one).
  *   A0A94534 jvm_cache_flush (r0 = start, r1 = length): JVM code-cache flush, DESIGN §4.1 / M4 -> __clear_cache. */
 #include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <math.h>
 #include "hle.h"
 #include "log.h"
+#include "el71.h"
 
 /* diagnostics: EL71_JVM_STAT=1 -> top (lr, address, opcode, len) of the cache-flush calls + JVM options at exit */
 #define JS 256
@@ -73,3 +77,160 @@ static uint32_t jvm_list_find(const volatile uint32_t *key)
     return 0;
 }
 HLE_STUB("jvm_list_find", jvm_list_find, HLE_DIRECT);
+
+/* A0A1C8A6 (Thumb): fill a triangle for Java Graphics.fillTriangle (and the MIDP drawing queue, caller A0952600):
+ * r0 = graphics context g, r1..r3 = x1, y1, x2, [sp] = y2, x3, y3 + 3 pass-through words (colour/surface).
+ * The firmware rasterizer keeps its Bresenham edges in int16: dx, dy, 2*dx, 2*dy (A0A1C830).  An edge longer than
+ * 16383 px overflows the doubled terms and the scanline walk then never meets its end point: the Java thread spins
+ * for minutes in this function calling the clipped-away fillRect (vtable +0x10, A0A1934E) and T_RAP never returns
+ * to its message loop -- the whole EL71 freezes (Asphalt 4 at the start of a race draws off-screen road triangles
+ * such as (1938,3880) (1938,342) (-27076,3880)).  The stub:
+ *   - triangle completely outside the clip rectangle (g+16..g+22, int16 x0,y0,x1,y1 inclusive, as A0A17284 uses it):
+ *     return (the original would draw nothing: every span goes through the clipped fillRect);
+ *   - all edges <= 16383 px: the original, unchanged (prologue done here, resumes at A0A1C8B4);
+ *   - otherwise: the triangle clipped to the clip rectangle (+1 px) in double precision, fan-triangulated, and every
+ *     piece drawn by the original (lr = runner slot FT_CONT between the pieces).
+ * Counts are logged at exit ("fill triangle: ..."). */
+#define FT_ENTRY_RESUME 0xA0A1C8B4u   /* first instruction after the 14-byte Thumb HLE entry (ble) */
+#define FT_CONT 497                   /* runner-reserved slot (hle.h 496..511) */
+static struct {
+    int busy, n, next;
+    int32_t v[9][2];
+    uint32_t lr, g, sp, saved[3];
+} ft;
+static uint64_t ft_calls, ft_rejected, ft_split, ft_pieces;
+
+static inline uint32_t gw(uint32_t a) { return *(volatile uint32_t *)(uintptr_t)a; }
+static inline void gwset(uint32_t a, uint32_t v) { *(volatile uint32_t *)(uintptr_t)a = v; }
+static inline int32_t gh(uint32_t a) { return *(volatile int16_t *)(uintptr_t)a; }
+
+/* enter the original body with its prologue done: push {r0-r7, lr}; sub sp, #116; ldr r4, [sp, #152]; mov r7, r2;
+ * mov r5, r3; cmp r2, r4; ldr r6, [sp, #160]; stack args (y2, x3, y3, ...) at r->r[13] */
+static void ft_call_orig(cpu_regs_t *r, uint32_t lr)
+{
+    uint32_t sp = r->r[13] - 36;
+    for (int i = 0; i < 8; i++) gwset(sp + 4 * i, r->r[i]);
+    gwset(sp + 32, lr);
+    sp -= 116;
+    r->r[13] = sp;
+    r->r[4] = gw(sp + 152);
+    r->r[7] = r->r[2];
+    r->r[5] = r->r[3];
+    r->r[6] = gw(sp + 160);
+    uint32_t a = r->r[2], b = r->r[4], d = a - b, f = 0;
+    if (d & 0x80000000u) f |= 1u << 31;
+    if (!d) f |= 1u << 30;
+    if (a >= b) f |= 1u << 29;
+    if (((a ^ b) & (a ^ d)) & 0x80000000u) f |= 1u << 28;
+    r->cpsr = (r->cpsr & 0x0FFFFFFFu) | f | 0x20u;
+    r->r[15] = FT_ENTRY_RESUME | 1u;
+}
+
+static int ft_clip(double (*in)[2], int n, int edge, double c)
+{
+    /* edge 0: x >= c, 1: x <= c, 2: y >= c, 3: y <= c */
+    double tmp[9][2];
+    int m = 0, k = edge >> 1;
+    bool ge = !(edge & 1);
+    for (int i = 0; i < n; i++) {
+        const double *p = in[i], *q = in[(i + 1) % n];
+        bool pin = ge ? p[k] >= c : p[k] <= c, qin = ge ? q[k] >= c : q[k] <= c;
+        if (pin && m < 9) { tmp[m][0] = p[0]; tmp[m][1] = p[1]; m++; }
+        if (pin != qin && m < 9) {
+            double t = (c - p[k]) / (q[k] - p[k]);
+            tmp[m][0] = p[0] + t * (q[0] - p[0]);
+            tmp[m][1] = p[1] + t * (q[1] - p[1]);
+            tmp[m][k] = c;
+            m++;
+        }
+    }
+    memcpy(in, tmp, sizeof(double) * 2 * (size_t)m);
+    return m;
+}
+
+static void ft_next_piece(cpu_regs_t *r)
+{
+    int i = ft.next++;
+    uint32_t sp = ft.sp;
+    r->r[0] = ft.g;
+    r->r[1] = (uint32_t)ft.v[0][0];
+    r->r[2] = (uint32_t)ft.v[0][1];
+    r->r[3] = (uint32_t)ft.v[i][0];
+    gwset(sp, (uint32_t)ft.v[i][1]);
+    gwset(sp + 4, (uint32_t)ft.v[i + 1][0]);
+    gwset(sp + 8, (uint32_t)ft.v[i + 1][1]);
+    r->r[13] = sp;
+    ft_pieces++;
+    ft_call_orig(r, hle_slot_addr(FT_CONT));
+}
+
+static void hle_ft_cont(cpu_regs_t *r)   /* a piece returned (r4-r7 restored by its pop, sp back at the stack args) */
+{
+    if (ft.next < ft.n - 1) { ft_next_piece(r); return; }
+    for (int i = 0; i < 3; i++) gwset(ft.sp + 4 * i, ft.saved[i]);
+    ft.busy = 0;
+    r->r[15] = ft.lr;
+    r->cpsr = (r->cpsr & ~0x20u) | (ft.lr & 1 ? 0x20u : 0);
+}
+
+static void ft_stats(void)
+{
+    LOGI("hle", "fill triangle: %llu calls, %llu outside the clip, %llu split (edge > 16383 px) into %llu pieces",
+         (unsigned long long)ft_calls, (unsigned long long)ft_rejected, (unsigned long long)ft_split,
+         (unsigned long long)ft_pieces);
+}
+
+static void hle_fill_triangle(cpu_regs_t *r)
+{
+    static bool init;
+    if (!init) {
+        init = true;
+        hle_bind_fn(FT_CONT, (void *)hle_ft_cont, 0, "<fill triangle piece return>");
+        at_exit_hook(ft_stats);
+    }
+    ft_calls++;
+    uint32_t g = r->r[0], sp = r->r[13];
+    int32_t x[3] = { (int32_t)r->r[1], (int32_t)r->r[3], (int32_t)gw(sp + 4) };
+    int32_t y[3] = { (int32_t)r->r[2], (int32_t)gw(sp), (int32_t)gw(sp + 8) };
+    int32_t cx0 = gh(g + 16), cy0 = gh(g + 18), cx1 = gh(g + 20), cy1 = gh(g + 22);
+    int32_t mnx = x[0], mxx = x[0], mny = y[0], mxy = y[0];
+    for (int i = 1; i < 3; i++) {
+        if (x[i] < mnx) mnx = x[i];
+        if (x[i] > mxx) mxx = x[i];
+        if (y[i] < mny) mny = y[i];
+        if (y[i] > mxy) mxy = y[i];
+    }
+    if (mxx < cx0 || mnx > cx1 || mxy < cy0 || mny > cy1 || cx0 > cx1 || cy0 > cy1) {
+        ft_rejected++;
+        return;                                   /* pc = lr already */
+    }
+    if (mxx - mnx <= 16383 && mxy - mny <= 16383) { ft_call_orig(r, r->r[14]); return; }
+    if (ft.busy) {                                /* never seen: only the Java thread draws; drop the piece */
+        if (log_once(0x4654000000000001ull)) LOGW("hle", "fill triangle: nested oversized triangle dropped");
+        return;
+    }
+    ft_split++;
+    double p[9][2] = { { x[0], y[0] }, { x[1], y[1] }, { x[2], y[2] } };
+    int n = 3;
+    n = ft_clip(p, n, 0, cx0 - 1.0);
+    if (n >= 3) n = ft_clip(p, n, 1, cx1 + 1.0);
+    if (n >= 3) n = ft_clip(p, n, 2, cy0 - 1.0);
+    if (n >= 3) n = ft_clip(p, n, 3, cy1 + 1.0);
+    if (n < 3) return;
+    for (int i = 0; i < n; i++) {
+        ft.v[i][0] = (int32_t)lround(p[i][0]);
+        ft.v[i][1] = (int32_t)lround(p[i][1]);
+    }
+    if (log_once(0x4654000000000000ull))
+        LOGI("hle", "fill triangle (%d,%d) (%d,%d) (%d,%d), clip (%d,%d)-(%d,%d): edge > 16383 px (int16 rasterizer "
+             "overflow), drawn as %d clipped pieces", x[0], y[0], x[1], y[1], x[2], y[2], cx0, cy0, cx1, cy1, n - 2);
+    ft.busy = 1;
+    ft.n = n;
+    ft.next = 1;
+    ft.lr = r->r[14];
+    ft.g = g;
+    ft.sp = sp;
+    for (int i = 0; i < 3; i++) ft.saved[i] = gw(sp + 4 * i);
+    ft_next_piece(r);
+}
+HLE_STUB("java_fill_triangle", hle_fill_triangle, 0);
