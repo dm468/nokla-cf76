@@ -1,0 +1,14 @@
+# camera photo on the phone (full-resolution still from camgrab -S): shot, then 100 s to pull it over the cable
+wait 90
+key ret
+wait 8
+key left
+wait 3
+key ret
+wait 10
+shot view
+key ret
+wait 8
+shot photo
+wait 100
+quit

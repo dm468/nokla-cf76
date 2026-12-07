@@ -1,0 +1,154 @@
+# gbs-rally: start Siemens 3D Rally (copy of the user flash), go through its menus and drive ~3 min (GBS pool crash 2026-12-07)
+wait 45
+key ret
+wait 4
+key down
+wait 1
+key left
+wait 1
+key ret
+wait 6
+key down
+wait 1
+key down
+wait 1
+key down
+wait 2
+shot games4
+key ret
+wait 25
+shot rally
+key ret
+wait 6
+shot g1
+key ret
+wait 6
+shot g2
+key ret
+wait 6
+shot g3
+key ret
+wait 8
+shot g4
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+key up 4
+key left 1
+key up 2
+key right 1
+shot g5
+quit

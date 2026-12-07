@@ -1,0 +1,46 @@
+# M2-T5 run 2 (FB=1 EVDEV=nograb INJ=evdev-real.inj tools/run-phone.sh none): runner with --evdev-nograb, keys
+# written straight into the REAL nodes (event1 matrix_keypad, event0 qpnp_pon), emergency exit = END/POWER held.
+wait 40
+nodekey /dev/input/event0 end 1
+wait 0.15
+nodekey /dev/input/event0 end 0
+wait 20
+nodekey /dev/input/event0 end 1
+wait 0.15
+nodekey /dev/input/event0 end 0
+wait 20
+nodekey /dev/input/event0 end 1
+wait 0.15
+nodekey /dev/input/event0 end 0
+wait 20
+nodekey /dev/input/event0 end 1
+wait 0.15
+nodekey /dev/input/event0 end 0
+wait 18
+shot idle
+nodekey /dev/input/event1 ok 1
+wait 0.15
+nodekey /dev/input/event1 ok 0
+wait 6
+shot menu
+nodekey /dev/input/event1 lsoft 1
+wait 0.15
+nodekey /dev/input/event1 lsoft 0
+wait 4
+shot options
+nodekey /dev/input/event1 back 1
+wait 0.15
+nodekey /dev/input/event1 back 0
+wait 3
+shot c-key
+nodekey /dev/input/event0 end 1
+wait 0.15
+nodekey /dev/input/event0 end 0
+wait 5
+shot idle2
+# emergency exit: red END/POWER held (>= 3 s)
+log emergency END hold
+nodekey /dev/input/event0 end 1
+wait 5
+nodekey /dev/input/event0 end 0
+waitexit 10

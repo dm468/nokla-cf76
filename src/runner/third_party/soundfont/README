@@ -1,0 +1,5 @@
+TimGM6mb.sf2 — compact General MIDI SoundFont (5.7 MB), used by the host MIDI synthesizer (src/dev/midi_synth.c).
+Copyright 2004 Tim Brechbill, 2010 David Bolton.  License: GNU GPL version 2 (see debian-copyright.txt; the
+GPL-2 text is the one of the runner sources).  Source: Debian package timgm6mb-soundfont 1.3
+(http://deb.debian.org/debian/pool/main/t/timgm6mb-soundfont/, upstream MuseScore repository).
+On the phone it lives at /data/local/el71n/TimGM6mb.sf2 (pushed by tools/el71-phone.sh install).

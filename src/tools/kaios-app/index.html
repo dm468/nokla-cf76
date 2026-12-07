@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>EL71</title>
+<style>
+body{margin:0;background:#000;color:#fff;font:15px sans-serif;height:100vh;display:flex;flex-direction:column}
+h1{margin:0;padding:8px;font-size:20px;background:linear-gradient(#ff6e14,#781400);text-align:center}
+#menu{padding:6px 6px 0;max-height:52vh;overflow-y:auto}
+.it{margin:3px 0;padding:7px 8px;font-size:17px;border-radius:4px;background:#222;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.it.sm{font-size:14px}
+.it.sel{background:#e8701e;color:#fff;font-weight:bold}
+#msg{flex:1;padding:8px 10px;line-height:1.3;font-size:14px;white-space:pre-line;overflow-y:auto}
+#sk{display:flex;justify-content:space-between;padding:4px 8px;background:#222;font-weight:bold}
+.err{color:#ff8a65}
+</style></head>
+<body><h1>BenQ-Siemens EL71</h1>
+<div id="menu"></div>
+<div id="msg"></div>
+<div id="sk"><span id="skl"></span><span id="skc">ВЫБОР</span><span id="skr">Выход</span></div>
+<script src="http://127.0.0.1/api/v1/shared/core.js"></script>
+<script src="http://127.0.0.1/api/v1/shared/session.js"></script>
+<script src="el71_service.js"></script><script src="app.js"></script>
+</body></html>

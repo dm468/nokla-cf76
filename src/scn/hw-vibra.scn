@@ -1,0 +1,13 @@
+# battery+HW: EL71 vibra event on the PC.  Long '#' in idle toggles the Silent profile; the firmware confirms with
+# a short vibration (PMIC reg 0x47 -> "hw vibra N" in run.log).  Run: tools/run-pc.sh hw-vibra -- --hw dump
+wait 100
+shot idle
+key END
+wait 3
+key HASH 2.5
+wait 6
+shot hash1
+key HASH 2.5
+wait 6
+shot hash2
+quit

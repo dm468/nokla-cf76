@@ -1,0 +1,13 @@
+{
+  "name": "el71-client",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Bundles the generated el71 JS client into dist/service.js",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}

@@ -1,0 +1,15 @@
+# camera: take a photo, then stay up for 150 s (pull it over the cable: NOADB=1 tools/el71-obex.sh ...; run: EL71_CABLE=2771 tools/run-pc.sh cam-obex)
+wait 90
+key ret
+wait 8
+key left
+wait 3
+key ret
+wait 10
+shot view
+key ret
+wait 8
+shot photo
+wait 150
+shot end
+quit

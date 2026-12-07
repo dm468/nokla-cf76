@@ -1,0 +1,47 @@
+# dsp-lle: idle -> hold hash (Silent profile off) -> digits (key tones) -> Settings -> Ringtones -> Calls -> Melody
+# -> Set... -> highlight 1000_weisse.mid (preview); WAV via --dsp-wav, no speaker
+wait 110
+long hash
+wait 4
+shot unsilent
+key 1
+wait 1
+key 2
+wait 1
+key 3
+wait 2
+shot digits
+key red
+wait 3
+key ret
+wait 4
+key down
+wait 2
+key down
+wait 2
+key right
+wait 2
+key ret
+wait 5
+key down
+wait 2
+key ret
+wait 5
+key down
+wait 2
+key ret
+wait 5
+key ret
+wait 5
+key down
+wait 2
+key ret
+wait 6
+key down
+wait 3
+key down
+wait 10
+shot pickmid
+key down
+wait 3
+quit

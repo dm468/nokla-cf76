@@ -1,0 +1,10 @@
+# M2-L: EL71's own switch-off ends the runner: hold red END 3 s in idle -> goodbye screen -> PASIC_PowerOff
+# (PMIC reg 0x0E bit 2) -> runner exit 0.  If the scenario reaches 'quit 77' the power-off did NOT happen.
+wait 110
+shot idle
+key END 3
+wait 4
+shot goodbye
+wait 90
+shot after
+quit 77

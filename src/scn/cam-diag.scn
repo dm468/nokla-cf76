@@ -1,0 +1,12 @@
+# camera layout diagnostics (EL71_CAM=diag): Menu -> Camera, shot with Y=row index, then Y=column index
+wait 90
+key ret
+wait 8
+key left
+wait 3
+key ret
+wait 2.5
+shot card1
+wait 6
+shot card2
+quit

@@ -1,0 +1,31 @@
+# battery+HW: --hw sweep (pct 100..0 every 40 s from runner start, then charger on 80 s, off)
+wait 35
+shot s00
+wait 40
+shot s01
+wait 40
+shot s02
+wait 40
+shot s03
+wait 40
+shot s04
+wait 40
+shot s05
+wait 40
+shot s06
+wait 40
+shot s07
+wait 40
+shot s08
+wait 40
+shot s09
+wait 40
+shot s10
+wait 40
+shot s11
+wait 40
+shot s12
+wait 40
+shot s13
+wait 40
+quit

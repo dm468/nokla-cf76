@@ -1,0 +1,17 @@
+# Bluetooth OPP receive test: the PC pushes a file ~40 s after start (tools: obexctl); accept dialogs with OK
+wait 40
+shot t40
+wait 12
+shot t52
+key ret
+wait 4
+shot t56
+key ret
+wait 4
+shot t60
+key ret
+wait 6
+shot t66
+wait 15
+shot t81
+quit

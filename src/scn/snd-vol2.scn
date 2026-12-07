@@ -1,0 +1,33 @@
+# sound task: media player volume (joystick up/down while a WAV plays) -> PASIC 0x50 / DSP cmd 40
+wait 110
+key ret
+wait 4
+key down
+wait 2
+key down
+wait 2
+key ret
+wait 5
+key ret
+wait 5
+key ret
+wait 4
+key ret
+wait 3
+key down
+wait 1
+key down
+wait 1
+key down
+wait 1
+shot down3
+key ret
+wait 3
+key up
+wait 1
+key left
+wait 1
+key right
+wait 1
+shot up
+quit

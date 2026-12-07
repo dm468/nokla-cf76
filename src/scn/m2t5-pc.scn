@@ -1,0 +1,25 @@
+# M2-T5 PC check: firmware reaction to the slider switch (flip close/open -> GPIO OPEN_CLOSE_SW2) and to a long
+# END press (power-off vs the 3 s emergency exit of the evdev backend)
+wait 120
+shot idle
+flip close
+wait 3
+shot flipclosed
+flip open
+wait 3
+shot flipopen
+key 1
+key 2
+wait 2
+shot dial
+key END
+wait 3
+down END
+wait 2
+shot longend2
+wait 6
+shot longend8
+up END
+wait 5
+shot after
+quit

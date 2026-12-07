@@ -1,0 +1,5 @@
+# VKP patches applied by tools/mkimage.py (kind 21 VKP), paths relative to el71-native/
+# netfw: firmware TCP/IP over the runner host network (bt-pan-fw copy, netfw/; runner/src/hostnet.c)
+patches/netfw_EL71v45.vkp
+# nokla: joke rename "NOKLA CF76" (manufacturer/model in AT replies and About phone; Java/elfs/V_Klay untouched)
+patches/nokla_EL71v45.vkp

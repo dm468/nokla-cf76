@@ -1,0 +1,18 @@
+/* bt-pan-fw RAM image: the memset/memcpy GCC itself emits for struct copies and zeroing (the
+ * sources call the firmware's through swilib). Compiled without swilib (Makefile). */
+#include <stddef.h>
+
+void *memset(void *dst, int c, size_t n) {
+	unsigned char *p = dst;
+	while (n--)
+		*p++ = (unsigned char)c;
+	return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t n) {
+	unsigned char *d = dst;
+	const unsigned char *s = src;
+	while (n--)
+		*d++ = *s++;
+	return dst;
+}

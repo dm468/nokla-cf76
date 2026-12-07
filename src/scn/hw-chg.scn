@@ -1,0 +1,11 @@
+# battery+HW on the PC: tools/run-pc.sh hw-chg -- --hw pct=30,chg=1  (charging icon), --hw pct=85,chg=0 (85 %)
+wait 90
+key END
+wait 3
+shot idle
+key ret
+wait 4
+key END
+wait 4
+shot idle2
+quit

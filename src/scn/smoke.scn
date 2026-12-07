@@ -1,0 +1,8 @@
+# short smoke run of the bench (~80 s): a key after the keypad driver is up, shots; no expectation on the
+# screen content.  Check in run.log: "keypad N presses", "mmio keypad ... reads" grows (ISR A0518044 reads PORTn)
+wait 70
+shot t70
+key ret
+wait 5
+shot t75
+quit

@@ -1,0 +1,43 @@
+# gbs-jbkeys: JBenchmark (user flash copy) with key presses during the run and after the backlight times out (GBS pool crash 2026-12-07)
+# (GBS message pool crash 2026-12-07: SExit at A009429A ~45 s into JBenchmark)
+wait 45
+key ret
+wait 4
+key down
+wait 1
+key down
+wait 1
+key left
+wait 1
+key ret
+wait 5
+key ret
+wait 5
+shot myapps
+key down
+wait 1
+key down
+wait 1
+key ret
+wait 25
+shot jbench
+key ret
+wait 6
+key ret
+wait 6
+key ret
+wait 20
+key down
+wait 25
+key down
+wait 10
+shot r1
+wait 45
+key down
+wait 3
+key up
+wait 30
+key down
+wait 3
+shot r2
+quit

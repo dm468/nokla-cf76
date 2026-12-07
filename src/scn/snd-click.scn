@@ -1,0 +1,21 @@
+# sound task: key presses in idle/menu -> key click / sounds through the DSP PCM model (dev/dsp_audio.c)
+wait 110
+shot idle
+key ret
+wait 4
+key down
+wait 2
+key down
+wait 2
+key ret
+wait 5
+shot sub
+key f4
+wait 3
+key f4
+wait 3
+key 1
+wait 3
+key 2
+wait 3
+quit

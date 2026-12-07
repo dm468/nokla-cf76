@@ -1,0 +1,40 @@
+# Bluetooth OPP send test: My stuff -> Sounds -> ProSlide -> first file -> Options -> Send... -> Via Bluetooth ->
+# Known devices -> first (the paired PC)
+wait 30
+key ret
+wait 4
+key down
+wait 1
+key down
+wait 1
+key ret
+wait 4
+key ret
+wait 4
+key ret
+wait 4
+key f1
+wait 3
+key down
+wait 1
+key ret
+wait 3
+key down
+wait 1
+key down
+wait 1
+shot via
+key ret
+wait 5
+shot dev
+key ret
+wait 4
+shot known
+key ret
+wait 10
+shot sending
+wait 15
+shot after
+wait 10
+shot after2
+quit

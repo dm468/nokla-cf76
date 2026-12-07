@@ -1,0 +1,91 @@
+# M2-T5 acceptance, run 1 (tools/phone/evinj; FB=1 EVDEV=1 INJ=evdev-nav.inj tools/run-phone.sh none):
+# runner with --evdev (real keypad/pon/gpio_keys GRABBED), keys from the uinput device "el71n-inject" (Nokia key
+# codes), flip through the REAL hall node (not grabbed), fb0 read-back after each step (NN-NAME.raw -> .png).
+# Times from the runner start (evinj -w run.log).
+# keep-alive END presses while booting: the firmware auto-locks the keypad when the display light times out
+# (~15 s after the last key; run 1 with 20 s steps ended locked)
+wait 30
+key end
+wait 8
+key end
+wait 8
+key end
+wait 8
+key end
+wait 8
+key end
+wait 8
+key end
+wait 8
+key end
+wait 8
+key end
+wait 8
+key end
+wait 8
+key end
+wait 8
+key end
+wait 8
+shot idle
+# idle -> main menu (OK = joystick centre), move the selection, enter a submenu, back, END -> idle
+key ok
+wait 6
+shot menu
+key right
+wait 3
+shot menu-right
+key down
+wait 3
+shot menu-down
+key ok
+wait 5
+shot submenu
+key rsoft
+wait 4
+shot back
+key end
+wait 5
+shot idle2
+# digits -> dial screen; END back
+key 1
+key 2
+key 3
+key star
+key pound
+wait 2
+shot dial
+key end
+wait 4
+# grab check: a '7' written straight into the grabbed matrix_keypad node must NOT reach the runner
+nodekey /dev/input/event1 7 1
+wait 0.15
+nodekey /dev/input/event1 7 0
+wait 3
+shot grabcheck
+# let the firmware auto-lock the keypad (display timeout), then "open slider to release": flip closed -> open
+# through the REAL hall_sensor node (read without grab) -> slider closed -> open must unlock; OK -> main menu
+wait 30
+key ok
+wait 3
+shot lockpopup
+nodekey /dev/input/event2 flip 1
+wait 4
+shot flipclosed
+nodekey /dev/input/event2 flip 0
+wait 4
+shot flipopen
+key ok
+wait 6
+shot menu-unlocked
+key end
+wait 4
+# emergency exit: '*' and '#' held together (>= 1 s)
+log emergency combo * + #
+down star
+wait 0.3
+down pound
+wait 2
+up pound
+up star
+waitexit 10

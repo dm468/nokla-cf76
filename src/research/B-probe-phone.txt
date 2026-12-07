@@ -1,0 +1,42 @@
+# B-probe on Nokia 2780 (Linux 4.9.268 armv7l, Cortex-A53), 2026-12-06, run as root from /data/local/tmp
+mrs r0,cpsr                                  ok 0x600f0010
+msr cpsr_fsxc (IRQ+FIQ off) then mrs         ok 0x600f0010
+msr cpsr_c (mode -> SYS) then mrs            ok 0x600f0010
+mrs r0,spsr                                  Illegal instruction
+msr spsr_fsxc,r0                             Illegal instruction
+ldm r1,{r0}^ (user bank)                     ok 0x00000000
+movs pc,lr (exception return)                Illegal instruction
+mcr p15 c7,c10,4 (drain WB / CP15DSB)        ok 0x00000000
+mcr p15 c7,c5,4 (CP15ISB)                    ok 0x00000000
+mcr p15 c7,c0,4 (ARM926 WFI)                 Illegal instruction
+mcr p15 c7,c10,1 (D-cache clean MVA)         Illegal instruction
+mcr p15 c7,c5,0 (I-cache inv all)            Illegal instruction
+mrc p15 c1 (SCTLR)                           Illegal instruction
+mrc p15 c0 (MIDR)                            Illegal instruction
+mrc p15 c13,c0,3 (TPIDRURO)                  ok 0x00b90500
+mrc p14,7,c0 (Jazelle JIDR)                  ok 0x00000000
+mcr p14,7,c1 (Jazelle JOSCR)                 Illegal instruction
+mcr p14,7,c2 (Jazelle JMCR)                  ok 0x00000000
+bxj r1 (expect 1 = acted as bx)              ok 0x00000001
+swp (result*16+mem, expect 0x57)             ok 0x00000057
+bkpt                                         Trace/breakpoint trap
+udf                                          Illegal instruction
+svc 2 with r7=0xffff (returns -ENOSYS?)      ok 0xffffffda
+svc 2 with r7=20 (getpid!)                   ok 0x00000b15
+svc 0x9f0002 (OABI cacheflush), r7=0xffff    ok 0xffffffda
+unaligned ldr (+1)                           ok 0x55443322
+unaligned ldm (+2)                           Bus error
+ldrd at 4-aligned                            ok 0x08070605
+mmap fixed 0x0 (IRAM)                        ok 0xffffffea
+mmap fixed 0xA0000000 64MB (flash)           ok 0xa0000000
+mmap fixed 0xF0000000 (MMIO)                 ok 0xfffffff4
+getpid = 2813
+SIGILL udf trap+emulate round trip           4.439 us per trap (200000 traps)
+HLE: bl to a plain C stub                    0.0069 us per call
+SWP (kernel CONFIG_SWP_EMULATE)              0.496 us per swp
+mrs+msr cpsr in user mode                    0.0139 us per pair (no trap: control bits ignored)
+seccomp RET_TRAP -> SIGSYS round trip        5.149 us per trap (100000 traps)
+plain getppid syscall (seccomp on)           0.650 us per call
+rc=0
+Multi:		10535
+User faults:	4 (signal)

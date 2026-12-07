@@ -1,0 +1,7 @@
+# M2-T2 acceptance: boot to idle, then 8 more minutes of idle (10 min total; CPU/traps/RSS from the monitor lines
+# "traps N/s, cpu X%" in run.log and mem.tsv).  run: tools/run-phone.sh idle10
+wait 120
+shot idle
+wait 480
+shot end
+quit

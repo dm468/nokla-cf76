@@ -1,0 +1,342 @@
+// EL71 launcher: "Запустить EL71" = start(), "Режим прошивки" = startFlash(), "Карта памяти" = settings of the EL71
+// memory card 4:\ (card(args) -> el71.sh card ...: image file + size + on/off, folder browser over /data/local/el71n,
+// the Nokia's internal storage and a mounted microSD).  All calls go to the api-daemon remote service "El71" (root,
+// /data/local/service/api-daemon/remote/El71, installed by tools/el71-phone.sh install) — the way OStore calls
+// Sideload.  KaiOS stops while EL71 runs; exit = switch EL71 off (hold the red key), KaiOS comes back by itself.
+var msg = document.getElementById('msg');
+var menu = document.getElementById('menu');
+var skl = document.getElementById('skl'), skc = document.getElementById('skc'), skr = document.getElementById('skr');
+var busy = false;
+var svc = null;
+function show(t, err) { msg.textContent = t; msg.className = err ? 'err' : ''; }
+function describe(e) {
+  if (!e) return 'unknown error';
+  if (typeof e === 'string') return e;
+  if (e.message) return e.message;
+  if (e.reason) return e.reason + (e.value !== undefined ? ' ' + JSON.stringify(e.value) : '');
+  try { return JSON.stringify(e); } catch (x) { return String(e); }
+}
+function connect() {
+  if (svc) return Promise.resolve(svc);
+  if (!navigator.b2g || !navigator.b2g.externalapi) return Promise.reject('externalapi missing');
+  if (typeof lib_session === 'undefined' || typeof lib_el71 === 'undefined') return Promise.reject('lib_session/lib_el71 missing');
+  return navigator.b2g.externalapi.getToken().then(function (token) {
+    return new Promise(function (resolve, reject) {
+      var session = new lib_session.Session();
+      var timer = setTimeout(function () { reject('session timeout'); }, 6000);
+      session.open('websocket', '127.0.0.1', token, {
+        onsessionconnected: function () { clearTimeout(timer); resolve(session); },
+        onsessiondisconnected: function () { clearTimeout(timer); svc = null; reject('session closed'); },
+        onsessionconnectionerror: function () { clearTimeout(timer); reject('session error'); }
+      }, true);
+    });
+  }).then(function (session) { return lib_el71.El71.get(session); })
+    .then(function (s) { svc = s; return s; });
+}
+var HELP = '\n\nСлужба El71 не найдена, устарела или нет разрешения.\nУстановите с ПК: tools/el71-phone.sh install\n' +
+  '(затем перезагрузка телефона или перезапуск api-daemon).';
+function fail(e) {
+  busy = false;
+  var t = describe(e);
+  show('Ошибка: ' + t + (/MissingPermission|UnknownService|Fingerprint|session|missing|startFlash|card|not a function/i.test(t) ? HELP : ''), true);
+}
+function card(args) {
+  return connect().then(function (s) {
+    if (typeof s.card !== 'function') throw 'card: service too old';
+    return s.card(args);
+  });
+}
+function kv(line) {             // "a=1 b=x" -> {a:'1', b:'x'}
+  var o = {};
+  (line || '').split(/\s+/).forEach(function (t) { var i = t.indexOf('='); if (i > 0) o[t.slice(0, i)] = t.slice(i + 1); });
+  return o;
+}
+function getLine(out, prefix) {
+  var l = (out || '').split('\n');
+  for (var i = 0; i < l.length; i++) if (l[i].indexOf(prefix) === 0) return l[i];
+  return '';
+}
+var AVAIL = { ok: '', nodir: 'папки нет', unmounted: 'карта microSD не вставлена / не смонтирована', badroot: 'недопустимое место',
+  badname: 'недопустимые символы в пути' };
+
+// ------------------------------------------------------------------ screens
+// a screen = { items: [{t: text, k: key}], sel, sk: [left, center, right], onSel(item), onKey(key, item) }
+var scr = null;
+function render() {
+  menu.innerHTML = '';
+  scr.items.forEach(function (it, k) {
+    var d = document.createElement('div');
+    d.className = 'it' + (k === scr.sel ? ' sel' : '') + (it.small ? ' sm' : '');
+    d.textContent = it.t;
+    menu.appendChild(d);
+  });
+  var s = menu.children[scr.sel];
+  if (s && s.scrollIntoView) s.scrollIntoView({ block: 'nearest' });
+  skl.textContent = scr.sk[0]; skc.textContent = scr.sk[1]; skr.textContent = scr.sk[2];
+  if (scr.onSel) scr.onSel(scr.items[scr.sel]);
+}
+function go(s) { scr = s; if (scr.sel >= scr.items.length) scr.sel = 0; render(); }
+
+// ---- main
+var mainSel = 0, cardLine = '';   // sound always on, microphone on (no switches: user 2026-12-07)
+function mainScreen() {
+  var c = kv(cardLine);
+  var ct = 'Карта памяти' + (c.on === '1' ? ': ' + (c.exists === '1' ? c.size_mb : c.mb) + ' МБ' : c.on === '0' ? ': выкл' : '');
+  go({
+    sel: mainSel, sk: ['', 'ВЫБОР', 'Выход'],
+    items: [{ t: 'Запустить EL71', k: 'run' }, { t: 'Режим прошивки', k: 'flash' }, { t: ct, k: 'card' }],
+    onSel: function (it) {
+      mainSel = scr.sel;
+      if (busy) return;
+      if (it.k === 'run') show('EL71 на экране Nokia.\nВыход: выключите EL71 — держите красную клавишу.' + cardNote());
+      else if (it.k === 'flash') show('Режим прошивки: EL71 ждёт siepatcher / V_Klay через кабель USB (adb).\nНа ПК: tools/el71-flash.sh\n' +
+        'Выход: красная клавиша или «Назад».');
+      else show('Карта памяти EL71 (диск 4:\\) — файл-образ в памяти Nokia или на её карте microSD.\nOK — настройки.');
+    },
+    onKey: function (key, it) {
+      if (key === 'Enter') {
+        if (it.k === 'card') cardScreen();
+        else start(it.k === 'flash');
+      }
+      else if (key === 'Back') window.close();
+    }
+  });
+}
+function cardNote() {
+  var c = kv(cardLine);
+  if (c.on !== '1') return '';
+  if (c.avail && c.avail !== 'ok') return '\n\nВнимание: карта памяти недоступна (' + (AVAIL[c.avail] || c.avail) + '): EL71 запустится без 4:\\.';
+  if (c.exists === '0') return '\n\nПри запуске будет создан образ карты ' + c.mb + ' МБ:\n' + c.path;
+  return '\n\nКарта 4:\\: ' + c.path + ' (' + c.size_mb + ' МБ)';
+}
+function refreshCard() {
+  return card('get').then(function (out) { cardLine = getLine(out, 'on='); }, function () { cardLine = ''; });
+}
+var startConfirmed = false;
+function start(flash) {
+  if (busy) return;
+  var c = kv(cardLine);
+  if (!flash && c.on === '1' && c.avail && c.avail !== 'ok' && !startConfirmed) {
+    show('Карта памяти недоступна: ' + (AVAIL[c.avail] || c.avail) + '\n' + c.path +
+      '\n\nOK ещё раз — запустить EL71 без карты 4:\\, «Назад» — отмена.', true);
+    startConfirmed = true;
+    return;
+  }
+  startConfirmed = false;
+  busy = true;
+  show(flash ? 'Запуск режима прошивки…' : 'Запуск EL71…');
+  connect().then(function (s) { return flash ? s.startFlash() : s.start(); }).then(function (r) {
+    show(r === 'running' ? 'EL71 уже запущен (или идёт тест — попробуйте позже).' : flash ?
+      'Режим прошивки запускается, KaiOS сейчас закроется.\n\nНа ПК: tools/el71-flash.sh siepatcher … или vbox.\n' +
+      'Выход: красная клавиша или «Назад» на Nokia. KaiOS вернётся сам.' :
+      'EL71 запускается, KaiOS сейчас закроется.\n\nВыход из EL71: выключите его — держите красную клавишу.\nKaiOS вернётся сам.');
+    setTimeout(function () { busy = false; }, 8000);
+  }, fail);
+}
+
+// ---- card settings
+var SIZES = [64, 128, 256, 512, 1024, 2048];
+var cs = null;                  // edited settings {on, mb, dir, name, sel}; info = last 'get'
+function splitPath(p) { var i = p.lastIndexOf('/'); return { dir: p.slice(0, i) || '/', name: p.slice(i + 1) }; }
+function cardScreen(keepEdits) {
+  show('Чтение настроек…');
+  card('get').then(function (out) {
+    cardLine = getLine(out, 'on=');
+    var c = kv(cardLine);
+    if (!keepEdits || !cs) {
+      var sp = splitPath(c.path || '/data/local/el71n/mmc.img');
+      cs = { on: c.on === '1', mb: parseInt(c.mb, 10) || 256, dir: sp.dir, name: sp.name, sel: 0 };
+    }
+    cs.info = c;
+    cardDraw();
+  }, function (e) { mainScreen(); fail(e); });
+}
+function cardPath() { return (cs.dir === '/' ? '' : cs.dir) + '/' + cs.name; }
+function cardDraw() {
+  var c = cs.info || {};
+  go({
+    sel: cs.sel, sk: ['Сохранить', 'ВЫБОР', 'Назад'],
+    items: [
+      { t: 'Карта: ' + (cs.on ? 'ВКЛ' : 'выкл'), k: 'on' },
+      { t: 'Размер: ◀ ' + cs.mb + ' МБ ▶', k: 'mb' },
+      { t: 'Папка: ' + cs.dir, k: 'dir', small: true },
+      { t: 'Файл: ' + cs.name, k: 'name' },
+      { t: 'Сохранить', k: 'save' },
+      { t: 'Пересоздать образ (стереть всё)', k: 'recreate' }
+    ],
+    onSel: function (it) {
+      cs.sel = scr.sel;
+      var same = cardPath() === c.path;
+      var t = '';
+      if (it.k === 'on') t = 'OK — включить / выключить карту 4:\\ в EL71.';
+      else if (it.k === 'mb') t = '◀ ▶ — 64…2048 МБ, или наберите число цифрами.\nEL71 понимает карты до 2 ГБ (FAT16).';
+      else if (it.k === 'dir') t = 'OK — выбрать папку (EL71, память телефона, карта microSD в Nokia) или готовый образ .img.';
+      else if (it.k === 'name') t = 'OK — ввести имя файла (латиница, цифры, . _ - +; окончание .img).';
+      else if (it.k === 'save') t = 'Сохранить настройки (применяются при следующем запуске EL71).';
+      else t = 'Удаляет образ и создаёт пустую отформатированную карту выбранного размера. Все файлы на 4:\\ пропадут!';
+      if (same && c.avail === 'ok') {
+        t += '\n\nСейчас: ' + (c.exists === '1' ? 'образ есть, ' + c.size_mb + ' МБ' : 'образа ещё нет (создастся при запуске)') +
+          '; свободно ' + c.free_mb + ' МБ' + (c.fs && c.fs !== '-' ? ' (' + c.fs + ')' : '') + ', можно до ' + c.max_mb + ' МБ.';
+        if (c.exists === '1' && parseInt(c.size_mb, 10) !== cs.mb)
+          t += '\nРазмер образа (' + c.size_mb + ' МБ) другой: новый размер — только через «Пересоздать».';
+      } else if (same && c.avail) t += '\n\nМесто недоступно: ' + (AVAIL[c.avail] || c.avail);
+      else if (!same) t += '\n\nНовый путь: ' + cardPath() + ' (проверится при сохранении).';
+      show(t, false);
+    },
+    onKey: function (key, it) {
+      if (key === 'Back') { refreshCard().then(mainScreen); return; }
+      if (key === 'SoftLeft') { cardSave(); return; }
+      if (it.k === 'mb') {
+        var i = SIZES.indexOf(cs.mb);
+        if (key === 'ArrowRight') { cs.mb = SIZES[i < 0 ? 2 : Math.min(i + 1, SIZES.length - 1)]; cs.typed = ''; cardDraw(); return; }
+        if (key === 'ArrowLeft') { cs.mb = SIZES[i < 0 ? 2 : Math.max(i - 1, 0)]; cs.typed = ''; cardDraw(); return; }
+        if (/^[0-9]$/.test(key)) { cs.typed = ((cs.typed || '') + key).slice(-4); cs.mb = parseInt(cs.typed, 10); cardDraw(); return; }
+      } else cs.typed = '';
+      if (key !== 'Enter') return;
+      if (it.k === 'on') { cs.on = !cs.on; cardDraw(); }
+      else if (it.k === 'mb') { var j = SIZES.indexOf(cs.mb); cs.mb = SIZES[(j + 1) % SIZES.length]; cs.typed = ''; cardDraw(); }
+      else if (it.k === 'dir') browse(cs.dir);
+      else if (it.k === 'name') {
+        var n = window.prompt('Имя файла образа (.img)', cs.name);
+        if (n) {
+          n = n.trim(); if (!/\.img$/i.test(n)) n += '.img';
+          if (/^[A-Za-z0-9._+-]+$/.test(n) && n.indexOf('..') < 0) cs.name = n; else { cardDraw(); show('Недопустимое имя: ' + n, true); return; }
+        }
+        cardDraw();
+      } else if (it.k === 'save') cardSave();
+      else if (it.k === 'recreate') cardRecreate();
+    }
+  });
+}
+function cardSave(then) {
+  if (busy) return;
+  if (!(cs.mb >= 16 && cs.mb <= 2048)) { show('Размер: 16…2048 МБ', true); return; }
+  busy = true;
+  show('Сохранение…');
+  card('set ' + (cs.on ? 1 : 0) + ' ' + cs.mb + ' ' + cardPath()).then(function (out) {
+    busy = false;
+    if (out.indexOf('ok') !== 0) { show(out.replace(/^error: /, 'Ошибка: '), true); return; }
+    cardLine = getLine(out, 'on=');
+    cs.info = kv(cardLine);
+    if (then) { then(); return; }
+    cardDraw();
+    var c = cs.info;
+    show('Сохранено.' + (cs.on ? (c.exists === '1' ? '\nОбраз ' + c.size_mb + ' МБ: ' + c.path +
+      (parseInt(c.size_mb, 10) !== cs.mb ? '\nРазмер другой, чем выбран: новый размер — только через «Пересоздать».' : '') :
+      '\nОбраз ' + cs.mb + ' МБ создастся при запуске EL71.') : '\nКарта выключена: EL71 без 4:\\.'));
+  }, fail);
+}
+function cardRecreate() {
+  if (busy) return;
+  if (!cs.confirm) {
+    cs.confirm = true;
+    show('ПЕРЕСОЗДАТЬ образ ' + cardPath() + ' размером ' + cs.mb + ' МБ?\nВСЕ файлы на карте 4:\\ будут удалены!\n\n' +
+      'OK ещё раз — да, любая другая клавиша — отмена.', true);
+    return;
+  }
+  cs.confirm = false;
+  cardSave(function () {
+    busy = true;
+    show('Создание образа ' + cs.mb + ' МБ…');
+    card('create force').then(function (out) {
+      busy = false;
+      var ok = /^created/.test(out);
+      card('get').then(function (o2) {
+        cardLine = getLine(o2, 'on='); cs.info = kv(cardLine); cardDraw();
+        show(ok ? 'Готово: пустая карта ' + cs.mb + ' МБ.\n' + cardPath() : out.replace(/^error: /, 'Ошибка: '), !ok);
+      }, fail);
+    }, fail);
+  });
+}
+
+// ---- folder browser (roots: EL71 folder, phone storage, microSD of the Nokia)
+var ROOTNAME = { el71: 'Папка EL71', phone: 'Память телефона', sd: 'Карта microSD' };
+var roots = [];
+function browse(dir) {
+  show('Чтение…');
+  card('roots').then(function (out) {
+    roots = [];
+    out.split('\n').forEach(function (l) {
+      var p = l.trim().split(/\s+/);
+      if (p[0] === 'root') roots.push({ path: p[1], kind: p[2], fs: p[3] || '' });
+    });
+    if (!dir || !roots.some(function (r) { return dir === r.path || dir.indexOf(r.path + '/') === 0; })) browseRoots();
+    else browseDir(dir);
+  }, fail);
+}
+function rootOf(dir) {
+  var best = null;
+  roots.forEach(function (r) { if ((dir === r.path || dir.indexOf(r.path + '/') === 0) && (!best || r.path.length > best.path.length)) best = r; });
+  return best;
+}
+function browseRoots() {
+  var items = roots.map(function (r) {
+    return { t: (ROOTNAME[r.kind] || r.kind) + (r.fs ? ' (' + r.fs + ')' : ''), k: 'root', path: r.path };
+  });
+  if (!roots.some(function (r) { return r.kind === 'sd'; }))
+    items.push({ t: '(карта microSD не вставлена)', k: 'none' });
+  go({
+    sel: 0, sk: ['', 'ОТКРЫТЬ', 'Отмена'], items: items,
+    onSel: function (it) { show(it.path ? it.path : 'Вставьте карту microSD в Nokia — она появится здесь.'); },
+    onKey: function (key, it) {
+      if (key === 'Back') cardDraw();
+      else if (key === 'Enter' && it.path) browseDir(it.path);
+    }
+  });
+}
+function browseDir(dir) {
+  show('Чтение ' + dir + '…');
+  card('ls ' + dir).then(function (out) {
+    var lines = out.split('\n');
+    if (lines[0].indexOf('dir ') !== 0) { browseRoots(); show('Папка недоступна: ' + (AVAIL[lines[0].slice(7)] || lines[0]), true); return; }
+    var head = kv(lines[0]);
+    var items = [{ t: '[Выбрать эту папку]', k: 'here' }, { t: '.. (вверх)', k: 'up' }];
+    lines.slice(1).forEach(function (l) {
+      var m = /^d (.+)$/.exec(l.trim()), f = /^f (\S+) (\d+)$/.exec(l.trim());
+      if (m) items.push({ t: '▸ ' + m[1], k: 'd', name: m[1] });
+      else if (f) items.push({ t: '◆ ' + f[1] + ' (' + f[2] + ' МБ)', k: 'f', name: f[1], mb: parseInt(f[2], 10) });
+    });
+    var r = rootOf(dir), isRoot = !r || r.path === dir;
+    go({
+      sel: 0, sk: ['Выбрать', 'ОТКРЫТЬ', 'Назад'], items: items,
+      onSel: function (it) {
+        var t = dir + '\nСвободно ' + head.free_mb + ' МБ' + (head.fs ? ' (' + head.fs + ')' : '') + ', для нового образа до ' + head.max_mb + ' МБ.';
+        if (it.k === 'f') t += '\n\nOK — использовать этот образ (' + it.mb + ' МБ).';
+        else if (it.k === 'here') t += '\n\nOK — образ «' + cs.name + '» в этой папке.';
+        show(t);
+      },
+      onKey: function (key, it) {
+        var up = function () { if (isRoot) browseRoots(); else browseDir(dir.slice(0, dir.lastIndexOf('/')) || '/'); };
+        if (key === 'Back') { up(); return; }
+        if (key === 'SoftLeft' || (key === 'Enter' && it.k === 'here')) { cs.dir = dir; cs.sel = 2; cardDraw(); return; }
+        if (key !== 'Enter') return;
+        if (it.k === 'up') up();
+        else if (it.k === 'd') browseDir(dir + '/' + it.name);
+        else if (it.k === 'f') { cs.dir = dir; cs.name = it.name; cs.mb = it.mb; cs.sel = 3; cardDraw(); }
+      }
+    });
+  }, fail);
+}
+
+// ------------------------------------------------------------------ keys
+window.addEventListener('keydown', function (e) {
+  var key = e.key;
+  if (key === 'SoftRight' || key === 'Backspace' || key === 'GoBack') key = 'Back';
+  if (!scr) return;
+  if (key === 'ArrowUp' || key === 'ArrowDown') {
+    e.preventDefault();
+    scr.sel = (scr.sel + (key === 'ArrowUp' ? -1 : 1) + scr.items.length) % scr.items.length;
+    if (cs) cs.confirm = false;
+    startConfirmed = false;
+    render();
+    return;
+  }
+  if (['Enter', 'Back', 'SoftLeft', 'ArrowLeft', 'ArrowRight'].indexOf(key) >= 0 || /^[0-9]$/.test(key)) {
+    e.preventDefault();
+    if (key !== 'Enter') { if (cs) cs.confirm = false; startConfirmed = false; }
+    if (busy && key !== 'Back') return;
+    scr.onKey(key, scr.items[scr.sel]);
+  }
+});
+mainScreen();
+refreshCard().then(function () { if (scr && scr.items[0].k === 'run') mainScreen(); });

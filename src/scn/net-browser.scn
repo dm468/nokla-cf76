@@ -1,0 +1,26 @@
+# internet: idle -> main menu -> Internet (globe) -> "Internet" (home page); shots along the way
+wait 110
+shot idle
+key ret
+wait 6
+key up
+wait 2
+key right
+wait 2
+key ret
+wait 6
+key down
+wait 1
+key down
+wait 1
+key down
+wait 1
+shot inet
+key ret
+wait 15
+shot page1
+wait 20
+shot page2
+wait 25
+shot page3
+quit

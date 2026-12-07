@@ -1,0 +1,34 @@
+# camera: take a photo, leave the camera, open My stuff -> Pictures and view the newest picture
+# (run: tools/run-pc.sh cam-save)
+wait 90
+key ret
+wait 8
+key left
+wait 3
+key ret
+wait 10
+shot view
+key ret
+wait 8
+shot photo
+wait 10
+key red
+wait 4
+key ret
+wait 4
+key down
+wait 1
+key down
+wait 1
+key ret
+wait 5
+key down
+wait 1
+shot mystuff
+key ret
+wait 6
+shot pictures
+key ret
+wait 8
+shot picture
+quit

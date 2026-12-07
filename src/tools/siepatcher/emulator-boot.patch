@@ -1,0 +1,14 @@
+--- a/cmd/chaosloader/main.go
++++ b/cmd/chaosloader/main.go
+@@ -61,7 +61,10 @@
+ 			fmt.Printf("Cannot instantiate new phone connection: %v\n", err)
+ 			os.Exit(1)
+ 		}
+-
++	}
++	// el71-native: the upstream -emulator branch never booted the loader (chaos stayed nil -> panic); boot the
++	// emulator exactly like a phone.
++	if !*useFullFlash {
+ 		var loader []byte
+ 		if *chaosLoader != "" {
+ 			loader, err = os.ReadFile(*chaosLoader)

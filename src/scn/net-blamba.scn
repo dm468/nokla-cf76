@@ -1,0 +1,109 @@
+# internet, real WAP site: idle -> Internet -> Enter URL -> wap.blamba.de -> Yes; then follow links (pages + wbmp images)
+wait 60
+shot idle
+key ret
+wait 6
+key up
+wait 2
+key right
+wait 2
+key ret
+wait 6
+key down
+wait 1
+key ret
+wait 4
+key 9 0.1
+wait 0.25
+key 2 0.1
+wait 0.25
+key 7 0.1
+wait 0.25
+key 0 0.1
+wait 0.25
+key 2 0.1
+wait 0.25
+key 2 0.1
+wait 0.25
+key 5 0.1
+wait 0.25
+key 5 0.1
+wait 0.25
+key 5 0.1
+wait 0.25
+key 2 0.1
+wait 0.25
+key 6 0.1
+wait 0.25
+key 2 0.1
+wait 0.25
+key 2 0.1
+wait 0.25
+wait 1.5
+key 2 0.1
+wait 0.25
+key 0 0.1
+wait 0.25
+key 3 0.1
+wait 0.25
+wait 1.5
+key 3 0.1
+wait 0.25
+key 3 0.1
+wait 0.25
+wait 1.5
+shot typed0
+key ret
+wait 2
+key ret
+wait 3
+shot after0
+key lsoft
+wait 3
+wait 5
+shot u0_05
+wait 10
+shot u0_15
+# follow links: Polyphonic (MIDI), back, Games & Apps, a game page, back x2, Color logos
+key down
+wait 1
+key ret
+wait 10
+shot link1
+key rsoft
+wait 5
+shot back1
+key down
+wait 0.5
+key down
+wait 0.5
+key down
+wait 0.5
+key down
+wait 0.5
+key down
+wait 0.5
+shot sel2
+key ret
+wait 10
+shot link2
+key down
+wait 0.5
+key ret
+wait 10
+shot link3
+key rsoft
+wait 5
+key rsoft
+wait 5
+shot back3
+key down
+wait 0.5
+key down
+wait 0.5
+key ret
+wait 10
+shot link4
+wait 10
+shot link4b
+quit

@@ -1,0 +1,7 @@
+src/dsplle/ — DSP low-level emulation for --dsp=lle (dev/dsp_lle.c).
+Copied from pmb887x-emu-web, qemu commit 133f91266b, hw/arm/pmb887x/dsp/ (core.c/h, runtime.c/h, peripheral.c/h,
+peripheral/*.c -> p_*.c, config.h, signals.h, tcg.h) and gen/dsp.h (-> gen_dsp.h), gen/cpu_modules.c (pmb8876 DSP
+layout -> cfg_pmb8876.c): GPL-2.0-or-later (QEMU / pmb887x-emu).  teak_interp.c is a plain-C transliteration of
+that tree's dsp/tcg.c (same license).  Local changes: QEMU/glib shims (dsp_compat.h), GSM-only peripherals replaced
+by register files (p_gsmstubs.c), shared RAM redirected to the runner's DSP RAM alias (runtime.c), wasm-only checks
+dropped.  runner/dsprom/0801-*.bin: PMB8876 DSP mask ROM dump from pmb887x-emu-web bsp/rom/dsp/ (embedded by rom.S).

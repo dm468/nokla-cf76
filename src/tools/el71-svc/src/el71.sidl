@@ -1,0 +1,30 @@
+// El71 — api-daemon remote service that starts / stops EL71 mode on the Nokia 2780 Flip.
+//
+// The KaiOS app "EL71" calls it like OStore calls Sideload. The child daemon is not root
+// (uid 10000 + id), so the work is done by /data/local/el71n/el71.sh through /system/xbin/su
+// (the jailbreak's su daemon runs the command as root outside api-daemon, detached).
+// Gated by the existing `sideload` permission: Gecko only grants permissions listed in its
+// PermissionsTable (in /system), and an own permission would need a /system change.
+
+#[rust:not-tracked]
+interface El71Factory {
+    // Start EL71 mode detached (KaiOS stops a second later). Returns "starting" or "running".
+    fn start() -> str, str
+
+    // Start the flash mode ("Режим прошивки": el71.sh flash, detached; KaiOS stops, the Nokia screen shows the
+    // status, siepatcher / V_Klay connect over adb forward tcp:2771). Returns "starting" or "running".
+    fn start_flash() -> str, str
+
+    // Ask EL71 to exit (el71.sh stop, detached); KaiOS comes back by itself.
+    fn stop() -> str, str
+
+    // One-line state: output of el71.sh status (first line).
+    fn status() -> str, str
+
+    // Memory card 4:\ settings and folder browser: output of el71.sh card ARGS (get | roots | ls DIR |
+    // set ON MB PATH | create [force]).  ARGS: only A-Z a-z 0-9 space . _ - + / (checked here and in el71.sh).
+    fn card(args: str) -> str, str
+}
+
+#[permission=sideload]
+service El71: El71Factory

@@ -1,0 +1,25 @@
+# IPC side of the M1-T10 run (tools/ipc-client.py, wall clock from the connection ~0-3 s after the runner start).
+# 1) idle at ~124 s: joystick centre -> main menu, END -> idle.
+# 2) after ~60 s without keys the firmware blanks the screen (black frame, as the phone's power saving);
+#    the firmware also auto-locks the keypad: END wakes it (-> idle), ret then only shows the keylock hint
+#    (key icon in the status bar, soft-key labels gone) - observed on every run, firmware behaviour.
+wait 124
+shot idle
+key ret
+wait 10
+shot menu
+key f4
+wait 8
+shot idle2
+wait 70
+shot dark
+key f4
+wait 6
+shot idle
+key ret
+wait 10
+shot locked
+key f4
+wait 6
+shot idle2
+quit

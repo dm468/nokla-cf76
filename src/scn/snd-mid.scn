@@ -1,0 +1,31 @@
+# sound task: My stuff -> Sounds -> the .mid entry (MIDI: DSP synth?), then the Ringtones folder list
+wait 110
+key ret
+wait 4
+key down
+wait 2
+key down
+wait 2
+key ret
+wait 5
+key ret
+wait 5
+key down
+wait 1
+key down
+wait 2
+shot sel
+key ret
+wait 8
+shot mid
+key f4
+wait 3
+key up
+wait 1
+key ret
+wait 5
+shot ringtones
+key down
+wait 1
+shot ringtones2
+quit

@@ -1,0 +1,4 @@
+# M2-T5: free play on the phone with the Nokia keys (FB=1 EVDEV=1 tools/run-phone.sh play); exits after 15 min or by
+# the emergency combo (* + # 1 s, END 3 s)
+wait 900
+quit

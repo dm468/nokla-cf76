@@ -1,0 +1,30 @@
+# sound task: My stuff -> Sounds -> ProSlide -> play WAVs (dev/dsp_audio.c + snd.c, sink per --snd)
+wait 110
+shot idle
+key ret
+wait 4
+key down
+wait 2
+key down
+wait 2
+key ret
+wait 5
+key ret
+wait 5
+key ret
+wait 4
+shot proslide
+key ret
+wait 6
+shot play1
+key f4
+wait 3
+shot back1
+key down
+wait 2
+key ret
+wait 6
+shot play2
+key f4
+wait 3
+quit

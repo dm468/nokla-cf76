@@ -1,0 +1,14 @@
+# camera: open the EL71 camera app through the main menu (Menu -> Camera, row 2 left) (run: tools/run-pc.sh cam-open)
+wait 90
+shot idle
+key ret
+wait 8
+key left
+wait 3
+shot menu
+key ret
+wait 12
+shot cam1
+wait 8
+shot cam2
+quit

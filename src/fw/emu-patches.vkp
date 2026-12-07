@@ -1,0 +1,7 @@
+;EL71v45 - ONLY for the pmb887x emulator copy (emu/el71-emu.bin), never for the phone
+;l1bbc frame handler A0984E2E: re-entry check -> SExit 0 l1bbc (the emulator's TDMA timing), skip it
+0984E40: 06D0 06E0
+;same handler, frame-timing checks (SExit 10/11/12 l1bbc) - fire when several emulators run at once
+0984E5C: 06D2 06E0
+0984E78: 06D9 06E0
+0984E94: 06D2 06E0

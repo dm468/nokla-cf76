@@ -1,0 +1,32 @@
+# EL71 slider (Nokia flip) + red key: run tools/run-pc.sh slider-red -- --sexit=warn
+# A8DF31CC = firmware slider state (IsSliderClosed: 0 open, 1 closed), A8D86ED8+4 = hall decoder state
+wait 100
+peek A8DF31CC 2
+shot idle-open
+key red
+wait 2
+shot open-red-powermenu
+key rsoft
+wait 2
+shot back-idle
+flip close
+wait 3
+peek A8DF31CC 2
+peek A8D86ED8 12
+shot closed
+key red
+wait 2
+shot closed-red
+flip open
+wait 3
+peek A8DF31CC 2
+shot reopened
+key red
+wait 2
+shot reopened-red-powermenu
+key rsoft
+wait 2
+key red 3
+wait 10
+shot after-long-red
+quit

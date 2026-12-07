@@ -1,0 +1,32 @@
+# internet speed test (hostnet): idle -> Internet -> Bookmarks -> first bookmark ("Ex" = example.com) -> Yes;
+# with EL71_NET_REDIR=80=127.0.0.1:8080 + adb reverse the page comes from a PC test server; shots along the way
+wait 60
+shot idle
+key ret
+wait 6
+key up
+wait 2
+key right
+wait 2
+key ret
+wait 6
+key down
+wait 1
+key down
+wait 1
+key ret
+wait 6
+shot bookmarks
+key ret
+wait 4
+shot bm1
+key f1
+wait 5
+shot p05
+wait 5
+shot p10
+wait 10
+shot p20
+wait 20
+shot p40
+quit

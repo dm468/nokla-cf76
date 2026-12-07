@@ -1,0 +1,20 @@
+# Bluetooth OBEX FTP + bigger OPP test: the PC (obexctl) browses EL71 at ~40 s, pushes 100 KB at ~75 s; OK on dialogs
+wait 40
+shot t40
+wait 8
+shot t48
+key ret
+wait 4
+shot t52
+key ret
+wait 10
+shot t62
+wait 18
+shot t80
+key ret
+wait 4
+shot t84
+key ret
+wait 30
+shot t114
+quit

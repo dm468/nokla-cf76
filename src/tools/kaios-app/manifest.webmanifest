@@ -1,0 +1,35 @@
+{
+  "name": "EL71",
+  "id": "el71",
+  "short_name": "EL71",
+  "description": "BenQ-Siemens EL71 firmware, native (el71-native)",
+  "lang": "ru",
+  "start_url": "index.html",
+  "display": "fullscreen",
+  "background_color": "#000000",
+  "theme_color": "#e8701e",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "icon56.png",
+      "sizes": "56x56",
+      "type": "image/png"
+    },
+    {
+      "src": "icon112.png",
+      "sizes": "112x112",
+      "type": "image/png"
+    }
+  ],
+  "b2g_features": {
+    "permissions": {
+      "sideload": {}
+    },
+    "origin": "el71",
+    "developer": {
+      "name": "el71-native"
+    },
+    "version": "2.5.0",
+    "focus_color": "#e8701e"
+  }
+}

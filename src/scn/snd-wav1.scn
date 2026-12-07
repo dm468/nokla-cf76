@@ -1,0 +1,20 @@
+# sound task: My stuff -> Sounds -> ProSlide -> play the first WAV
+wait 110
+key ret
+wait 4
+key down
+wait 2
+key down
+wait 2
+key ret
+wait 5
+key ret
+wait 5
+key ret
+wait 4
+key ret
+wait 6
+shot play1
+key f4
+wait 2
+quit

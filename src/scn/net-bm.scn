@@ -1,0 +1,27 @@
+# internet: idle -> main menu -> Internet (globe) -> Bookmarks -> first bookmark
+wait 60
+shot idle
+key ret
+wait 6
+key up
+wait 2
+key right
+wait 2
+key ret
+wait 6
+key down
+wait 1
+key down
+wait 1
+key ret
+wait 6
+shot bookmarks
+key ret
+wait 8
+shot bm1
+key f1
+wait 20
+shot page1
+wait 30
+shot page2
+quit

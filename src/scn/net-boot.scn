@@ -1,0 +1,4 @@
+# internet (netfw + runner/src/hostnet.c): boot, wait for the auto-connect (10 s after idle), idle screen
+wait 150
+shot idle
+quit

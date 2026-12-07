@@ -1,0 +1,5 @@
+# M2-T4 smoke of the fb0 backend (FB=1 tools/run-phone.sh fb-short): 30 s of boot on the Nokia screen, one fb0 read-back
+wait 30
+shot boot30
+wait 4
+quit

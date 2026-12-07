@@ -1,0 +1,3 @@
+# hold the runner (memory card copy over OBEX), stopped early by SIGINT
+wait 1800
+quit

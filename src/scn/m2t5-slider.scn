@@ -1,0 +1,22 @@
+# M2-T5 PC check: the firmware auto-locks the keypad when the display times out; "open slider to release" ->
+# flip close + flip open (GPIO OPEN_CLOSE_SW2 via EXTI) must unlock it, then ret opens the main menu
+wait 120
+shot idle
+wait 70
+key red
+wait 3
+shot locked
+key ret
+wait 3
+shot lockpopup
+wait 3
+flip close
+wait 3
+shot closed
+flip open
+wait 3
+shot opened
+key ret
+wait 6
+shot menu
+quit

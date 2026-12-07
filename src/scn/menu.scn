@@ -1,0 +1,11 @@
+# idle -> main menu (joystick centre) -> back to idle (END); references scn/ref/{idle,menu,idle2}.png
+# (the same steps as ref-emu.scn, which produced the references in pmb887x-emu)
+wait 120
+shot idle
+key ret
+wait 10
+shot menu
+key f4
+wait 8
+shot idle2
+quit

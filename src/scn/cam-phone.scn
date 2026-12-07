@@ -1,0 +1,36 @@
+# camera on the phone: take a photo, keep EL71 up 100 s (pull it: EL71_CABLE=2793 + tools/el71-obex.sh), then
+# My stuff -> Pictures -> last picture -> view (run: FB=1 EL71_CABLE=2793 tools/run-phone.sh cam-phone camphoto)
+wait 90
+key ret
+wait 8
+key left
+wait 3
+key ret
+wait 12
+shot view
+key ret
+wait 8
+shot photo
+wait 100
+key red
+wait 4
+key ret
+wait 4
+key down
+wait 1
+key down
+wait 1
+key ret
+wait 5
+key down
+wait 1
+key ret
+wait 6
+key up
+wait 2
+shot pictures
+key ret
+wait 8
+shot picture
+wait 3
+quit

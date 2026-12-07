@@ -1,0 +1,263 @@
+/* dev/tpu.c — TPU F6400000 registers (counter frame, INT0 = Nucleus tick IRQ 119, INT1 IRQ 120, GP SRC 113..117).
+ * M1-T5 (DESIGN §4.6, C §6).  Timing part of pmb887x-emu tpu.c (GPL-2.0): counter clock fSYS/RMC/L*K/6, frame =
+ * OVERFLOW+1 ticks, INTn fires when the in-frame counter reaches INTn.  With fSYS 52 MHz, K/L = 1/4 and
+ * OVERFLOW = 0x270F the frame is 10000 / 2.1667 MHz = 4.615 ms (216.7 ticks/s).
+ * Not modelled: RF/GSM event RAM (F6401000.., dev/baseband.c stores it), OFFSET/SKIP/CORRECTION frame tweaks
+ * (stored + logged once), counter reads: TPU_COUNTER returns tpu_qbit() (baseband.h, DESIGN §1: "small number").
+ * No tick is lost: frames that pass while SRC0 is still pending are counted and re-raised one by one after the
+ * firmware clears the request (tick hook ITCM 0x67C writes SRC0 |= CLRR), at least TPU_CATCHUP_NS apart: the tick
+ * hook clears the request before it runs the L1 frame handler, and back-to-back ticks would starve the HISRs the
+ * tick activates (L1 A0984EAE SExits "frame handler re-entered" if H_GSMFRM did not run in between).
+ * Register alias (M2-T2): the L1 per-frame code reaches the TPU through literals that tools/mkimage.py redirected
+ * (patches/mmio-alias.tsv) to MMIO_ALIAS_TPU, a plain RW page here (~15 register accesses per frame, no traps).
+ * Guest writes there take effect at the next sync: any trapped TPU access, every INT0/INT1 frame callback and
+ * every guest idle (vcpu idle hook) — i.e. before the frame they program, as on the hardware where these
+ * registers act at frame boundaries.  After a sync the page mirrors the model (COUNTER = tpu_qbit()).
+ * Thread F only. */
+#include <stdio.h>
+#include <string.h>
+#include "dev.h"
+#include "irq.h"
+#include "log.h"
+#include "timers.h"
+#include "decode.h"
+#include "pmb_mod.h"
+#include "sysregs.h"
+#include "baseband.h"
+#include "mem.h"
+#include "vcpu.h"
+#include <sys/mman.h>
+
+#define TPU_REGS_SIZE 0x1000u
+#define TPU_ALIAS_REGS 0x100u                /* registers 0x00..0xFC are synced with the alias page */
+#define TPU_BACKLOG_MAX 64
+#define TPU_CATCHUP_NS  1000000ull   /* queued ticks: 1 ms apart (catch-up at ~4.6x the nominal rate) */
+
+static struct {
+    pmod_clc_t clc;
+    uint32_t w[TPU_REGS_SIZE / 4];          /* plain storage for everything not modelled */
+    uint32_t overflow, intr[2], param, gsmclk[3], K, L;
+    pmod_src_t src[2], gp_src[5], rfssc_src;
+    htimer_t *t_int[2], *t_catchup[2];
+    uint32_t freq;
+    uint64_t frame_ns_x1000;                /* frame length in ps (keeps 4.615384 ms exact enough) */
+    bool enabled;
+    unsigned backlog[2];
+    uint64_t fired[2], dropped[2];
+} tpu;
+
+static volatile uint32_t *alias;           /* MMIO_ALIAS_TPU page (guest-visible copy of the registers) */
+static uint32_t alias_mirror[TPU_ALIAS_REGS / 4];   /* what the model last put into the page */
+static bool alias_syncing, alias_full_done;
+static uint64_t alias_applied;
+static uint32_t tpu_read(void *o, uint32_t off, unsigned size);
+static void tpu_write(void *o, uint32_t off, uint32_t val, unsigned size);
+
+/* apply guest writes made in the alias page, then refresh the page from the model */
+static void tpu_alias_sync(void)
+{
+    if (!alias || alias_syncing) return;
+    alias_syncing = true;
+    bool applied = false;
+    for (uint32_t a = 0; a < TPU_ALIAS_REGS; a += 4) {
+        uint32_t v = alias[a / 4];
+        if (v == alias_mirror[a / 4] || a == TPU_COUNTER || a == TPU_ID) continue;
+        alias_applied++;
+        applied = true;
+        tpu_write(NULL, a, v, 4);
+    }
+    if (applied || !alias_full_done) {          /* full refresh only after changes */
+        for (uint32_t a = 0; a < TPU_ALIAS_REGS; a += 4) alias[a / 4] = alias_mirror[a / 4] = tpu_read(NULL, a, 4);
+        alias_full_done = true;
+    } else {                                    /* registers that change on their own: counter, interrupt requests */
+        static const uint8_t live[] = { TPU_COUNTER, TPU_RFSSC_SRC, TPU_GP_SRC0, TPU_GP_SRC1, TPU_GP_SRC2, TPU_GP_SRC3,
+                                        TPU_GP_SRC4, TPU_SRC0, TPU_SRC1 };
+        for (unsigned i = 0; i < ARRAY_SIZE(live); i++)
+            alias[live[i] / 4] = alias_mirror[live[i] / 4] = tpu_read(NULL, live[i], 4);
+    }
+    alias_syncing = false;
+}
+
+static uint64_t ticks_to_ps(uint64_t ticks) { return tpu.freq ? ticks * 1000000000000ull / tpu.freq : 0; }
+
+static uint64_t last_raise[2];
+
+static void raise_int(int i)
+{
+    if (tpu.src[i].value & MOD_SRC_SRR) return;
+    if (!tpu.backlog[i]) return;
+    uint64_t now = host_now_ns();
+    if (last_raise[i] && now - last_raise[i] < TPU_CATCHUP_NS) {   /* too close to the previous tick */
+        if (!htimer_active(tpu.t_catchup[i])) htimer_mod(tpu.t_catchup[i], last_raise[i] + TPU_CATCHUP_NS);
+        return;
+    }
+    last_raise[i] = now;
+    tpu.backlog[i]--;
+    pmod_src_update(&tpu.src[i], 0, MOD_SRC_SETR);
+}
+
+static void catchup_cb(void *o) { tpu_alias_sync(); raise_int((int)(intptr_t)o); }
+
+static void int_cb(void *o)
+{
+    int i = (int)(intptr_t)o;
+    tpu_alias_sync();
+    tpu.fired[i]++;
+    if (tpu.backlog[i] < TPU_BACKLOG_MAX) tpu.backlog[i]++;
+    else if (!tpu.dropped[i]++) LOGW("tpu", "INT%d backlog full (%d frames): firmware does not take tick IRQs", i, TPU_BACKLOG_MAX);
+    raise_int(i);
+}
+
+/* recompute counter clock and (re)start the INT timers when timing parameters changed */
+static void tpu_update(bool force)
+{
+    uint32_t rmc = pmod_clc_rmc(&tpu.clc);
+    uint32_t ftpu = rmc ? cgu_fsys() / rmc : 0;
+    if (tpu.gsmclk[2] & (TPU_GSMCLK3_INIT | TPU_GSMCLK3_LOAD)) {
+        tpu.K = (tpu.gsmclk[0] & TPU_GSMCLK1_K) >> TPU_GSMCLK1_K_SHIFT;
+        tpu.L = (tpu.gsmclk[1] & TPU_GSMCLK2_L) >> TPU_GSMCLK2_L_SHIFT;
+        tpu.gsmclk[2] &= ~(TPU_GSMCLK3_INIT | TPU_GSMCLK3_LOAD);
+    }
+    uint32_t f;
+    if (!tpu.L || !tpu.K) f = ftpu / 6;
+    else f = (uint32_t)((uint64_t)ftpu / tpu.L * tpu.K / 6);
+    bool en = pmod_clc_enabled(&tpu.clc) && f && (tpu.param & TPU_PARAM_TINI) && tpu.overflow >= 2;
+    uint64_t frame_ps = 0;
+    if (en) { tpu.freq = f; frame_ps = ticks_to_ps((uint64_t)tpu.overflow + 1); }
+    if (!force && en == tpu.enabled && f == tpu.freq && frame_ps == tpu.frame_ns_x1000) return;
+    bool was = tpu.enabled;
+    tpu.enabled = en;
+    tpu.freq = f;
+    tpu.frame_ns_x1000 = frame_ps;
+    for (int i = 0; i < 2; i++) {
+        if (!en) tpu.backlog[i] = 0;                 /* TINI=0 / CLC off restarts the counter: queued frames go */
+        if (!en || tpu.intr[i] > tpu.overflow) { htimer_stop(tpu.t_int[i]); continue; }
+        /* frame restarts now; INTi fires intr[i] ticks into every frame */
+        uint64_t period = frame_ps / 1000, first = ticks_to_ps(tpu.intr[i]) / 1000;
+        htimer_periodic_at(tpu.t_int[i], host_now_ns() + (first ? first : period), period);
+    }
+    if (en != was || en)
+        LOGI("tpu", "%s: counter %u Hz (fSYS %u / RMC %u, K/L %u/%u), frame %u ticks = %.4f ms, INT0 %u INT1 %u (pc=%08x)",
+             en ? "running" : "stopped", f, cgu_fsys(), rmc, tpu.K, tpu.L, tpu.overflow + 1, frame_ps / 1e9, tpu.intr[0],
+             tpu.intr[1], bus_cur_pc);
+}
+
+static uint32_t tpu_read(void *o, uint32_t off, unsigned size)
+{
+    uint32_t a = off & ~3u, v;
+    switch (a) {
+    case TPU_CLC: v = pmod_clc_get(&tpu.clc); break;
+    case TPU_ID: v = 0xF021C012; break;
+    case TPU_OVERFLOW: v = tpu.overflow; break;
+    case TPU_INT0: v = tpu.intr[0]; break;
+    case TPU_INT1: v = tpu.intr[1]; break;
+    case TPU_PARAM: v = tpu.param; break;
+    case TPU_GSMCLK1: case TPU_GSMCLK2: case TPU_GSMCLK3: v = tpu.gsmclk[(a - TPU_GSMCLK1) / 4]; break;
+    case TPU_COUNTER: v = tpu_qbit(); break;
+    case TPU_SRC0: case TPU_SRC1: v = pmod_src_get(&tpu.src[(a - TPU_SRC0) / 4]); break;
+    case TPU_GP_SRC0: case TPU_GP_SRC1: case TPU_GP_SRC2: case TPU_GP_SRC3: case TPU_GP_SRC4:
+        v = pmod_src_get(&tpu.gp_src[(a - TPU_GP_SRC0) / 4]);
+        break;
+    case TPU_RFSSC_SRC: v = pmod_src_get(&tpu.rfssc_src); break;
+    default: v = tpu.w[a / 4]; break;
+    }
+    return pmod_rd_sub(v, off, size);
+}
+
+static void tpu_write(void *o, uint32_t off, uint32_t val, unsigned size)
+{
+    uint32_t a = off & ~3u;
+    uint32_t old = tpu_read(o, a, 4);
+    uint32_t v = pmod_wr_sub(old, off, val, size);
+    switch (a) {
+    case TPU_CLC: pmod_clc_set(&tpu.clc, v); break;
+    case TPU_ID: case TPU_COUNTER: return;
+    case TPU_OVERFLOW: tpu.overflow = v & TPU_OVERFLOW_VALUE; break;
+    case TPU_INT0: tpu.intr[0] = v; break;
+    case TPU_INT1: tpu.intr[1] = v; break;
+    case TPU_PARAM: tpu.param = v; break;
+    case TPU_GSMCLK1: case TPU_GSMCLK2: case TPU_GSMCLK3: tpu.gsmclk[(a - TPU_GSMCLK1) / 4] = v; break;
+    case TPU_SRC0: case TPU_SRC1: {
+        int i = (a - TPU_SRC0) / 4;
+        pmod_src_set(&tpu.src[i], v);
+        raise_int(i);                    /* next queued frame (spaced, see header) */
+        return;
+    }
+    case TPU_GP_SRC0: case TPU_GP_SRC1: case TPU_GP_SRC2: case TPU_GP_SRC3: case TPU_GP_SRC4:
+        pmod_src_set(&tpu.gp_src[(a - TPU_GP_SRC0) / 4], v);
+        return;
+    case TPU_RFSSC_SRC: pmod_src_set(&tpu.rfssc_src, v); return;
+    case TPU_OFFSET: case TPU_SKIP: case TPU_CORRECTION:
+        if (v && log_once(0x7B10000000000000ull | a))
+            LOGD("tpu", "+%02x <- %08x (frame adjust not modelled) pc=%08x", a, v, bus_cur_pc);
+        tpu.w[a / 4] = v;
+        return;
+    default: tpu.w[a / 4] = v; return;
+    }
+    tpu_update(false);
+}
+
+/* trapped accesses: bring the model up to date with the alias page first, then mirror the result back */
+static uint32_t tpu_read_trap(void *o, uint32_t off, unsigned size)
+{
+    tpu_alias_sync();
+    uint32_t v = tpu_read(o, off, size);
+    if (alias && off < TPU_ALIAS_REGS) alias[off / 4] = alias_mirror[off / 4] = tpu_read(o, off & ~3u, 4);
+    return v;
+}
+static void tpu_write_trap(void *o, uint32_t off, uint32_t val, unsigned size)
+{
+    tpu_alias_sync();
+    tpu_write(o, off, val, size);
+    if (alias && off < TPU_ALIAS_REGS) alias[off / 4] = alias_mirror[off / 4] = tpu_read(o, off & ~3u, 4);
+}
+static const mmio_ops_t tpu_ops = { tpu_read_trap, tpu_write_trap };
+
+/* host-side read-modify-write of SRC0/SRC1 (irqdeliver.c tick hook prologue, M2-T2) */
+void tpu_src_or(int i, uint32_t bits)
+{
+    uint32_t a = i ? TPU_SRC1 : TPU_SRC0;
+    tpu_write_trap(NULL, a, tpu_read_trap(NULL, a, 4) | bits, 4);
+}
+
+static void tpu_reset(void)
+{
+    for (int i = 0; i < 2; i++) { htimer_stop(tpu.t_int[i]); pmod_src_reset(&tpu.src[i]); tpu.backlog[i] = 0; }
+    for (int i = 0; i < 5; i++) pmod_src_reset(&tpu.gp_src[i]);
+    pmod_src_reset(&tpu.rfssc_src);
+    memset(tpu.w, 0, sizeof tpu.w);
+    tpu.overflow = tpu.intr[0] = tpu.intr[1] = tpu.param = 0;
+    tpu.gsmclk[0] = tpu.gsmclk[1] = tpu.gsmclk[2] = tpu.K = tpu.L = 0;
+    pmod_clc_init(&tpu.clc);
+    tpu.enabled = false;
+    tpu.freq = 0;
+    tpu.frame_ns_x1000 = 0;
+    if (alias) { memset((void *)alias, 0, 0x1000); memset(alias_mirror, 0, sizeof alias_mirror); alias_full_done = false; tpu_alias_sync(); }
+}
+
+static int tpu_init(void)
+{
+    pmod_src_init(&tpu.src[0], PMB8876_TPU_INT0_IRQ);
+    pmod_src_init(&tpu.src[1], PMB8876_TPU_INT1_IRQ);
+    for (int i = 0; i < 5; i++) pmod_src_init(&tpu.gp_src[i], PMB8876_TPU_INT_GP0_IRQ + i);
+    pmod_src_init(&tpu.rfssc_src, -1);
+    tpu.t_int[0] = htimer_new("tpu-int0", int_cb, (void *)0);
+    tpu.t_int[1] = htimer_new("tpu-int1", int_cb, (void *)1);
+    tpu.t_catchup[0] = htimer_new("tpu-catchup0", catchup_cb, (void *)0);
+    tpu.t_catchup[1] = htimer_new("tpu-catchup1", catchup_cb, (void *)1);
+    if (!alias) alias = mem_map_anon(MMIO_ALIAS_TPU, 0x1000, PROT_READ | PROT_WRITE, "tpu-regs-alias");
+    tpu_reset();
+    vcpu_add_idle_hook(tpu_alias_sync);
+    return mmio_map(PMB8876_TPU_BASE, TPU_REGS_SIZE, &tpu_ops, NULL, "tpu");
+}
+
+static void tpu_fini(void)
+{
+    if (tpu.fired[0] || tpu.fired[1])
+        LOGI("tpu", "INT0 frames %llu (dropped %llu, backlog %u), INT1 %llu; alias writes applied %llu",
+             (unsigned long long)tpu.fired[0], (unsigned long long)tpu.dropped[0], tpu.backlog[0],
+             (unsigned long long)tpu.fired[1], (unsigned long long)alias_applied);
+}
+
+/* prio < 150: dev/baseband.c maps its TPU fallback only if F6400000 is still free */
+EL71_DEVICE(tpu, .init = tpu_init, .reset = tpu_reset, .fini = tpu_fini, .prio = 40);

@@ -1,0 +1,21 @@
+# build outputs (src/)
+src/runner/build/
+src/runner/el71run
+src/runner/el71test
+src/runner/evinj
+src/runner/el71d
+src/build/
+src/out/
+src/bin/
+src/tools/siepatcher/work/
+src/tools/camgrab/camgrab
+src/tools/el71-svc/dist/
+src/tools/el71-svc/client/node_modules/
+__pycache__/
+# your own flash dumps: never commit (they contain the IMEI/ESN of that phone)
+src/fw/*.bin
+*.esn
+!phone/el71-native.bin.esn
+*.work
+!phone/user.work
+.~lock.*#

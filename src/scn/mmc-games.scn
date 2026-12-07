@@ -1,0 +1,45 @@
+# memory card task: Games list (0:\Games\Siemens 3D Rally), Applications list (0:\Applications\JBenchmark),
+# then My stuff -> Drive info (free space of 0:\)
+wait 45
+key ret
+wait 4
+key down
+wait 1
+key left
+wait 1
+key ret
+wait 6
+shot games
+key f2
+wait 2
+key down
+wait 1
+key ret
+wait 6
+shot apps
+key f4
+wait 3
+key ret
+wait 5
+key down
+wait 1
+key down
+wait 2
+key ret
+wait 8
+key right
+wait 8
+key f1
+wait 3
+key up
+wait 1
+key up
+wait 2
+key ret
+wait 6
+shot info
+key f2
+wait 2
+key f4
+wait 3
+quit

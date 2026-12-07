@@ -1,0 +1,21 @@
+# M2-T4 acceptance (FB=1 tools/run-phone.sh fb): EL71 idle on the Nokia 2780 screen (fb0), clock updates, backlight
+# follows the firmware (it fades out ~40 s after boot; END wakes it).  Every shot is followed by an fb0 read-back
+# (NN-fb.raw, tools/fb-compare.py).  END in idle only wakes the light (if the keypad auto-locked: "Keypad locked" popup).
+wait 115
+shot idle
+wait 40
+shot idle40
+wait 2
+key red
+wait 4
+shot wake
+wait 30
+key red
+wait 4
+shot wake2
+wait 30
+key red
+wait 4
+shot wake3
+wait 5
+quit

@@ -1,0 +1,17 @@
+# camera: Menu -> Camera (viewfinder), take a photo with the joystick centre (run: tools/run-pc.sh cam-photo)
+wait 90
+key ret
+wait 8
+key left
+wait 3
+key ret
+wait 10
+shot view
+key ret
+wait 3
+shot photo
+wait 8
+shot after
+wait 12
+shot after2
+quit

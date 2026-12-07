@@ -1,0 +1,5 @@
+# boot to the idle screen (as fwsrc/emu/boot.scn); reference: scn/ref/idle.png
+# run: tools/run-pc.sh scn/boot.scn   (shots -> out/boot/NN-NAME.png, log -> out/boot/run.log)
+wait 120
+shot idle
+quit

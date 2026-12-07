@@ -1,0 +1,15 @@
+# INTEGRATION run 2: restart with the kept flash working copy (user.work); idle shot, menu, red key -> switch-off.
+wait 40
+key end
+wait 6
+key pound 2.5
+wait 3
+shot idle
+key ok
+wait 4
+shot menu
+key end
+wait 4
+log switch-off: red key held 3 s
+key end 3.5
+waitexit 120

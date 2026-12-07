@@ -1,0 +1,6 @@
+# --import test: boot, the import runs ~10 s after idle (netfw hook); shots before/after
+wait 150
+shot idle
+wait 400
+shot end
+quit

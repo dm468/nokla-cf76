@@ -1,0 +1,43 @@
+/* input.h — key input into the EL71 keypad model.
+ * Frontends (IPC, evdev, scenario scripts) call key_event(code, down).  The keypad model (T9) registers itself
+ * as the sink and turns it into PORT0..2 bits + IRQ 108/111.  Calls may come from thread H: the sink must only
+ * queue (or the input module queues for it) — key_event() queues and input_poll() (thread F) delivers.
+ *
+ * code = EL71 key: matrix position KEYM(a, b) = siemens-sg2-elka.toml [a, b] or a "whole row" key KEY_ROW(a)
+ * (END_CALL/CAMERA/PTT/VOL_UP/VOL_DOWN = [a, 0..8]).  NOTE (M1-T9, verified on the image): pmb887x-emu reads
+ * the toml pair as [KP_IN, KP_OUT...], so a = input bit, b = output; the out/in names below are historical. */
+#pragma once
+#include "el71.h"
+
+#define KEYM(out, in)  (((out) << 4) | (in))
+#define KEY_ROW(out)   (0x100 | (out))
+#define KEY_OUT(c)     (((c) >> 4) & 0xF)
+#define KEY_IN(c)      ((c) & 0xF)
+#define KEY_IS_ROW(c)  ((c) & 0x100)
+
+enum el71_key {
+    EKEY_NAV_UP = KEYM(0, 3), EKEY_NAV_RIGHT = KEYM(1, 3), EKEY_NAV_CENTER = KEYM(2, 3),
+    EKEY_NAV_LEFT = KEYM(3, 3), EKEY_NAV_DOWN = KEYM(4, 3),
+    EKEY_SEND = KEYM(0, 6), EKEY_MUSIC = KEYM(1, 6), EKEY_PLAY_PAUSE = KEYM(2, 6),
+    EKEY_SOFT_LEFT = KEYM(3, 6), EKEY_SOFT_RIGHT = KEYM(4, 6),
+    EKEY_1 = KEYM(1, 0), EKEY_2 = KEYM(1, 1), EKEY_3 = KEYM(1, 2),
+    EKEY_4 = KEYM(2, 0), EKEY_5 = KEYM(2, 1), EKEY_6 = KEYM(2, 2),
+    EKEY_7 = KEYM(3, 0), EKEY_8 = KEYM(3, 1), EKEY_9 = KEYM(3, 2),
+    EKEY_STAR = KEYM(4, 0), EKEY_0 = KEYM(4, 1), EKEY_HASH = KEYM(4, 2),
+    EKEY_END_CALL = KEY_ROW(0), EKEY_CAMERA = KEY_ROW(1), EKEY_PTT = KEY_ROW(2),
+    EKEY_VOL_UP = KEY_ROW(3), EKEY_VOL_DOWN = KEY_ROW(4),
+};
+
+void key_event(int code, int down);          /* any thread */
+int  input_poll(void);                       /* thread F: deliver queued events to the sink; returns count */
+
+typedef void (*key_sink_fn)(int code, int down);
+void input_set_sink(key_sink_fn fn);         /* keypad model */
+
+/* Separate non-key switches (flip/slider -> GPIO OPEN_CLOSE_SW2 + EXTI), routed the same way. */
+enum { SW_SLIDER = 1 };
+void switch_event(int sw, int state);
+typedef void (*switch_sink_fn)(int sw, int state);
+void input_set_switch_sink(switch_sink_fn fn);
+
+int key_from_name(const char *name);         /* "NAV_UP", "1", "SOFT_LEFT"... -> code, -1 if unknown */

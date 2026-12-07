@@ -1,0 +1,9 @@
+# M1-T10 acceptance run (tools/t10.sh): idle after 120 s, then >= 60 s more (no SExit allowed) while an external
+# IPC client (scn/t10-ipc.scn via tools/ipc-client.py) opens the menu twice (also after the display went dark).
+wait 120
+shot idle
+wait 60
+shot idle60
+wait 70
+shot end
+quit

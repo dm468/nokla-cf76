@@ -1,0 +1,69 @@
+/* input.c — key/switch event queue (any thread -> thread F) and sink registration (input.h). */
+#include <string.h>
+#include <strings.h>
+#include <stdlib.h>
+#include "input.h"
+#include "log.h"
+
+#define QLEN 256
+static struct { int kind, code, val; } q[QLEN];
+static volatile unsigned q_head, q_tail;   /* single consumer (F); producers serialised by a spin flag */
+static volatile int q_lock;
+static key_sink_fn key_sink;
+static switch_sink_fn sw_sink;
+
+void input_set_sink(key_sink_fn fn) { key_sink = fn; }
+void input_set_switch_sink(switch_sink_fn fn) { sw_sink = fn; }
+
+static void push(int kind, int code, int val)
+{
+    while (__atomic_exchange_n(&q_lock, 1, __ATOMIC_ACQUIRE)) ;
+    unsigned h = q_head;
+    if (h - q_tail < QLEN) {
+        q[h % QLEN].kind = kind; q[h % QLEN].code = code; q[h % QLEN].val = val;
+        __atomic_store_n(&q_head, h + 1, __ATOMIC_RELEASE);
+    } else LOGW("input", "queue full, event dropped");
+    __atomic_store_n(&q_lock, 0, __ATOMIC_RELEASE);
+}
+
+void key_event(int code, int down) { push(0, code, down); }
+void switch_event(int sw, int state) { push(1, sw, state); }
+
+int input_poll(void)
+{
+    int n = 0;
+    while (q_tail != __atomic_load_n(&q_head, __ATOMIC_ACQUIRE)) {
+        unsigned t = q_tail;
+        int kind = q[t % QLEN].kind, code = q[t % QLEN].code, val = q[t % QLEN].val;
+        __atomic_store_n(&q_tail, t + 1, __ATOMIC_RELEASE);
+        if (kind == 0) {
+            if (key_sink) key_sink(code, val);
+            else LOGW("input", "key %03x %s dropped: no keypad model", code, val ? "down" : "up");
+        } else {
+            if (sw_sink) sw_sink(code, val);
+            else LOGW("input", "switch %d=%d dropped: no sink", code, val);
+        }
+        n++;
+    }
+    return n;
+}
+
+static const struct { const char *name; int code; } names[] = {
+    { "NAV_UP", EKEY_NAV_UP }, { "UP", EKEY_NAV_UP }, { "NAV_DOWN", EKEY_NAV_DOWN }, { "DOWN", EKEY_NAV_DOWN },
+    { "NAV_LEFT", EKEY_NAV_LEFT }, { "LEFT", EKEY_NAV_LEFT }, { "NAV_RIGHT", EKEY_NAV_RIGHT }, { "RIGHT", EKEY_NAV_RIGHT },
+    { "NAV_CENTER", EKEY_NAV_CENTER }, { "CENTER", EKEY_NAV_CENTER }, { "OK", EKEY_NAV_CENTER },
+    { "SEND", EKEY_SEND }, { "MUSIC", EKEY_MUSIC }, { "PLAY_PAUSE", EKEY_PLAY_PAUSE },
+    { "SOFT_LEFT", EKEY_SOFT_LEFT }, { "LSOFT", EKEY_SOFT_LEFT }, { "SOFT_RIGHT", EKEY_SOFT_RIGHT }, { "RSOFT", EKEY_SOFT_RIGHT },
+    { "1", EKEY_1 }, { "2", EKEY_2 }, { "3", EKEY_3 }, { "4", EKEY_4 }, { "5", EKEY_5 }, { "6", EKEY_6 },
+    { "7", EKEY_7 }, { "8", EKEY_8 }, { "9", EKEY_9 }, { "0", EKEY_0 }, { "*", EKEY_STAR }, { "STAR", EKEY_STAR },
+    { "#", EKEY_HASH }, { "HASH", EKEY_HASH },
+    { "END_CALL", EKEY_END_CALL }, { "END", EKEY_END_CALL }, { "POWER", EKEY_END_CALL }, { "CAMERA", EKEY_CAMERA },
+    { "PTT", EKEY_PTT }, { "VOL_UP", EKEY_VOL_UP }, { "VOL_DOWN", EKEY_VOL_DOWN },
+};
+
+int key_from_name(const char *name)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(names); i++)
+        if (!strcasecmp(names[i].name, name)) return names[i].code;
+    return -1;
+}

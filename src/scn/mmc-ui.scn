@@ -1,0 +1,35 @@
+# memory card 4:\ (dev/mmc.c): My stuff -> card tab (+ Options), then 150 s for OBEX from the PC
+# (run: EL71_CABLE=2795 tools/run-phone.sh mmc-ui NAME -- --mmc /data/local/tmp/el71n/mmctest.img)
+wait 60
+shot idle
+key ret
+wait 5
+key down
+wait 1
+key down
+wait 2
+shot sel
+key ret
+wait 8
+shot mystuff
+key right
+wait 8
+shot card
+key f1
+wait 3
+shot opts
+key up
+wait 2
+shot optlast
+key ret
+wait 5
+shot optlast2
+key f2
+wait 2
+key f2
+wait 2
+wait 150
+shot end
+key f4
+wait 3
+quit

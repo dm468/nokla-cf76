@@ -1,0 +1,39 @@
+# internet download test (hostnet): bookmark "Ex" with EL71_NET_REDIR -> PC test page whose first link is a file; select it
+# with EL71_NET_REDIR=80=127.0.0.1:8080 + adb reverse the page comes from a PC test server; shots along the way
+wait 60
+shot idle
+key ret
+wait 6
+key up
+wait 2
+key right
+wait 2
+key ret
+wait 6
+key down
+wait 1
+key down
+wait 1
+key ret
+wait 6
+shot bookmarks
+key ret
+wait 4
+shot bm1
+key f1
+wait 8
+shot page
+key ret
+wait 5
+shot dl05
+key ret
+wait 5
+shot dl10
+wait 15
+shot dl25
+key ret
+wait 10
+shot dl35
+wait 20
+shot dl55
+quit

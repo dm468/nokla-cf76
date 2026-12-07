@@ -1,0 +1,149 @@
+# hle.tsv - HLE entry points patched into el71-native.bin by tools/mkimage.py (DESIGN 3.4, D 6, B 4-6).
+# Columns (TAB-separated):
+#   addr    hex address in the image (A0000000..). For LIT: address of the 32-bit literal word.
+#   mode    A   = ARM function entry: 8 bytes := E51FF004 (ldr pc,[pc,#-4]) + .word slot_addr
+#           T   = THUMB function entry (address even, called with bit0 set): bx pc;nop + ARM ldr pc (12 or 14 bytes)
+#           LIT = literal word := slot_addr (ITCM veneers "ldr pc,[pc,#-4]; .word 0x14xx")
+#           RET = 4 bytes := E12FFF1E (bx lr), no slot
+#   slot    0..511; slot_addr = 0x0F000000 + 8*slot (the runner fills the slot with "ldr pc,[pc,#-4]; .word stub")
+#           Several LIT rows may share one slot (same stub). '-' for RET.
+#   stub    C name of the host stub (unique per slot)
+#   args    stub parameters (CP accessors: pCP,opc1,CRn,CRm,opc2,rd|wr), '-' if none
+#   expect  first original word in the base image (hex, little-endian value); mkimage refuses to patch on mismatch
+#   note    free text
+# Slot ranges: 1-31 Nucleus TCT/TMT, 32-47 IRQ mask, 48-63 idle/WFI veneers, 64-191 CP15/CP14 accessors,
+#              192-255 misc, 256-511 free (later: STM A12DFE74/A12DFEB8, LCD A051D8FC, ...).
+# Other agents: append rows with a new unique slot; keep the columns.
+# Slots 400-402 are RESERVED without rows: runner/src/hostnet.c binds them at start (hostnet_tx/rx/ctl); the netfw code
+# in the image (patches/vkp.list) calls 0x0F000C80/C88/C90 directly. Do not use them here.
+# addr	mode	slot	stub	args	expect	note
+A00A2910	A	1	TCT_Control_Interrupts	-	e10f2000	vcpsr I/F + TCD_Interrupt_Level
+A00A293C	A	2	TCT_Local_Control_Interrupts	-	e10f3000	vcpsr
+A00A2954	A	3	TCT_Restore_Interrupts	-	e10f2000	vcpsr + deliver pending
+A00A2B74	A	4	TCT_Schedule	-	e51f129c	host scheduler; WFI when nothing ready
+A00A2C08	A	5	TCT_Control_To_System	-	e10f0000	solicited frame -> Schedule
+A00A2C80	A	6	TCT_Signal_Exit	-	e10f3000	as ref tct.S
+A00A2D00	A	7	TCT_Protect	-	e51f141c	ref tct.S + vcpsr
+A00A2D68	A	8	TCT_Unprotect	-	e51f1484	may Control_To_System
+A00A2DC8	A	9	TCT_Unprotect_Specific	-	e51f14e4	
+A00A2E70	A	10	TCT_Protect_Switch	-	e10f1000	
+A00A2EB8	A	11	TCT_Schedule_Protected	-	e92d5ff0	branches into Schedule body A00A2BB8
+A00A2F18	A	12	TCT_Interrupt_Context_Save	-	e51f161c	part of IRQ trampoline
+A00A302C	A	13	TCT_Interrupt_Context_Restore	-	e51f1730	part of IRQ trampoline
+A00A3074	A	14	TCT_Activate_HISR	-	e52d4004	
+A00A3104	A	15	TCT_HISR_Shell	-	e51f0820	hcb+0x44() loop on activation_count, no svc
+A00A323C	A	16	TMT_Adjust_Timer	-	e10f3000	vcpsr
+A00A3294	A	17	nu_thread_ctx_hook	-	e51fd01c	Siemens: *A8EA9924 = tcb[0xB0]/hcb[0x60]; original sets sp!
+A00A32E0	A	18	nu_hisr_enter_user	-	e92d401f	Siemens: HCB+0x5C counter--, 0 on entry -> ERC_System_Error(5)
+A00A3338	A	19	nu_resume_irq_frame	-	e59f10c4	return into type-1 frame (ldm ^)
+A00A3370	A	20	nu_resume_irq_frame_nested	-	e59f308c	nested IRQ return
+A00A33A4	A	21	nu_get_cpsr	-	e10f0000	return vcpsr (109 callers)
+A00A33AC	A	22	nu_start_scheduler	-	e10f1000	SYS+mask, sp=System_Stack -> Schedule
+A00A33D0	A	23	nu_resume_solicited_frame	-	e1a0200d	return into type-0 frame (ldm ^)
+A00A33F4	A	24	nu_set_cpsr	-	e12ff000	vcpsr = r0 (from NU_USER_MODE via A009E080)
+A009D4B0	A	25	ERC_System_Error	-	e92d4038	probe: log + emulate push/ldr r5, continue A009D4B8 (nucleus.c)
+A07FCA28	A	32	irq_save	-	e10f0000	r0=vcpsr&0xC0; vcpsr|=0xC0 (272 callers)
+A07FCA48	A	33	irq_restore	-	e10f1000	vcpsr=(vcpsr&~0xC0)|r0; deliver pending (189 callers)
+A07FCA68	A	34	irq_enable	-	e10f0000	
+A07FCA78	A	35	irq_disable	-	e10f0000	
+A07FCA88	A	36	fiq_enable	-	e10f0000	
+A07FCA98	A	37	fiq_disable	-	e10f0000	
+A07FEBF0	LIT	48	wfi_frames	-	00001530	veneer A07FEBEC -> ITCM 0x1530: sleep n TDMA frames, return slept
+A07FEBF8	LIT	49	wfi_deep	-	00001424	veneer A07FEBF4 -> ITCM 0x1424 (WFI + SDRAM self-refresh)
+A07FEC00	LIT	50	wfi	-	00001420	veneer A07FEBFC -> ITCM 0x1420 (drain WB + WFI)
+A07FF3F8	LIT	51	wfi_1404	-	00001404	veneer A07FF3F4 -> ITCM 0x1404 (flash driver wait)
+A12F94C0	LIT	51	wfi_1404	-	00001404	veneer A12F94BC (RAM code copy A8FA7000+) -> ITCM 0x1404
+A08060A0	LIT	52	itcm_45c	-	0000045c	veneer A080609C -> ITCM 0x45C: not analysed, log+stop
+A07FCF60	A	64	cp15_mrc_0_c0_c0_0	p15,0,c0,c0,0,rd	ee100f10	CP accessor (r0 in/out)
+A07FCF6C	A	65	cp15_mrc_0_c0_c0_1	p15,0,c0,c0,1,rd	ee100f30	CP accessor (r0 in/out)
+A07FCF78	A	66	cp15_mrc_0_c0_c0_2	p15,0,c0,c0,2,rd	ee100f50	CP accessor (r0 in/out)
+A07FCF84	A	67	cp15_mrc_0_c1_c0_0	p15,0,c1,c0,0,rd	ee110f10	CP accessor (r0 in/out)
+A07FCF8C	A	68	cp15_mcr_0_c1_c0_0	p15,0,c1,c0,0,wr	ee010f10	CP accessor (r0 in/out)
+A07FCFA4	A	69	cp15_mrc_0_c2_c0_0	p15,0,c2,c0,0,rd	ee120f10	CP accessor (r0 in/out)
+A07FCFAC	A	70	cp15_mcr_0_c2_c0_0	p15,0,c2,c0,0,wr	ee020f10	CP accessor (r0 in/out)
+A07FCFC4	A	71	cp15_mrc_0_c3_c0_0	p15,0,c3,c0,0,rd	ee130f10	CP accessor (r0 in/out)
+A07FCFCC	A	72	cp15_mcr_0_c3_c0_0	p15,0,c3,c0,0,wr	ee030f10	CP accessor (r0 in/out)
+A07FCFE4	A	73	cp15_mrc_0_c5_c0_0	p15,0,c5,c0,0,rd	ee150f10	CP accessor (r0 in/out)
+A07FCFEC	A	74	cp15_mcr_0_c5_c0_0	p15,0,c5,c0,0,wr	ee050f10	CP accessor (r0 in/out)
+A07FD004	A	75	cp15_mrc_0_c5_c0_1	p15,0,c5,c0,1,rd	ee150f30	CP accessor (r0 in/out)
+A07FD00C	A	76	cp15_mcr_0_c5_c0_1	p15,0,c5,c0,1,wr	ee050f30	CP accessor (r0 in/out)
+A07FD024	A	77	cp15_mrc_0_c6_c0_0	p15,0,c6,c0,0,rd	ee160f10	CP accessor (r0 in/out)
+A07FD02C	A	78	cp15_mcr_0_c6_c0_0	p15,0,c6,c0,0,wr	ee060f10	CP accessor (r0 in/out)
+A07FD044	A	79	cp15_mcr_0_c7_c7_0	p15,0,c7,c7,0,wr	ee070f17	CP accessor (r0 in/out)
+A07FD05C	A	80	cp15_mcr_0_c7_c5_0	p15,0,c7,c5,0,wr	ee070f15	CP accessor (r0 in/out)
+A07FD070	A	81	cp15_mcr_0_c7_c5_1	p15,0,c7,c5,1,wr	ee070f35	CP accessor (r0 in/out)
+A07FD084	A	82	cp15_mcr_0_c7_c5_2	p15,0,c7,c5,2,wr	ee070f55	CP accessor (r0 in/out)
+A07FD098	A	83	cp15_mcr_0_c7_c13_1	p15,0,c7,c13,1,wr	ee070f3d	CP accessor (r0 in/out)
+A07FD0B0	A	84	cp15_mcr_0_c7_c6_0	p15,0,c7,c6,0,wr	ee070f16	CP accessor (r0 in/out)
+A07FD0C4	A	85	cp15_mcr_0_c7_c6_1	p15,0,c7,c6,1,wr	ee070f36	CP accessor (r0 in/out)
+A07FD0D8	A	86	cp15_mcr_0_c7_c6_2	p15,0,c7,c6,2,wr	ee070f56	CP accessor (r0 in/out)
+A07FD0EC	A	87	cp15_mcr_0_c7_c10_1	p15,0,c7,c10,1,wr	ee070f3a	CP accessor (r0 in/out)
+A07FD100	A	88	cp15_mcr_0_c7_c10_2	p15,0,c7,c10,2,wr	ee070f5a	CP accessor (r0 in/out)
+A07FD114	A	89	cp15_mcr_0_c7_c14_1	p15,0,c7,c14,1,wr	ee070f3e	CP accessor (r0 in/out)
+A07FD128	A	90	cp15_mcr_0_c7_c14_2	p15,0,c7,c14,2,wr	ee070f5e	CP accessor (r0 in/out)
+A07FD140	A	91	cp15_mrc_0_c7_c10_3	p15,0,c7,c10,3,rd	ee170f7a	CP accessor (r0 in/out)
+A07FD14C	A	92	cp15_mrc_0_c7_c14_3	p15,0,c7,c14,3,rd	ee170f7e	CP accessor (r0 in/out)
+A07FD158	A	93	cp15_mcr_0_c7_c10_4	p15,0,c7,c10,4,wr	ee070f9a	CP accessor (r0 in/out)
+A07FD170	A	94	cp15_mcr_0_c8_c7_0	p15,0,c8,c7,0,wr	ee080f17	CP accessor (r0 in/out)
+A07FD184	A	95	cp15_mcr_0_c8_c7_1	p15,0,c8,c7,1,wr	ee080f37	CP accessor (r0 in/out)
+A07FD19C	A	96	cp15_mcr_0_c8_c5_0	p15,0,c8,c5,0,wr	ee080f15	CP accessor (r0 in/out)
+A07FD1B0	A	97	cp15_mcr_0_c8_c5_1	p15,0,c8,c5,1,wr	ee080f35	CP accessor (r0 in/out)
+A07FD1C8	A	98	cp15_mcr_0_c8_c6_0	p15,0,c8,c6,0,wr	ee080f16	CP accessor (r0 in/out)
+A07FD1DC	A	99	cp15_mcr_0_c8_c6_1	p15,0,c8,c6,1,wr	ee080f36	CP accessor (r0 in/out)
+A07FD1F4	A	100	cp15_mrc_0_c9_c0_0	p15,0,c9,c0,0,rd	ee190f10	CP accessor (r0 in/out)
+A07FD1FC	A	101	cp15_mcr_0_c9_c0_0	p15,0,c9,c0,0,wr	ee090f10	CP accessor (r0 in/out)
+A07FD214	A	102	cp15_mrc_0_c9_c0_1	p15,0,c9,c0,1,rd	ee190f30	CP accessor (r0 in/out)
+A07FD21C	A	103	cp15_mcr_0_c9_c0_1	p15,0,c9,c0,1,wr	ee090f30	CP accessor (r0 in/out)
+A07FD234	A	104	cp15_mrc_0_c9_c1_1	p15,0,c9,c1,1,rd	ee190f31	CP accessor (r0 in/out)
+A07FD23C	A	105	cp15_mcr_0_c9_c1_1	p15,0,c9,c1,1,wr	ee090f31	CP accessor (r0 in/out)
+A07FD254	A	106	cp15_mrc_0_c9_c1_0	p15,0,c9,c1,0,rd	ee190f11	CP accessor (r0 in/out)
+A07FD25C	A	107	cp15_mcr_0_c9_c1_0	p15,0,c9,c1,0,wr	ee090f11	CP accessor (r0 in/out)
+A07FD274	A	108	cp15_mrc_0_c10_c0_0	p15,0,c10,c0,0,rd	ee1a0f10	CP accessor (r0 in/out)
+A07FD27C	A	109	cp15_mcr_0_c10_c0_0	p15,0,c10,c0,0,wr	ee0a0f10	CP accessor (r0 in/out)
+A07FD294	A	110	cp15_mrc_0_c13_c0_0	p15,0,c13,c0,0,rd	ee1d0f10	CP accessor (r0 in/out)
+A07FD29C	A	111	cp15_mcr_0_c13_c0_0	p15,0,c13,c0,0,wr	ee0d0f10	CP accessor (r0 in/out)
+A07FD2B4	A	112	cp15_mrc_0_c13_c0_1	p15,0,c13,c0,1,rd	ee1d0f30	CP accessor (r0 in/out)
+A07FD2BC	A	113	cp15_mcr_0_c13_c0_1	p15,0,c13,c0,1,wr	ee0d0f30	CP accessor (r0 in/out)
+A07FD2D4	A	114	cp15_mrc_0_c15_c0_0	p15,0,c15,c0,0,rd	ee1f0f10	CP accessor (r0 in/out)
+A07FD2DC	A	115	cp15_mcr_0_c15_c0_0	p15,0,c15,c0,0,wr	ee0f0f10	CP accessor (r0 in/out)
+A07FD2F4	A	116	cp15_mrc_0_c15_c1_0	p15,0,c15,c1,0,rd	ee1f0f11	CP accessor (r0 in/out)
+A07FD2FC	A	117	cp15_mcr_0_c15_c1_0	p15,0,c15,c1,0,wr	ee0f0f11	CP accessor (r0 in/out)
+A07FD314	A	118	cp15_mrc_1_c15_c1_0	p15,1,c15,c1,0,rd	ee3f0f11	CP accessor (r0 in/out)
+A07FD31C	A	119	cp15_mcr_1_c15_c1_0	p15,1,c15,c1,0,wr	ee2f0f11	CP accessor (r0 in/out)
+A07FD328	A	120	cp15_mrc_7_c15_c0_0	p15,7,c15,c0,0,rd	eeff0f10	CP accessor (r0 in/out)
+A07FD330	A	121	cp15_mcr_7_c15_c0_0	p15,7,c15,c0,0,wr	eeef0f10	CP accessor (r0 in/out)
+A07FD33C	A	122	cp15_mrc_7_c15_c1_0	p15,7,c15,c1,0,rd	eeff0f11	CP accessor (r0 in/out)
+A07FD344	A	123	cp15_mcr_7_c15_c1_0	p15,7,c15,c1,0,wr	eeef0f11	CP accessor (r0 in/out)
+A07FD350	A	124	cp14_mrc_7_c0_c0_0	p14,7,c0,c0,0,rd	eef00e10	CP accessor (r0 in/out)
+A07FD35C	A	125	cp14_mcr_7_c0_c0_0	p14,7,c0,c0,0,wr	eee00e10	CP accessor (r0 in/out)
+A07FD368	A	126	cp14_mrc_7_c1_c0_0	p14,7,c1,c0,0,rd	eef10e10	CP accessor (r0 in/out)
+A07FD370	A	127	cp14_mcr_7_c1_c0_0	p14,7,c1,c0,0,wr	eee10e10	CP accessor (r0 in/out)
+A07FD37C	A	128	cp14_mrc_7_c2_c0_0	p14,7,c2,c0,0,rd	eef20e10	CP accessor (r0 in/out)
+A07FD384	A	129	cp14_mcr_7_c2_c0_0	p14,7,c2,c0,0,wr	eee20e10	CP accessor (r0 in/out)
+A07FD390	A	130	cp14_mrc_7_c3_c0_0	p14,7,c3,c0,0,rd	eef30e10	CP accessor (r0 in/out)
+A07FD398	A	131	cp14_mcr_7_c3_c0_0	p14,7,c3,c0,0,wr	eee30e10	CP accessor (r0 in/out)
+A07FD3A0	A	132	cp14_mcr_7_c4_c0_0	p14,7,c4,c0,0,wr	eee40e10	CP accessor (r0 in/out)
+A0A94534	A	192	jvm_cache_flush	-	e10f2000	JVM code cache flush (r0=start,r1=len): __builtin___clear_cache; contains svc 0x9F0002
+A07FB8A4	A	193	dcache_inv_4k	-	e92d0006	D-cache invalidate 4 KB by MVA from r0 (no-op on host)
+A009B878	RET	-	NU_USER_MODE	-	e3500000	bx lr: svc0->NOP keeps the TCB counter at 0
+A12F9474	RET	-	NU_USER_MODE_veneer	-	e51ff004	veneer (RAM code copy) to A009B878 -> bx lr
+A00A31D0	RET	-	nu_spsr_svc	-	e92d0001	Siemens SPSR:=SVC helper (msr spsr) -> bx lr
+A12DFE74	A	256	stm_time64	-	e92d4038	M1-T5: STM 64-bit time (TIM0 + CAP) -> r0:r1 from the STM model
+A12DFE9C	A	257	stm_now	-	e59f0068	M1-T5: r0 = STM TIM0
+A12DFEA8	A	258	stm_elapsed	-	e59f105c	M1-T5: r0 = TIM0 - r0
+A12DFEB8	A	259	stm_delay_us	-	e3500000	M1-T5: busy-wait r0 STM ticks (1 us) -> host sleep
+A009CD50	A	260	nu_sleep_probe	-	e3500000	M1-T5: NU_Sleep probe (logs call/return, then TCC_Task_Sleep A009C484 as the original)
+A054872C	A	261	scu_chipid_fmt	-	e59f0024	M2-T2: r0 = SCU CHIPID (F4400060) mixed with r1; ~210 traps/s in idle
+A04D1B6C	A	262	gpio_set_pin	-	e59f0050	M2-T2: GPIO pin r1 DATA := (r2 == 1), returns old; 3 traps x ~160/s (L1 pin 107)
+A054ED34	A	263	sccu_cal_restart	-	e59f0154	M2-T2: SCCU SLPCTRL calibration restart; 8 traps x ~60/s
+A054ED6C	A	264	sccu_cal_done	-	e59f111c	M2-T2: SCCU calibration done check; 4 traps x ~60/s
+A01A86C8	A	265	PWCS_UpdateCapacity	-	e92d4008	hwlink.c: periodic capacity update -> Nokia level/charger with --hw sys (else replays original)
+A060A604	A	266	lcd_dif_cmd	-	e3a02000	java speed: LCD command word via DIF (6 traps/call, ~14 calls/frame)
+A0608AE0	A	267	lcd_dif_data	-	e3a02000	java speed: LCD data word via DIF (6 traps/call, ~12 calls/frame)
+A00BB740	A	268	jvm_list_find	-	e92d401c	java speed: JVM list search (node[+8]==*r0, next +0x14), ~15% of guest time in JBenchmark
+A0608B1C	A	269	dif_cmd_mode	-	e3a00000	lcd speed: DIF command mode (identity mux), 16 traps/call, ~3 calls/frame
+A060ADFC	A	270	dif_pixel_mode	-	e3a00000	lcd speed: DIF pixel mode (byte-swap mux), 14 traps/call, 1 call/frame
+A0546F68	A	271	dmac_tc_clear	-	e2401024	lcd speed: DMAC TC clear by IRQ number, 2 traps/call, ~8 calls/frame
+A0547824	A	272	dma_start	-	e92d4010	lcd speed: DMA channel start (5 regs + enable; the guest callback returns to runner slot 498), 7 traps/packet
+A060B3E8	A	273	dif_set_dmae	-	e51f0ae0	lcd speed: DIF DMAE := r1, 1 trap per DMA packet
+A051E560	A	274	lcd_job_kick	-	e1a0100b	display job queue: no surplus 0x1843 step message when the LCD state machine is busy (GBS pool exhaustion under Java, SExit A009429A)

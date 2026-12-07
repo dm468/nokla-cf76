@@ -1,0 +1,22 @@
+# camera video on the phone: Menu -> Camera -> video tab, record 10 s, stop (saves 0:\Videos\videoNNN.3gp), keep
+# EL71 up 70 s to pull it over the cable (run: EL71_CABLE=2797 tools/run-phone.sh cam-video-phone NAME; then
+# tools/el71-obex.sh with EL71_OBEX_PORT=2797)
+wait 90
+key ret
+wait 8
+key left
+wait 3
+key ret
+wait 12
+key right
+wait 5
+shot vview
+key ret
+wait 4
+shot rec
+wait 6
+key ret
+wait 12
+shot saved
+wait 70
+quit

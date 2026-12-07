@@ -1,0 +1,20 @@
+# Java speed (jb): explore the menu path to Games after importing JBenchmark.jar (--import ...=0:\Games\JBenchmark.jar)
+wait 120
+key ret
+wait 5
+shot menu
+key down
+wait 2
+key left
+wait 2
+shot dice
+key ret
+wait 6
+shot games
+key ret
+wait 6
+shot games2
+key down
+wait 2
+shot games3
+quit

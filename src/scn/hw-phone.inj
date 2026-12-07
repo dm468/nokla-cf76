@@ -1,0 +1,21 @@
+# battery+HW phone test (FB=1 EVDEV=1 INJ=hw-phone.inj tools/run-phone.sh none hwphone -- --hw sys,dump):
+# idle with the real battery, long '#' (Silent toggle -> firmware vibra?), flip close (panel off) / open (panel on)
+wait 45
+key end
+wait 3
+shot idle
+key pound 2.5
+wait 5
+shot hash1
+key pound 2.5
+wait 5
+shot hash2
+flip close
+wait 8
+shot closed
+flip open
+wait 6
+key end
+wait 3
+shot reopened
+wait 5
