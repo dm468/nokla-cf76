@@ -205,7 +205,7 @@ int main(int argc, char **argv)
     if (list) { dev_list(LOG_INFO); return 0; }
     ipc_init(g_opts.png_dir, g_opts.ipc_addr);
     evdev_init();       /* after ipc_init (SIGUSR2 exit path); sets the slider pin from the flip state */
-    if (fb_opt_dev) sublcd_init();   /* Nokia outer display status screen (EL71 mode only; EL71_SUBLCD=0: off) */
+    if (fb_opt_dev) sublcd_init();   /* Nokia outer display: EL71 screen / status screen (EL71 mode only; EL71_SUBLCD) */
     at_exit_hook(dev_fini_all);
     at_exit_hook(exit_stats);
     if (log_level >= LOG_DBG) mem_dump_maps(LOG_DBG);

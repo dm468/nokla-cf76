@@ -10,6 +10,9 @@
  *   autobaud (ABCON.ABEN): "AT"/"at" only sets ABSTAT (lower case = "at", as the emu), then ABDET; other bytes wait
  *   up to 300 ms for the firmware to switch the detector off, then are dropped.
  *   DMA (DMAE) is not modelled (the EL71 AT/OBEX driver uses PIO; a DMAE write is logged).
+ *   Fast paths (2026-12-08, image with hle.tsv slots 276/277; see "fast paths" below): the RX IRQ handler runs in
+ *   C over all waiting bytes (no rate limit, TMO after a batch), TX sends EL71_CABLE_TXBURST bytes per TX event
+ *   (paced at EL71_CABLE_TXRATE), a TX watchdog (EL71_CABLE_TXKICK) restarts armed TX requests left unstarted.
  * Host side: env EL71_CABLE=PORT (or HOST:PORT; default host 127.0.0.1) -> thread "cable" listens there, one client at
  * a time ("cable plugged" while connected).
  * Cable detect: the firmware sees the DCA-510 data cable through the slot lines AC_RX/AC_RTS (GPIO inputs, 1 = cable).
@@ -34,11 +37,14 @@
 #include <unistd.h>
 #include "dev.h"
 #include "decode.h"
+#include "hle.h"
 #include "ipc.h"
 #include "log.h"
 #include "pmb_mod.h"
 #include "sysregs.h"
 #include "timers.h"
+#include "vic.h"
+#include "vcpu.h"
 
 #define FIFO_MAX 8
 #define RING 65536
@@ -61,6 +67,7 @@ static struct {
     /* host link */
     int enabled, trace;
     unsigned rate;             /* bytes per second into the FIFO */
+    unsigned fast_rate;        /* EL71_CABLE_FASTRATE: the same with the fast paths (0 = no limit) */
     unsigned budget;           /* bytes left in the current ms */
     uint64_t budget_ms;
     pthread_mutex_t mu;
@@ -70,6 +77,12 @@ static struct {
     int wake[2];
     htimer_t *tick, *txdone;
     uint64_t n_conn, tx_drop;
+    /* bulk paths (HLE slots 276/277, see below): once the image has them, the rate limit is off */
+    int fast;
+    uint64_t tx_last_ns, tx_kicks, rx_last_ns;   /* rx_last_ns: last RX handler run (fast path TMO) */      /* last TX activity; TX restarts by the watchdog in tick() */
+    int tx_kick, tmo_batch;             /* tmo_batch: EL71_CABLE_TMO=batch (TMO after a batch, not per arrival) */                        /* EL71_CABLE_TXKICK=0: no watchdog */
+    unsigned tx_burst, tx_rate, rx_batch;   /* rx_batch: EL71_CABLE_RXBATCH read requests per RX interrupt */         /* EL71_CABLE_TXRATE: bytes/s of the fast TX path (1000000) */                  /* EL71_CABLE_TXBURST: bytes per TX interrupt with the fast path (4096) */
+    uint64_t hle_rx_calls, hle_rx_bytes, hle_tx_calls, hle_tx_bytes;
 } u = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake = { -1, -1 } };
 
 static const int usart0_lines[8] = { 4, 5, 6, 7, 8, 9, 10, 11 };
@@ -99,8 +112,10 @@ static void trace_bytes(const char *dir, const uint8_t *p, unsigned n)
 
 static int budget_take(void)
 {
+    unsigned rate = u.fast ? u.fast_rate : u.rate;
+    if (!rate) return 1;
     uint64_t ms = host_now_ns() / 1000000u;
-    if (ms != u.budget_ms) { u.budget_ms = ms; u.budget = u.rate / 1000u ? u.rate / 1000u : 1; }
+    if (ms != u.budget_ms) { u.budget_ms = ms; u.budget = rate / 1000u ? rate / 1000u : 1; }
     if (!u.budget) return 0;
     u.budget--;
     return 1;
@@ -164,24 +179,16 @@ static unsigned rx_pump(void)
     if (n) {
         u.rx_bytes += n;
         if (u.trace) trace_bytes("rx", tmp, n);
-        if (u.tmo) pmod_srb_set_isr(&u.srb, USART_ISR_TMO);
+        if (u.tmo && (!u.fast || !u.tmo_batch)) pmod_srb_set_isr(&u.srb, USART_ISR_TMO);
         if (rx_irq_cond()) pmod_srb_set_isr(&u.srb, USART_ISR_RX);
     }
     return n;
 }
 
 /* ---------------------------------------------------------------- TX */
-static void tx_byte(uint8_t ch)
+static void tx_log(uint8_t ch)         /* counter + per-line debug log of the transmitted text */
 {
     u.tx_bytes++;
-    if (u.enabled) {
-        pthread_mutex_lock(&u.mu);
-        if (u.connected) {
-            if (ring_used(&u.tx) < RING) u.tx.b[u.tx.wr++ % RING] = ch;
-            else u.tx_drop++;
-        }
-        pthread_mutex_unlock(&u.mu);
-    }
     if (ch == '\n' || ch == '\r' || u.nline >= sizeof u.line - 1) {
         if (u.nline) { u.line[u.nline] = 0; LOGD("uart0", "%s", u.line); }
         u.nline = 0;
@@ -190,8 +197,22 @@ static void tx_byte(uint8_t ch)
     u.line[u.nline++] = (ch >= 0x20 && ch < 0x7F) ? (char)ch : '.';
 }
 
+static void tx_byte(uint8_t ch)
+{
+    if (u.enabled) {
+        pthread_mutex_lock(&u.mu);
+        if (u.connected) {
+            if (ring_used(&u.tx) < RING) u.tx.b[u.tx.wr++ % RING] = ch;
+            else u.tx_drop++;
+        }
+        pthread_mutex_unlock(&u.mu);
+    }
+    tx_log(ch);
+}
+
 static void tx_flush_signal(void)
 {
+    u.tx_last_ns = host_now_ns();
     if (u.enabled && u.wake[1] >= 0) { char c = 1; ssize_t r = write(u.wake[1], &c, 1); (void)r; }
 }
 
@@ -350,10 +371,236 @@ static void txdone(void *o)
     pmod_srb_set_isr(&u.srb, USART_ISR_TB | USART_ISR_TX);
 }
 
+/* ---------------------------------------------------------------- fast paths (HLE, 2026-12-08)
+ * Profile (PC, OBEX put): the firmware's cable driver reads in 1-byte "buffers": the upper layer keeps up to 20
+ * one-byte read requests queued (descriptors TAB[21..40], TAB = *(A053455C), current index *(A0534558)), and the RX
+ * IRQ handler A0533D4C completes ONE request per interrupt: ICR ack (write + read back), FSTAT, RXB, completion
+ * callback, RX mask off/on through A04C17A4 (IMSC read + write + read back each), TMO := 0 / TMO := next timeout,
+ * FSTAT again, ISR := RX to re-raise itself.  ~12 traps (~4-5 us each on the Nokia) + an IRQ entry per byte:
+ * ~17 KB/s.  TX (A053424C) wrote 8 bytes per TX IRQ (FIFO 8 - TXFFL), 1 trap per byte.
+ * Now (patches/hle.tsv slots 276/277):
+ *   276 A0533D4C (whole RX handler): the same steps in C on the model registers (no traps), and instead of
+ *       "ISR := RX, return, interrupt again" it loops while bytes are waiting and the next request is armed (at most
+ *       RX_PER_IRQ per interrupt).  The completion callbacks (*(G+28), *(G+36), G = *(A0534560)) stay guest code
+ *       (hle_call_guest, still in IRQ context: vcpu I/mode are untouched).  A04C17A4 (RX mask) is done in C when
+ *       called inside an ISR (*(A8D95C10) != 0, its plain path); otherwise the guest function runs.
+ *   277 A0534354 (TX "rsbs r3,r3,#8; beq"): r1 = descriptor (d+4 data pointer), r2 = bytes it may send now.  Sends
+ *       up to TX_BURST at once instead of 8, continues at A053437C with r2 = sent (the guest advances d+4 / d+24).
+ * With the HLE image the byte rate limit (EL71_CABLE_RATE) is off: the firmware is fed as fast as it reads. */
+#define TX_BURST 4096
+#define RX_PER_IRQ 512
+
+static inline uint32_t gw(uint32_t a) { return *(volatile uint32_t *)(uintptr_t)a; }
+static inline void gw_set(uint32_t a, uint32_t v) { *(volatile uint32_t *)(uintptr_t)a = v; }
+
+/* bytes the guest may take now (FIFO, then the host ring when the receiver is on and not autobauding) */
+static unsigned rx_take(uint8_t *dst, unsigned max)
+{
+    unsigned k = 0, n = 0;
+    while (k < max && k < u.rxn) { dst[k] = (uint8_t)u.rxf[k]; k++; }
+    if (k) {
+        memmove(u.rxf, u.rxf + k, (u.rxn - k) * sizeof u.rxf[0]);
+        u.rxn -= k;
+    }
+    if (k < max && !u.rxn && u.enabled && can_receive() && !(u.abcon & USART_ABCON_ABEN)) {
+        pthread_mutex_lock(&u.mu);
+        unsigned avail = ring_used(&u.rx);
+        while (k + n < max && avail && budget_take()) { dst[k + n] = u.rx.b[u.rx.rd++ % RING]; avail--; n++; }
+        pthread_mutex_unlock(&u.mu);
+        if (n) {
+            u.rx_bytes += n;
+            if (u.trace) trace_bytes("rx", dst + k, n);
+            if (u.tmo && !u.tmo_batch) pmod_srb_set_isr(&u.srb, USART_ISR_TMO);    /* as rx_pump: data arrived */
+        }
+    }
+    if (!u.rxn) rx_pump();              /* keep FSTAT != 0 while more is pending */
+    return k + n;
+}
+
+static uint32_t fstat_level(void) { return reg_read(USART_FSTAT) & 0xFF; }
+
+/* A04C17A4(mask, set): USART0 IMSC := (IMSC & mask) [set != 1] or IMSC | (*(A8D87538) & mask) [set == 1], with the
+ * shadow *(A8D87530) &= / |= mask; IMSC written through A0548668 (write, read back, dummy read of F2800000) */
+static void rx_imsc(uint32_t mask, uint32_t set, uint32_t sp)
+{
+    const uint32_t in_isr = gw(0xA04C1798u), shadow = gw(0xA04C17A0u), enable = gw(0xA04C1790u);
+    if (!gw(in_isr)) {                  /* outside an ISR it also updates task counters / may reschedule */
+        uint32_t a[2] = { mask, set };
+        hle_call_guest(0xA04C17A4u, a, 2, sp);
+        return;
+    }
+    uint32_t v;
+    if (set != 1) { gw_set(shadow, gw(shadow) & mask); v = reg_read(USART_IMSC) & mask; }
+    else { gw_set(shadow, gw(shadow) | mask); v = reg_read(USART_IMSC) | (gw(enable) & mask); }
+    reg_write(USART_IMSC, v);
+    uint32_t dummy;
+    bus_host_access++;
+    bus_read(gw(0xA0548710u), 4, &dummy);
+    bus_host_access--;
+}
+
+static void rx_irq_body(cpu_regs_t *r);
+static void hle_cable_rx_irq(cpu_regs_t *r)
+{
+    uint64_t before = u.hle_rx_bytes;
+    rx_irq_body(r);
+    /* receive timeout: the old model raised TMO with every byte that entered the FIFO; the firmware needs it (the
+     * "+++" escape back to AT mode is recognised from it).  Here: once a batch was taken and the line is idle */
+    if (u.tmo_batch && u.tmo && u.hle_rx_bytes != before && !u.rxn) {
+        pthread_mutex_lock(&u.mu);
+        unsigned pend = ring_used(&u.rx);
+        pthread_mutex_unlock(&u.mu);
+        if (!pend) pmod_srb_set_isr(&u.srb, USART_ISR_TMO);
+    }
+}
+
+static void rx_irq_body(cpu_regs_t *r)
+{
+    const uint32_t IDX = gw(0xA0534558u), TAB = gw(0xA053455Cu), G = gw(0xA0534560u), P = gw(0xA0534564u);
+    const uint32_t sp = r->r[13] & ~7u;
+    if (!u.fast) {
+        u.fast = 1;
+        LOGI("cable", "fast RX/TX paths active (HLE A0533D4C/A0534354): no rate limit");
+    }
+    u.hle_rx_calls++;
+    u.rx_last_ns = host_now_ns();
+    reg_write(USART_ICR, USART_ICR_RX);                 /* A0548690(ICR, RX): ack (+ read back) */
+    for (unsigned it = 0;; it++) {
+        uint32_t idx = gw(IDX), d = gw(TAB + 4 * idx);
+        if (!gw(d + 28)) return;                        /* no read request armed */
+        gw_set(d + 28, 2);
+        uint32_t buf = gw(d + 4), c = gw(d + 24), size = gw(d + 8);
+        if (!buf) gw_set(d + 24, fstat_level());
+        else if (gw(G + 4)) {
+            if (c < size) { *(volatile uint8_t *)(uintptr_t)(buf + c) = *(volatile uint8_t *)(uintptr_t)G; gw_set(d + 24, c + 1); }
+        } else if (c < size) {
+            unsigned n = rx_take((uint8_t *)(uintptr_t)(buf + c), size - c);
+            u.hle_rx_bytes += n;
+            gw_set(d + 24, c + n);
+        }
+        d = gw(TAB + 4 * idx);
+        c = gw(d + 24);
+        if (c < gw(d + 8)) return;                      /* request not complete yet */
+        buf = gw(d + 4);
+        gw_set(d + 24, 0);
+        if (gw(d + 16) == 1) {
+            uint32_t a[3] = { 1, gw(d), buf ? c : 0 };
+            hle_call_guest(gw(G + 28), a, 3, sp);
+        }
+        if (!*(volatile uint8_t *)(uintptr_t)(gw(TAB + 4 * gw(IDX)) + 20)) {
+            rx_imsc(~(uint32_t)USART_ISR_RX, 0, sp);
+            reg_write(USART_TMO, 0);
+            gw_set(gw(TAB + 4 * gw(IDX)) + 28, 0);
+            uint32_t pp = gw(P);
+            if (gw(pp) == 1) {
+                gw_set(pp, 0);
+                uint32_t a[1] = { 0x100 };
+                hle_call_guest(gw(G + 36), a, 1, sp);
+            }
+            idx = gw(IDX) + 1;
+            gw_set(IDX, idx);
+            if (idx > 40) gw_set(IDX, 21);
+            d = gw(TAB + 4 * gw(IDX));
+            if (gw(d + 28)) {
+                reg_write(USART_TMO, gw(d + 12));
+                rx_imsc(USART_ISR_RX, 1, sp);
+            }
+        }
+        /* A0533EFC: more data -> the original raises RX again and returns (the IRQ comes right back if unmasked) */
+        if (!fstat_level() || gw(G + 4)) return;
+        if (!(pmod_srb_imsc(&u.srb) & USART_ISR_RX) || it + 1 >= u.rx_batch) {
+            reg_write(USART_ISR, USART_ISR_RX);
+            return;
+        }
+    }
+}
+HLE_STUB("cable_rx_irq", hle_cable_rx_irq, 0);
+
+static void hle_cable_tx(cpu_regs_t *r)
+{
+    uint32_t d = r->r[1], want = r->r[2];
+    const uint8_t *p = (const uint8_t *)(uintptr_t)*(volatile uint32_t *)(uintptr_t)(d + 4);
+    if (want > u.tx_burst) want = u.tx_burst;
+    if (u.enabled) {                    /* never more than the host ring takes (the old path dropped on overflow) */
+        pthread_mutex_lock(&u.mu);
+        unsigned room = u.connected ? RING - ring_used(&u.tx) : RING;
+        pthread_mutex_unlock(&u.mu);
+        if (want > room) want = room;
+    }
+    u.hle_tx_calls++;
+    /* TX/TB events after the burst, paced like a line of EL71_CABLE_TXRATE bytes/s (the firmware's OBEX sender
+     * deadlocks when an 8 KB response completes within ~1 ms: seen with 1-4 KB bursts every 100 us) */
+    uint64_t ns = (uint64_t)(want ? want : 1) * 1000000000ull / u.tx_rate;
+    htimer_mod_in(u.txdone, ns > 100000 ? ns : 100000);
+    r->cpsr &= ~CPSR_T;                 /* ARM code; lr here is a byte count, its bit 0 is not a state */
+    if (!want) { r->r[15] = 0xA0534300u; return; }   /* ring full: retry on the next TX event */
+    if (u.enabled && u.connected) {
+        pthread_mutex_lock(&u.mu);
+        for (uint32_t i = 0; i < want; i++) u.tx.b[u.tx.wr++ % RING] = p[i];
+        pthread_mutex_unlock(&u.mu);
+    }
+    for (uint32_t i = 0; i < want; i++) tx_log(p[i]);
+    u.txb = p[want - 1];
+    u.hle_tx_bytes += want;
+    tx_flush_signal();
+    r->r[2] = want;
+    r->r[3] = 0;
+    r->r[12] = (uint32_t)(uintptr_t)(p + want);
+    r->r[14] = p[want - 1];
+    r->r[15] = 0xA053437Cu;
+}
+HLE_STUB("cable_tx_bulk", hle_cable_tx, 0);
+
 /* ---------------------------------------------------------------- host thread */
+/* TX watchdog (fast path only): the firmware's sender can leave a queued TX request unstarted when a transfer
+ * completes at the wrong moment (seen on the PC and the Nokia: GET stalls after 25 KB .. 800 KB, the request at
+ * TAB[*(A053458C)] armed, no TX interrupt pending).  After 30 ms without TX while a request is armed, raise the
+ * TX/TB events again: the TX handler picks the request up (it returns at once when nothing is armed). */
+static void tx_watchdog(void)
+{
+    if (!u.fast || !u.tx_kick || !u.connected) return;
+    uint64_t now = host_now_ns();
+    if (now - u.tx_last_ns < 30000000ull || htimer_active(u.txdone)) return;
+    uint32_t idx = gw(gw(0xA053458Cu)), d = gw(gw(0xA053455Cu) + 4 * idx);
+    if (!gw(d + 28)) return;
+    u.tx_last_ns = now;
+    u.tx_kicks++;
+    if (u.tx_kicks <= 20 || !(u.tx_kicks & 1023))
+        LOGI("cable", "tx watchdog: request %u armed (state %u, %u/%u sent) without TX for 30 ms: TX event again (%llu); "
+             "vic pending %d depth %u prio(4..7) %u/%u/%u/%u I=%u; ris %02x imsc %02x shadow %08x enable %08x widx %u prev state %u", idx, gw(d + 28), gw(d + 24), gw(d + 8),
+             (unsigned long long)u.tx_kicks, vic_pending(), vic_depth(), vic_priority(4), vic_priority(5), vic_priority(6),
+             vic_priority(7), (vcpu.cpsr & PSR_I) ? 1 : 0, pmod_srb_ris(&u.srb), pmod_srb_imsc(&u.srb), gw(gw(0xA04C17A0u)),
+             gw(gw(0xA04C1790u)), gw(gw(0xA04C208Cu)), gw(gw(0xA053455Cu) + 4 * (idx == 1 ? 20 : idx - 1)) ? gw(gw(gw(0xA053455Cu) + 4 * (idx == 1 ? 20 : idx - 1)) + 28) : 99);
+    pmod_srb_set_isr(&u.srb, USART_ISR_TB | USART_ISR_TX);
+}
+
 static void tick(void *o)
 {
     (void)o;
+    tx_watchdog();
+    if (u.trace && u.fast && u.connected) {   /* diagnostics (EL71_CABLE_TRACE): received data not served for 200 ms */
+        static uint64_t last_log;
+        uint64_t now = host_now_ns();
+        pthread_mutex_lock(&u.mu);
+        unsigned pend = ring_used(&u.rx);
+        pthread_mutex_unlock(&u.mu);
+        if ((pend || u.rxn) && now - u.rx_last_ns > 200000000ull && now - last_log > 1000000000ull) {
+            last_log = now;
+            uint32_t idx = gw(gw(0xA0534558u)), d = gw(gw(0xA053455Cu) + 4 * idx);
+            LOGW("cable", "rx stall: %u bytes waiting (fifo %u), RX handler last %.0f ms ago; request %u state %u %u/%u; "
+                 "ris %02x imsc %02x shadow %08x vic pending %d depth %u I=%u; can_receive %d abcon %x con %x hold %d",
+                 pend, u.rxn, (now - u.rx_last_ns) / 1e6, idx, gw(d + 28), gw(d + 24), gw(d + 8), pmod_srb_ris(&u.srb),
+                 pmod_srb_imsc(&u.srb), gw(gw(0xA04C17A0u)), vic_pending(), vic_depth(), (vcpu.cpsr & PSR_I) ? 1 : 0,
+                 can_receive(), u.abcon, u.con, u.ab_pending);
+        }
+    }
+    /* fast path: the receive timeout as on the hardware: only when received data waits in the FIFO and the
+     * receiver has not been served for 2 ms (the old model raised TMO with every byte; with many bytes per RX
+     * interrupt those early TMO callbacks interleave with the batch) */
+    if (u.fast && u.tmo_batch && u.tmo && u.rxn && host_now_ns() - u.rx_last_ns > 2000000ull) {
+        u.rx_last_ns = host_now_ns();
+        pmod_srb_set_isr(&u.srb, USART_ISR_TMO);
+    }
     int want = u.connected && !u.plug_off;
     if (want != u.plugged) {            /* cable detect lines (thread F, like every other GPIO input change) */
         u.plugged = want;
@@ -472,7 +719,23 @@ static int cable_init(void)
     u.trace = getenv("EL71_CABLE_TRACE") ? atoi(getenv("EL71_CABLE_TRACE")) : 0;
     const char *rt = getenv("EL71_CABLE_RATE");
     u.rate = rt ? (unsigned)strtoul(rt, NULL, 0) : 46000;
+    const char *fr = getenv("EL71_CABLE_FASTRATE");
+    u.fast_rate = fr ? (unsigned)strtoul(fr, NULL, 0) : 0;
     if (u.rate < 1000) u.rate = 1000;
+    const char *tb = getenv("EL71_CABLE_TXBURST");
+    u.tx_burst = tb ? (unsigned)strtoul(tb, NULL, 0) : TX_BURST;
+    if (u.tx_burst < 1) u.tx_burst = 1;
+    if (u.tx_burst > RING / 2) u.tx_burst = RING / 2;
+    u.tmo_batch = getenv("EL71_CABLE_TMO") && !strcmp(getenv("EL71_CABLE_TMO"), "batch");
+    const char *rb = getenv("EL71_CABLE_RXBATCH");
+    u.rx_batch = rb ? (unsigned)strtoul(rb, NULL, 0) : 1;
+    if (u.rx_batch < 1) u.rx_batch = 1;
+    if (u.rx_batch > RX_PER_IRQ) u.rx_batch = RX_PER_IRQ;
+    const char *tk = getenv("EL71_CABLE_TXKICK");
+    u.tx_kick = tk ? atoi(tk) : 1;
+    const char *tr = getenv("EL71_CABLE_TXRATE");
+    u.tx_rate = tr ? (unsigned)strtoul(tr, NULL, 0) : 1000000;
+    if (u.tx_rate < 10000) u.tx_rate = 10000;
     const char *pl = getenv("EL71_CABLE_PLUG");
     u.plug_off = pl && (!strcmp(pl, "off") || !strcmp(pl, "0"));
     if (!e || !*e || !strcmp(e, "0")) return 0;
@@ -503,6 +766,10 @@ static void cable_fini(void)
     LOGI("cable", "usart0: %llu bytes transmitted, %llu received, %llu connections, %llu tx dropped, %llu rx dropped "
          "by the autobaud detector", (unsigned long long)u.tx_bytes, (unsigned long long)u.rx_bytes,
          (unsigned long long)u.n_conn, (unsigned long long)u.tx_drop, (unsigned long long)u.ab_dropped);
+    if (u.hle_rx_calls || u.hle_tx_calls)
+        LOGI("cable", "fast paths: RX %llu IRQs %llu bytes, TX %llu bursts %llu bytes, %llu TX watchdog restarts",
+             (unsigned long long)u.hle_rx_calls, (unsigned long long)u.hle_rx_bytes, (unsigned long long)u.hle_tx_calls,
+             (unsigned long long)u.hle_tx_bytes, (unsigned long long)u.tx_kicks);
 }
 
 EL71_DEVICE(cable, .init = cable_init, .reset = cable_reset, .fini = cable_fini, .prio = 26);

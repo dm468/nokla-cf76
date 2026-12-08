@@ -93,3 +93,35 @@ TEST(sublcd_render)
     sublcd_render(buf, &in);
     CHECK_EQ(count_color(GREEN, 90, 0, 128, 20), 0);
 }
+
+/* mirror mode: EL71 240x320 -> 120x160, exact 2x2 average, 4-pixel black bars */
+TEST(sublcd_scale_el71)
+{
+    static uint16_t src[240 * 320];
+    for (int y = 0; y < 320; y++)
+        for (int x = 0; x < 240; x++) {
+            uint16_t p = 0;
+            if (y < 2) p = 0xFFFF;                                   /* white top row */
+            else if (y < 4) p = (x & 1) ? 0xF800 : 0x001F;          /* red/blue columns -> average */
+            else if (y < 6) p = (y & 1) ? 0x07E0 : 0;               /* green/black lines -> half green */
+            else p = (uint16_t)(((x / 2) & 31) << 11 | ((y / 2) & 63) << 5 | ((x + y) / 2 & 31));
+            src[y * 240 + x] = p;
+        }
+    sublcd_scale_el71(buf, src);
+    dump(10);
+    for (int y = 0; y < 160; y++)
+        for (int x = 0; x < 4; x++) { CHECK_EQ(buf[y * 128 + x], 0); CHECK_EQ(buf[y * 128 + 124 + x], 0); }
+    CHECK_EQ(buf[4], 0xFFFF);
+    CHECK_EQ(buf[123], 0xFFFF);
+    CHECK_EQ(buf[128 + 4], (uint16_t)(16 << 11 | 0 << 5 | 16));     /* (31+0+2)>>2*2 = 16 red, 16 blue */
+    CHECK_EQ(buf[2 * 128 + 10], (uint16_t)(32 << 5));                /* (63+63+0+0+2)>>2 = 32 green */
+    /* a block of 4 identical pixels stays exactly that pixel */
+    int ok = 1;
+    for (int y = 3; y < 160 && ok; y++)
+        for (int x = 0; x < 120; x++) {
+            uint16_t a = src[2 * y * 240 + 2 * x];
+            if (a == src[2 * y * 240 + 2 * x + 1] && a == src[(2 * y + 1) * 240 + 2 * x] &&
+                a == src[(2 * y + 1) * 240 + 2 * x + 1] && buf[y * 128 + 4 + x] != a) { ok = 0; break; }
+        }
+    CHECK(ok);
+}

@@ -1,5 +1,5 @@
 /* fbspeed.c — fb0 throughput probe for the Nokia 2780 SPI panel (KaiOS stopped, nobody else on fb0).
- * build: arm-linux-gnueabihf-gcc -O2 -static -marm -march=armv7-a -I../../runner/include -o fbspeed fbspeed.c
+ * build: arm-linux-gnueabihf-gcc -O2 -static -marm -march=armv7-a+fp -I../../runner/include -o fbspeed fbspeed.c
  * fbspeed MODE FRAMES [HZ [single]]   |   fbspeed te   |   fbspeed dump FILE (fb0 read-back via mmap: read() of fb0
  * returns 0 bytes on this kernel)
  *   MODE pan    : draw into fb0 mmap + FBIOPAN_DISPLAY (what fb.c did up to 2026-12-08)
@@ -73,15 +73,22 @@ static void draw(uint8_t *m, unsigned line, int f)
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "pan";
-    if (!strcmp(mode, "dump")) {        /* fbspeed dump FILE: fb0 memory (mmap, 320 lines x stride) -> FILE */
-        int f = open("/dev/graphics/fb0", O_RDWR | O_CLOEXEC);
+    if (!strcmp(mode, "dump")) {        /* fbspeed dump FILE [DEV]: fb0 memory (mmap, 320 lines x stride) -> FILE */
+        /* DEV other than fb0 (e.g. /dev/graphics/fb1, held open by the runner: no power change on our open/close):
+         * all yres_virtual lines; prints "yoffset N line L" = the buffer that was panned last */
+        const char *dev = argc > 3 ? argv[3] : "/dev/graphics/fb0";
+        int f = open(dev, O_RDWR | O_CLOEXEC);
         struct fb_fix_screeninfo fx;
-        if (f < 0 || ioctl(f, FBIOGET_FSCREENINFO, &fx)) { perror("fb0"); return 1; }
+        struct fb_var_screeninfo vx;
+        if (f < 0 || ioctl(f, FBIOGET_FSCREENINFO, &fx) || ioctl(f, FBIOGET_VSCREENINFO, &vx)) { perror(dev); return 1; }
         uint8_t *m = mmap(NULL, fx.smem_len, PROT_READ, MAP_SHARED, f, 0);
         if (m == MAP_FAILED) { perror("mmap"); return 1; }
+        unsigned lines = argc > 3 ? vx.yres_virtual : 320;
+        if ((size_t)lines * fx.line_length > fx.smem_len) lines = fx.smem_len / fx.line_length;
         FILE *o = fopen(argc > 2 ? argv[2] : "fb0.raw", "wb");
-        if (!o || fwrite(m, fx.line_length, 320, o) != 320) { perror("write"); return 1; }
+        if (!o || fwrite(m, fx.line_length, lines, o) != lines) { perror("write"); return 1; }
         fclose(o);
+        if (argc > 3) printf("yoffset %u line %u lines %u\n", vx.yoffset, fx.line_length, lines);
         return 0;
     }
     int frames = argc > 2 ? atoi(argv[2]) : 100, hz = argc > 3 ? atoi(argv[3]) : 0;

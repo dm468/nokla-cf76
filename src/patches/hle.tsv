@@ -148,3 +148,5 @@ A0547824	A	272	dma_start	-	e92d4010	lcd speed: DMA channel start (5 regs + enabl
 A060B3E8	A	273	dif_set_dmae	-	e51f0ae0	lcd speed: DIF DMAE := r1, 1 trap per DMA packet
 A051E560	A	274	lcd_job_kick	-	e1a0100b	display job queue: no surplus 0x1843 step message when the LCD state machine is busy (GBS pool exhaustion under Java, SExit A009429A)
 A0A1C8A6	T	275	java_fill_triangle	-	b5ff	java: Graphics.fillTriangle rasterizer (int16 Bresenham): skip triangles outside the clip, split edges > 16383 px (overflow -> endless scanline walk, whole EL71 frozen: Asphalt 4 race start); runner slot 497
+#A0533D4C	A	276	cable_rx_irq	-	e92d41f0	cable speed: USART0 RX IRQ handler (1-byte read requests, ~12 traps per byte) in C on the model registers, loops over waiting bytes; completion callbacks stay guest code (runner dev/cable.c)
+#A0534354	A	277	cable_tx_bulk	-	e2733008	cable speed: USART0 TX handler (8 bytes per TX IRQ, 1 trap/byte) -> up to 4096 bytes per IRQ, continues at A053437C (runner dev/cable.c)

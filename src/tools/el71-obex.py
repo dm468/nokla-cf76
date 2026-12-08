@@ -329,12 +329,14 @@ class Session:
         parts = split_path(remote)
         o = self.obex()
         o.cd(parts[:-1])
+        t = time.time()
         data = o.get(parts[-1])
+        dt = time.time() - t
         if not local or os.path.isdir(local):
             local = os.path.join(local or ".", parts[-1])
         with open(local, "wb") as f:
             f.write(data)
-        print("got %s -> %s (%d bytes)" % (remote, local, len(data)))
+        print("got %s -> %s (%d bytes, %.1f KB/s)" % (remote, local, len(data), len(data) / 1024 / max(dt, 0.001)))
 
     def ensure_dir(self, parts):
         o = self.obex()

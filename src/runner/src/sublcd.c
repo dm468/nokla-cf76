@@ -1,4 +1,5 @@
-/* sublcd.c — status screen on the Nokia 2780 outer display while EL71 runs (sublcd.h).
+/* sublcd.c — the Nokia 2780 outer display while EL71 runs (sublcd.h): the EL71's own screen scaled 2:1 (mirror,
+ * default) or the runner's status screen (status).
  * Drawing: 128x160 RGB565 canvas, anti-aliased DejaVu fonts (sublcd_font.h, tools/gen-sublcd-font.py, 4-bit alpha),
  * vector icons.  Device: fb1 mmap + FBIOPAN_DISPLAY, FBIOBLANK on/off, sublcd-backlight. */
 #define _GNU_SOURCE
@@ -23,6 +24,8 @@
 #include "hwlink.h"
 #include "mem.h"
 #include "fb.h"
+#include "display.h"
+#include "msmfb.h"
 
 int btuart_link_state(void);      /* dev/btuart.c: 0 off, 1 on, 2 ACL link up */
 
@@ -206,6 +209,28 @@ void sublcd_render(uint16_t *buf, const sublcd_info_t *in)
     if (in->chg) text_c(buf, 0, 118, in->batt >= 100 ? "Заряжено" : "Зарядка", C_GREEN);
 }
 
+/* EL71 frame (LCD_W x LCD_H = 240x320 RGB565) -> 120x160 by an exact 2x2 box filter (per-channel average, rounded),
+ * centred in the 128x160 canvas with 4-pixel black bars left and right */
+void sublcd_scale_el71(uint16_t *dst, const uint16_t *src)
+{
+    enum { OW = LCD_W / 2, OH = LCD_H / 2, X0 = (SUBLCD_W - OW) / 2 };
+    _Static_assert(OW <= SUBLCD_W && OH == SUBLCD_H, "EL71 frame does not fit the outer screen 2:1");
+    for (int y = 0; y < OH; y++) {
+        uint16_t *o = dst + y * SUBLCD_W;
+        const uint16_t *a = src + (2 * y) * LCD_W, *b = a + LCD_W;
+        for (int x = 0; x < X0; x++) o[x] = 0;
+        for (int x = OW + X0; x < SUBLCD_W; x++) o[x] = 0;
+        o += X0;
+        for (int x = 0; x < OW; x++, a += 2, b += 2) {
+            unsigned p0 = a[0], p1 = a[1], p2 = b[0], p3 = b[1];
+            unsigned r = ((p0 >> 11) + (p1 >> 11) + (p2 >> 11) + (p3 >> 11) + 2) >> 2;
+            unsigned g = (((p0 >> 5) & 63) + ((p1 >> 5) & 63) + ((p2 >> 5) & 63) + ((p3 >> 5) & 63) + 2) >> 2;
+            unsigned bl = ((p0 & 31) + (p1 & 31) + (p2 & 31) + (p3 & 31) + 2) >> 2;
+            o[x] = (uint16_t)(r << 11 | g << 5 | bl);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ time zone = EL71's own setting */
 /* The phone's kernel clock is UTC and KaiOS has no zone set (persist.sys.timezone empty, automatic zone without a
  * SIM), so "local time" is what the EL71 shows on its main screen: the runner's RTC is UTC and the firmware adds its
@@ -252,12 +277,20 @@ static struct {
     size_t memlen;
     unsigned line, xres, yres, yoff;
     int bgr, rot, on_s, bl_on, bl0, blanked, lit, tz_env;
+    int mirror, fps, bl_cur, bench;     /* mirror mode: frame limit, backlight value written last, EL71_SUBLCD_BENCH */
     volatile int exiting;
     volatile int flip_closed;
     uint16_t canvas[SUBLCD_W * SUBLCD_H];
+    uint16_t src[LCD_W * LCD_H];        /* mirror: EL71 frame snapshot */
     sublcd_info_t shown;
-    uint64_t draws, wakes, pan_ns_max;
-} s = { .fd = -1, .blfd = -1, .wake = { -1, -1 }, .bl0 = -1 };
+    uint64_t draws, wakes, pan_ns_max, pan_ns_sum, skipped, mirror_on_ns, mirror_t0;
+    /* mirror: MSMFB_ATOMIC_COMMIT of a cached ION buffer (as fb.c for fb0): commit 0 = not tried, 1 = in use,
+     * -1 = failed -> FBIOPAN_DISPLAY; rel = release fence of the last commit */
+    int commit, ionfd, buffd, rel;
+    uint8_t *cbuf;
+    size_t cbuflen;
+    uint64_t fence_timeouts;
+} s = { .fd = -1, .blfd = -1, .wake = { -1, -1 }, .bl0 = -1, .bl_cur = -1, .ionfd = -1, .buffd = -1, .rel = -1 };
 
 static int read_int(const char *path, int *v)
 {
@@ -312,11 +345,10 @@ static void gather(sublcd_info_t *in)
     in->bt = btuart_link_state();
 }
 
-static void push(void)
+/* canvas (portrait 128x160) -> base (fb line stride), rotation 0/90/180/270 (EL71_SUBLCD_ROT), BGR if the fb says so */
+static void convert(uint8_t *base)
 {
-    /* canvas (portrait 128x160) -> fb, rotation 0/90/180/270 (EL71_SUBLCD_ROT), BGR if the fb says so */
     unsigned W = SUBLCD_W, H = SUBLCD_H;
-    uint8_t *base = s.mem + (size_t)s.yoff * s.line;
     for (unsigned y = 0; y < s.yres; y++) {
         uint16_t *o = (uint16_t *)(base + (size_t)y * s.line);
         for (unsigned x = 0; x < s.xres; x++) {
@@ -332,6 +364,11 @@ static void push(void)
             o[x] = p;
         }
     }
+}
+
+static void push(void)
+{
+    convert(s.mem + (size_t)s.yoff * s.line);
     struct fb_var_screeninfo v;
     if (ioctl(s.fd, FBIOGET_VSCREENINFO, &v) == 0) {
         v.xoffset = 0;
@@ -341,16 +378,113 @@ static void push(void)
         if (ioctl(s.fd, FBIOPAN_DISPLAY, &v)) LOGW("sublcd", "FBIOPAN_DISPLAY: %s", strerror(errno));
         uint64_t dt = host_now_ns() - t0;
         if (dt > s.pan_ns_max) s.pan_ns_max = dt;
+        s.pan_ns_sum += dt;
     }
+}
+
+/* wait (<= ms) until the last commit's frame is on the panel */
+static void fence_wait(int ms)
+{
+    if (s.rel < 0) return;
+    struct pollfd p = { s.rel, POLLIN, 0 };
+    int r;
+    while ((r = poll(&p, 1, ms)) < 0 && errno == EINTR) { }
+    if (r != 1) s.fence_timeouts++;
+    close(s.rel);
+    s.rel = -1;
+}
+
+static int commit(void)
+{
+    struct mdp_input_layer32 L;
+    memset(&L, 0, sizeof L);
+    L.alpha = 0xFF;
+    L.blend_op = 1;                     /* BLEND_OP_OPAQUE */
+    L.src_rect = (struct mdp_rect32){ 0, 0, s.xres, s.yres };
+    L.dst_rect = (struct mdp_rect32){ 0, 0, s.xres, s.yres };
+    L.buffer.width = s.line / 2;
+    L.buffer.height = s.yres;
+    L.buffer.format = MDP_RGB_565;
+    L.buffer.planes[0] = (struct mdp_layer_plane32){ s.buffd, 0, s.line };
+    L.buffer.plane_count = 1;
+    L.buffer.fence = -1;
+    struct mdp_layer_commit32 c;
+    memset(&c, 0, sizeof c);
+    c.version = MDP_COMMIT_VERSION_1_0;
+    c.release_fence = c.retire_fence = -1;
+    c.input_layers = (uint32_t)(uintptr_t)&L;
+    c.input_layer_cnt = 1;
+    uint64_t t0 = host_now_ns();
+    if (ioctl(s.fd, MSMFB_ATOMIC_COMMIT, &c)) return -1;
+    uint64_t dt = host_now_ns() - t0;
+    if (dt > s.pan_ns_max) s.pan_ns_max = dt;
+    s.pan_ns_sum += dt;
+    if (c.retire_fence >= 0) close(c.retire_fence);
+    if (s.rel >= 0) close(s.rel);
+    s.rel = c.release_fence;
+    if (s.rel >= 0) fcntl(s.rel, F_SETFD, FD_CLOEXEC);
+    return 0;
+}
+
+/* ION buffer for the commit path (EL71_SUBLCD_PAN=1: never); 0 = ok */
+static int commit_init(void)
+{
+    s.cbuflen = ((size_t)s.line * s.yres + 4095) & ~(size_t)4095;
+    struct msm_ion_alloc ia = { (uint32_t)s.cbuflen, 4096, 1u << MSM_ION_SYSTEM_HEAP, MSM_ION_FLAG_CACHED, 0 };
+    struct msm_ion_fd sh = { 0, -1 };
+    s.ionfd = open("/dev/ion", O_RDONLY | O_CLOEXEC);
+    if (s.ionfd < 0 || ioctl(s.ionfd, MSM_ION_IOC_ALLOC, &ia)) return -1;
+    sh.handle = ia.handle;
+    int r = ioctl(s.ionfd, MSM_ION_IOC_SHARE, &sh);
+    struct msm_ion_handle h = { ia.handle };
+    ioctl(s.ionfd, MSM_ION_IOC_FREE, &h);
+    if (r || sh.fd < 0) return -1;
+    s.buffd = sh.fd;
+    fcntl(s.buffd, F_SETFD, FD_CLOEXEC);
+    void *m = mmap(NULL, s.cbuflen, PROT_READ | PROT_WRITE, MAP_SHARED, s.buffd, 0);
+    if (m == MAP_FAILED) return -1;
+    s.cbuf = m;
+    madvise(s.cbuf, s.cbuflen, MADV_DONTFORK);
+    return 0;
+}
+
+static void commit_drop(const char *why)
+{
+    LOGW("sublcd", "mirror: commit path unavailable (%s: %s): using FBIOPAN_DISPLAY", why, strerror(errno));
+    if (s.cbuf) munmap(s.cbuf, s.cbuflen);
+    s.cbuf = NULL;
+    if (s.buffd >= 0) close(s.buffd);
+    if (s.ionfd >= 0) close(s.ionfd);
+    s.buffd = s.ionfd = -1;
+    s.commit = -1;
+}
+
+static void draw_canvas(void)
+{
+    if (s.mirror && s.commit == 0 && commit_init()) commit_drop("ION buffer");
+    if (s.mirror && s.commit >= 0) {
+        convert(s.cbuf);
+        if (!commit()) {
+            if (!s.commit) LOGI("sublcd", "mirror: frames via MSMFB_ATOMIC_COMMIT");
+            s.commit = 1;
+            memcpy(s.mem, s.cbuf, (size_t)s.line * s.yres);   /* fb1 memory = what is on the panel (read-backs) */
+            s.draws++;
+            return;
+        }
+        if (s.commit > 0) { LOGW("sublcd", "MSMFB_ATOMIC_COMMIT: %s", strerror(errno)); return; }
+        commit_drop("first commit");
+        s.yoff = s.yres;                                     /* the PAN below goes to buffer 0 */
+    }
+    s.yoff = s.yoff || s.memlen < (size_t)s.line * s.yres * 2 ? 0 : s.yres;   /* alternate the two buffers */
+    push();
+    s.draws++;
 }
 
 static void draw(const sublcd_info_t *in)
 {
     sublcd_render(s.canvas, in);
-    s.yoff = s.yoff || s.memlen < (size_t)s.line * s.yres * 2 ? 0 : s.yres;   /* alternate the two buffers */
-    push();
+    draw_canvas();
     s.shown = *in;
-    s.draws++;
 }
 
 
@@ -433,6 +567,113 @@ static void *sublcd_thread(void *arg)
     return NULL;
 }
 
+/* ------------------------------------------------------------------ mirror mode */
+static void mirror_bl(int v)
+{
+    if (v == s.bl_cur) return;
+    bl_write(v);
+    s.bl_cur = v;
+}
+
+/* the latest EL71 frame -> canvas; 1 if it differs from what is on the panel */
+static int mirror_frame(uint32_t *seen)
+{
+    static uint16_t prev[SUBLCD_W * SUBLCD_H];
+    *seen = ipc_snapshot(s.src);
+    sublcd_scale_el71(s.canvas, s.src);
+    if (!memcmp(prev, s.canvas, sizeof prev)) return 0;
+    memcpy(prev, s.canvas, sizeof prev);
+    return 1;
+}
+
+/* panel power for the mirror: on = unblank + the current frame (before the backlight); off = backlight 0 + powerdown.
+ * Same order lock as the status screen (fb.h fb_outer_begin: fb0 closed before the outer panel powers up). */
+static void mirror_power(int on, const char *why, uint32_t *seen)
+{
+    if (on == s.lit || (on && s.exiting)) return;
+    uint64_t t0 = host_now_ns();
+    if (on) {
+        fb_outer_begin(1);
+        if (s.blanked) { int r = ioctl(s.fd, FBIOBLANK, FB_BLANK_UNBLANK); if (r) LOGW("sublcd", "unblank: %s", strerror(errno)); s.blanked = 0; }
+        mirror_frame(seen);
+        draw_canvas();
+        fence_wait(300);                     /* the frame is on the panel before the backlight comes on */
+        fb_outer_end(1);
+        s.wakes++;
+        if (s.bench > 0) {                    /* EL71_SUBLCD_BENCH=N (tests): N back-to-back PANs, once */
+            uint64_t b0 = host_now_ns(), m0 = s.pan_ns_max;
+            for (int i = 0; i < s.bench; i++) draw_canvas();
+            fence_wait(300);
+            double dt = (host_now_ns() - b0) / 1e9;
+            LOGI("sublcd", "mirror bench: %d frames in %.3f s = %.1f frames/s (max pan %.1f ms)", s.bench, dt,
+                 s.bench / dt, s.pan_ns_max / 1e6);
+            s.pan_ns_max = m0;
+            s.bench = 0;
+        }
+        s.mirror_t0 = host_now_ns();
+    } else {
+        mirror_bl(0);
+        fence_wait(300);                     /* last transfer done before the panel powers down */
+        fb_outer_begin(0);
+        if (!s.blanked) { int r = ioctl(s.fd, FBIOBLANK, FB_BLANK_POWERDOWN); if (r) LOGW("sublcd", "blank: %s", strerror(errno)); s.blanked = 1; }
+        fb_outer_end(0);
+        s.mirror_on_ns += host_now_ns() - s.mirror_t0;
+    }
+    s.lit = on;
+    LOGI("sublcd", "mirror: outer screen %s (%s, %.0f ms)", on ? "on" : "off", why, (host_now_ns() - t0) / 1e6);
+}
+
+/* Flip closed: the outer panel shows the EL71 screen for EL71_SUBLCD_SEC (10) s, then backlight 0 + powerdown (our
+ * own timer, as the status screen; the EL71's keylock on slider close is untouched).  Any key that reaches evdev
+ * while closed (side/volume...; it also goes to the EL71) lights it again for the same time.  While lit, the frame
+ * follows the EL71 (<= EL71_SUBLCD_FPS).  Flip open: off at once (fb0 waits for that in fb_panel_on). */
+static void *mirror_thread(void *arg)
+{
+    (void)arg;
+    uint64_t period = 1000000000ull / (unsigned)s.fps, on_ns = (uint64_t)s.on_s * 1000000000ull;
+    uint64_t last_push = 0, off_at = 0;
+    uint32_t seen = 0;
+    int hw = hwlink_slider_closed(), closed = 0;
+    s.flip_closed = hw;
+    for (;;) {
+        char ev[16];
+        ssize_t n;
+        int key = 0;
+        while ((n = read(s.wake[0], ev, sizeof ev)) > 0)
+            for (ssize_t i = 0; i < n; i++) key |= ev[i] == 'k';
+        int h = hwlink_slider_closed();                      /* scenario / slider pin path */
+        if (h != hw) { hw = h; s.flip_closed = h; }
+        uint64_t now = host_now_ns();
+        struct pollfd p = { s.wake[0], POLLIN, 0 };
+        if (s.flip_closed != closed) {
+            closed = s.flip_closed;
+            if (closed) { off_at = now + on_ns; mirror_power(1, "flip closed", &seen); last_push = host_now_ns(); }
+            else mirror_power(0, "flip open", &seen);
+        }
+        if (!closed) { poll(&p, 1, 1000); continue; }
+        if (key) {
+            off_at = now + on_ns;
+            if (!s.lit) { mirror_power(1, "key", &seen); last_push = host_now_ns(); }
+        }
+        if (s.lit && now >= off_at) { mirror_power(0, "timeout", &seen); continue; }
+        if (!s.lit) { poll(&p, 1, 1000); continue; }
+        mirror_bl(s.bl_on);                                  /* after the first frame is on the panel */
+        uint64_t left = off_at - now;
+        if (last_push && now - last_push < period) {         /* frame limit; a flip/key event cuts the pause short */
+            poll(&p, 1, (int)((period - (now - last_push)) / 1000000u) + 1);
+            continue;
+        }
+        uint32_t f = ipc_wait_frame(seen, left < 100000000ull ? (int)(left / 1000000u) + 1 : 100);
+        if (f != seen) fence_wait(300);                      /* previous frame on the panel: snapshot the newest */
+        if (f == seen) continue;
+        if (!s.flip_closed) continue;                        /* opened meanwhile: no transfer, power off first */
+        if (!mirror_frame(&seen)) { s.skipped++; continue; }
+        last_push = host_now_ns();
+        draw_canvas();
+    }
+    return NULL;
+}
+
 static void sublcd_fini(void)
 {
     /* KaiOS (restarted by the wrapper) owns the outer screen again: as with the flip open — dark, backlight at
@@ -440,14 +681,28 @@ static void sublcd_fini(void)
     s.exiting = 1;
     bl_write(s.bl0 >= 0 ? s.bl0 : 0);
     if (!s.blanked && s.fd >= 0) ioctl(s.fd, FBIOBLANK, FB_BLANK_POWERDOWN);
-    LOGI("sublcd", "%llu draws, %llu wake-ups, max pan %.1f ms; backlight back to %d",
-         (unsigned long long)s.draws, (unsigned long long)s.wakes, s.pan_ns_max / 1e6, s.bl0 >= 0 ? s.bl0 : 0);
+    if (s.mirror && s.lit) s.mirror_on_ns += host_now_ns() - s.mirror_t0;
+    LOGI("sublcd", "%s: %llu draws via %s (avg call %.1f ms, max %.1f ms), %llu wake-ups, %llu unchanged frames skipped, "
+         "on %.1f s (%.1f frames/s while on), %llu fence timeouts; backlight back to %d", s.mirror ? "mirror" : "status",
+         (unsigned long long)s.draws, s.commit > 0 ? "MSMFB_ATOMIC_COMMIT" : "FBIOPAN_DISPLAY", s.draws ? s.pan_ns_sum / 1e6 / s.draws : 0.0, s.pan_ns_max / 1e6,
+         (unsigned long long)s.wakes, (unsigned long long)s.skipped, s.mirror_on_ns / 1e9,
+         s.mirror_on_ns ? s.draws / (s.mirror_on_ns / 1e9) : 0.0, (unsigned long long)s.fence_timeouts, s.bl0 >= 0 ? s.bl0 : 0);
 }
 
 void sublcd_init(void)
 {
     const char *e = getenv("EL71_SUBLCD");
     if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) { LOGI("sublcd", "outer screen: off (EL71_SUBLCD=%s)", e); return; }
+    s.mirror = !(e && !strcmp(e, "status"));             /* "", "1", "mirror" (default) -> the EL71 screen */
+    if (e && *e && strcmp(e, "status") && strcmp(e, "mirror") && strcmp(e, "1"))
+        LOGW("sublcd", "EL71_SUBLCD=%s: unknown (status|mirror|0), using mirror", e);
+    e = getenv("EL71_SUBLCD_FPS");
+    s.fps = e && atoi(e) > 0 ? atoi(e) : 15;
+    if (s.fps > 60) s.fps = 60;
+    e = getenv("EL71_SUBLCD_PAN");
+    if (e && atoi(e) > 0) s.commit = -1;
+    e = getenv("EL71_SUBLCD_BENCH");
+    s.bench = e ? atoi(e) : 0;
     const char *tz = getenv("TZ");
     s.tz_env = tz && *tz;
     if (s.tz_env) tzset();
@@ -492,8 +747,10 @@ void sublcd_init(void)
     set_lit(0, "start");
     if (pipe2(s.wake, O_CLOEXEC | O_NONBLOCK)) { LOGW("sublcd", "pipe: %s", strerror(errno)); return; }
     at_exit_hook(sublcd_fini);
-    if (ipc_spawn("sublcd", sublcd_thread, NULL)) { LOGW("sublcd", "cannot start thread"); return; }
-    LOGI("sublcd", "%s \"%.16s\": %ux%u virt %ux%u line %u %s, rot %d; backlight %s (start %d, on %d of %d), "
-         "%d s per wake-up; time zone %s", dev, fix.id, v.xres, v.yres, v.xres_virtual, v.yres_virtual, s.line,
-         s.bgr ? "BGR565" : "RGB565", s.rot, s.blfd >= 0 ? bl : "-", s.bl0, s.bl_on, max, s.on_s, s.tz_env ? tz : "of the EL71 (its settings)");
+    if (ipc_spawn("sublcd", s.mirror ? mirror_thread : sublcd_thread, NULL)) { LOGW("sublcd", "cannot start thread"); return; }
+    LOGI("sublcd", "%s \"%.16s\": %ux%u virt %ux%u line %u %s, rot %d; backlight %s (start %d, on %d of %d); %s",
+         dev, fix.id, v.xres, v.yres, v.xres_virtual, v.yres_virtual, s.line, s.bgr ? "BGR565" : "RGB565", s.rot,
+         s.blfd >= 0 ? bl : "-", s.bl0, s.bl_on, max, s.mirror ? "mode mirror (EL71 screen 2:1)" : "mode status");
+    if (s.mirror) LOGI("sublcd", "mirror: <= %d frames/s, %d s per wake-up", s.fps, s.on_s);
+    else LOGI("sublcd", "status: %d s per wake-up; time zone %s", s.on_s, s.tz_env ? tz : "of the EL71 (its settings)");
 }

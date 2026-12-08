@@ -151,8 +151,10 @@ start)
     # (xx:xx:xx:xx:xx:xx, written once 2026-12-07; survives reboots) or EL71_BT_ADDR
     [ -z "${EL71_BT_ADDR:-}" ] && [ -f $P/BT_ADDR ] && EL71_BT_ADDR=$(cat $P/BT_ADDR)
     [ -n "${EL71_BT_ADDR:-}" ] && export EL71_BT_ADDR
-    # outer display status screen (runner sublcd.c: clock, battery, BT while the flip is closed); EL71_SUBLCD=0 or
-    # the file $P/NO_SUBLCD (survives reboots) disables it
+    # outer display while the flip is closed (runner sublcd.c): the EL71's own screen (default, EL71_SUBLCD=mirror);
+    # the file $P/SUBLCD_STATUS (or EL71_SUBLCD=status) = the runner's status screen (clock, battery, BT);
+    # EL71_SUBLCD=0 or the file $P/NO_SUBLCD (survives reboots) disables it
+    [ -z "${EL71_SUBLCD:-}" ] && [ -f $P/SUBLCD_STATUS ] && EL71_SUBLCD=status
     [ -f $P/NO_SUBLCD ] && EL71_SUBLCD=0
     [ -n "${EL71_SUBLCD:-}" ] && export EL71_SUBLCD
     # camera (dev/camera.c): rotation of the Nokia camera picture 0|90|180|270 (default 90) from the environment or the
