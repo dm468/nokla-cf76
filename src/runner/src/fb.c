@@ -1,7 +1,9 @@
 /* fb.c — M2-T4 Linux framebuffer backend (fb.h): EL71 shadow frame -> /dev/graphics/fb0 of the Nokia 2780,
  * backlight from the PMIC light registers.  Facts used (research/F2-screen.md): fb0 st7789 240x320 RGB565,
- * stride 512 bytes, panel on while fb0 is open, FBIOPAN_DISPLAY synchronous ~85 ms per full frame, no partial
- * update, smem not touched by anyone else while b2g/composer are stopped. */
+ * stride 512 bytes, panel on while fb0 is open, smem not touched by anyone else while b2g/composer are stopped, no
+ * partial update.  Frames go out by MSMFB_ATOMIC_COMMIT of a cached ION buffer (msmfb.h, like the KaiOS hwcomposer):
+ * ~16-17 full frames/s, the SPI panel's ceiling; FBIOPAN_DISPLAY (--fb-pan, or if the first commit fails) is
+ * synchronous, ~85 ms per frame (~11.5/s).  Measurements: STATUS.md 2026-12-08 «скорость экрана». */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,8 +15,10 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <poll.h>
 #include <linux/fb.h>
 #include "fb.h"
+#include "msmfb.h"
 #include "ipc.h"
 #include "display.h"
 #include "sysregs.h"
@@ -29,8 +33,9 @@ const char *fb_opt_bl = "/sys/class/leds/lcd-backlight/brightness";
 static const char *kbl_path = "/sys/class/leds/button-backlight/brightness";
 int fb_opt_bl_max = 210;
 int fb_opt_bl_min;
-int fb_opt_hz = 10;
+int fb_opt_hz = 30;
 int fb_opt_rot;
+int fb_opt_pan;
 
 /* PMIC D1094xx light block (pmb887x-emu gen/peripheral/pmic/D1094XX.h) */
 #define PM_LIGHT_PWM1     0x12
@@ -51,9 +56,18 @@ static struct {
     uint16_t cur[LCD_W * LCD_H], last[LCD_W * LCD_H];
     volatile int bl_want;               /* written by thread F (PMIC hook), applied by thread fb */
     int bl_set;
+    /* MSMFB_ATOMIC_COMMIT path (commit != 0): ION buffer (stride = line), its dma-buf fd, release fence of the last
+     * commit (signalled when that frame's SPI transfer is done) */
+    int commit, ionfd, buffd, rel_fence;
+    uint8_t *cbuf;
+    size_t cbuflen;
     /* stats (thread fb only) */
-    uint64_t pushes, skipped, pan_ns_sum, pan_ns_max, pan_err, bl_changes;
-} fb = { .fd = -1, .blfd = -1, .bl_set = -1, .kblfd = -1, .kbl_set = -1 };
+    uint64_t pushes, skipped, pan_ns_sum, pan_ns_max, pan_err, bl_changes, fence_ns_sum, fence_timeouts;
+} fb = { .fd = -1, .blfd = -1, .bl_set = -1, .kblfd = -1, .kbl_set = -1, .ionfd = -1, .buffd = -1, .rel_fence = -1 };
+
+/* pushes per second of the session (index = second since fb_init), dumped at exit: the rate that reached the panel */
+#define RATE_LOG 21600
+static uint8_t rate_log[RATE_LOG];
 
 /* the last PUSH_LOG pushes (frame number, time, crc32 of the 240x320 RGB565 LE frame), dumped at exit so that
  * fb0 read-backs can be matched to the exact frame that was on the panel (tools/fb-compare.py) */
@@ -120,10 +134,10 @@ static void bl_apply(void)
     fb.bl_changes++;
 }
 
-static void to_fb(const uint16_t *src)
+static void to_fb(uint8_t *dst, const uint16_t *src)
 {
     for (int y = 0; y < LCD_H; y++) {
-        uint16_t *o = (uint16_t *)(fb.mem + (size_t)y * fb.line);
+        uint16_t *o = (uint16_t *)(dst + (size_t)y * fb.line);
         const uint16_t *s = fb_opt_rot == 180 ? src + (LCD_H - 1 - y) * LCD_W : src + y * LCD_W;
         if (fb_opt_rot != 180 && !fb.bgr) { memcpy(o, s, LCD_W * 2); continue; }
         for (int x = 0; x < LCD_W; x++) {
@@ -132,6 +146,101 @@ static void to_fb(const uint16_t *src)
             o[x] = p;
         }
     }
+}
+
+/* wait (<= ms) until the last committed frame is on the panel (its release fence); 0 = done or nothing pending */
+static int fence_wait(int ms)
+{
+    if (fb.rel_fence < 0) return 0;
+    struct pollfd p = { fb.rel_fence, POLLIN, 0 };
+    uint64_t t0 = host_now_ns();
+    int r;
+    while ((r = poll(&p, 1, ms)) < 0 && errno == EINTR) { }
+    fb.fence_ns_sum += host_now_ns() - t0;
+    close(fb.rel_fence);
+    fb.rel_fence = -1;
+    if (r == 1) return 0;
+    fb.fence_timeouts++;
+    return -1;
+}
+
+/* one full frame from fb.cbuf to the panel.  The driver (mdss_spi_display.c) copies the buffer, waits until the
+ * previous frame's transfer is done and returns; the kickoff (wait for the panel TE, SPI DMA ~37 ms) runs in its
+ * display thread.  So fb.cbuf may be rewritten as soon as this returns. */
+static int commit(void)
+{
+    struct mdp_input_layer32 L;
+    memset(&L, 0, sizeof L);
+    L.alpha = 0xFF;
+    L.blend_op = 1;                     /* BLEND_OP_OPAQUE */
+    L.src_rect = (struct mdp_rect32){ 0, 0, LCD_W, LCD_H };
+    L.dst_rect = (struct mdp_rect32){ 0, 0, LCD_W, LCD_H };
+    L.buffer.width = fb.line / 2;
+    L.buffer.height = LCD_H;
+    L.buffer.format = MDP_RGB_565;
+    L.buffer.planes[0] = (struct mdp_layer_plane32){ fb.buffd, 0, fb.line };
+    L.buffer.plane_count = 1;
+    L.buffer.fence = -1;
+    struct mdp_layer_commit32 c;
+    memset(&c, 0, sizeof c);
+    c.version = MDP_COMMIT_VERSION_1_0;
+    c.release_fence = c.retire_fence = -1;
+    c.input_layers = (uint32_t)(uintptr_t)&L;
+    c.input_layer_cnt = 1;
+    uint64_t t0 = host_now_ns();
+    int r = ioctl(fb.fd, MSMFB_ATOMIC_COMMIT, &c);
+    uint64_t dt = host_now_ns() - t0;
+    if (r) {
+        if (fb.pan_err++ < 5) LOGW("fb", "MSMFB_ATOMIC_COMMIT: %s", strerror(errno));
+        return -1;
+    }
+    if (c.retire_fence >= 0) close(c.retire_fence);   /* never signalled for this panel: not used */
+    if (fb.rel_fence >= 0) close(fb.rel_fence);
+    fb.rel_fence = c.release_fence;
+    if (fb.rel_fence >= 0) fcntl(fb.rel_fence, F_SETFD, FD_CLOEXEC);  /* not into the camera launcher (fork) */
+    fb.pan_ns_sum += dt;
+    if (dt > fb.pan_ns_max) fb.pan_ns_max = dt;
+    return 0;
+}
+
+/* set up the commit path: ION buffer + a black first frame.  0 = ok; on failure everything is released (-> PAN) */
+static int commit_init(void)
+{
+    fb.cbuflen = ((size_t)fb.line * LCD_H + 4095) & ~(size_t)4095;
+    struct msm_ion_alloc ia = { (uint32_t)fb.cbuflen, 4096, 1u << MSM_ION_SYSTEM_HEAP, MSM_ION_FLAG_CACHED, 0 };
+    struct msm_ion_fd sh = { 0, -1 };
+    const char *what = "open /dev/ion";
+    fb.ionfd = open("/dev/ion", O_RDONLY | O_CLOEXEC);
+    if (fb.ionfd < 0) goto fail;
+    what = "ION alloc";
+    if (ioctl(fb.ionfd, MSM_ION_IOC_ALLOC, &ia)) goto fail;
+    sh.handle = ia.handle;
+    what = "ION share";
+    int sr = ioctl(fb.ionfd, MSM_ION_IOC_SHARE, &sh);
+    struct msm_ion_handle h = { ia.handle };
+    ioctl(fb.ionfd, MSM_ION_IOC_FREE, &h);          /* the dma-buf fd keeps the memory */
+    if (sr || sh.fd < 0) goto fail;
+    fb.buffd = sh.fd;
+    fcntl(fb.buffd, F_SETFD, FD_CLOEXEC);
+    what = "mmap ION buffer";
+    void *m = mmap(NULL, fb.cbuflen, PROT_READ | PROT_WRITE, MAP_SHARED, fb.buffd, 0);
+    if (m == MAP_FAILED) goto fail;
+    fb.cbuf = m;
+    if (madvise(fb.cbuf, fb.cbuflen, MADV_DONTFORK)) LOGW("fb", "madvise DONTFORK (ION): %s", strerror(errno));
+    memset(fb.cbuf, 0, fb.cbuflen);
+    what = "first MSMFB_ATOMIC_COMMIT";
+    if (commit()) goto fail;
+    fence_wait(300);
+    return 0;
+fail:
+    LOGW("fb", "commit path unavailable (%s: %s): using FBIOPAN_DISPLAY", what, strerror(errno));
+    if (fb.cbuf) munmap(fb.cbuf, fb.cbuflen);
+    fb.cbuf = NULL;
+    if (fb.buffd >= 0) close(fb.buffd);
+    if (fb.ionfd >= 0) close(fb.ionfd);
+    fb.buffd = fb.ionfd = -1;
+    fb.pan_err = 0;
+    return -1;
 }
 
 static int pan(void)
@@ -202,6 +311,7 @@ void fb_outer_end(int now_on)
 
 static void fb_panel_off(void)
 {
+    fence_wait(300);                    /* the last frame's SPI transfer is over before the panel powers down */
     if (fb.mem) munmap(fb.mem, fb.memlen);
     fb.mem = NULL;
     pthread_mutex_lock(&pw_mx);
@@ -271,15 +381,30 @@ static void *fb_thread(void *arg)
         uint32_t n = ipc_wait_frame(seen, 200);
         if (fb_blanked) { seen = n; continue; }
         if (n == seen && have_last) continue;
+        /* commit path: wait until the previous frame is on the panel BEFORE taking the snapshot, so the newest frame
+         * goes out (the commit ioctl would otherwise block here with an older snapshot) */
+        if (fb.commit) fence_wait(300);
         uint64_t now = host_now_ns();
         if (last_push && now - last_push < period) sleep_ns(period - (now - last_push));
         seen = ipc_snapshot(fb.cur);                     /* latest frame after the pause (frames coalesce) */
         if (have_last && !memcmp(fb.cur, fb.last, sizeof fb.cur)) { fb.skipped++; continue; }
-        to_fb(fb.cur);
-        last_push = host_now_ns();
-        if (pan() == 0) {
+        int r;
+        if (fb.commit) {
+            to_fb(fb.cbuf, fb.cur);
+            memcpy(fb.mem, fb.cbuf, (size_t)fb.line * LCD_H);   /* fb0 memory = what is on the panel (read-backs) */
+            last_push = host_now_ns();
+            r = commit();
+            if (r == 0 && bl_hold) fence_wait(300);        /* light on only once this frame is on the panel */
+        } else {
+            to_fb(fb.mem, fb.cur);
+            last_push = host_now_ns();
+            r = pan();
+        }
+        if (r == 0) {
             memcpy(fb.last, fb.cur, sizeof fb.cur);
             have_last = 1;
+            uint64_t sec = (last_push - fb_t0) / 1000000000ull;
+            if (sec < RATE_LOG && rate_log[sec] < 255) rate_log[sec]++;
             if (bl_hold) { bl_hold = 0; bl_apply(); }  /* our frame is on the panel: light on */
             push_log[fb.pushes % PUSH_LOG] = (struct push_rec){ (uint32_t)fb.pushes + 1, seen,
                 (uint32_t)((last_push - fb_t0) / 1000000u), crc32_buf(fb.cur, sizeof fb.cur) };
@@ -296,10 +421,24 @@ static void fb_fini(void)
         const struct push_rec *p = &push_log[i % PUSH_LOG];
         LOGI("fb", "push %u frame %u fb+%u.%03u s crc=%08x", p->n, p->frame, p->ms / 1000, p->ms % 1000, p->crc);
     }
-    LOGI("fb", "%llu pushes (avg %.1f ms, max %.1f ms), %llu unchanged frames skipped, %llu pan errors, "
-         "%llu backlight changes (last %d)", (unsigned long long)fb.pushes,
-         fb.pushes ? fb.pan_ns_sum / 1e6 / fb.pushes : 0.0, fb.pan_ns_max / 1e6, (unsigned long long)fb.skipped,
-         (unsigned long long)fb.pan_err, (unsigned long long)fb.bl_changes, fb.bl_set);
+    uint64_t secs = (host_now_ns() - fb_t0) / 1000000000ull + 1, best = 0;
+    if (secs > RATE_LOG) secs = RATE_LOG;
+    for (uint64_t s0 = 0; s0 < secs; s0 += 60) {           /* pushes per second, 60 per line */
+        char b[60 * 4 + 1];
+        int o = 0;
+        for (uint64_t i = s0; i < secs && i < s0 + 60; i++) {
+            o += snprintf(b + o, sizeof b - o, "%s%u", i > s0 ? " " : "", rate_log[i]);
+            if (rate_log[i] > best) best = rate_log[i];
+        }
+        LOGI("fb", "pushes/s from %llu s: %s", (unsigned long long)s0, b);
+    }
+    LOGI("fb", "%llu pushes via %s (call avg %.1f ms, max %.1f ms; best %llu/s), %llu unchanged frames skipped, "
+         "%llu push errors, fence wait avg %.1f ms (%llu timeouts), %llu backlight changes (last %d)",
+         (unsigned long long)fb.pushes, fb.commit ? "MSMFB_ATOMIC_COMMIT" : "FBIOPAN_DISPLAY",
+         fb.pushes ? fb.pan_ns_sum / 1e6 / fb.pushes : 0.0, fb.pan_ns_max / 1e6, (unsigned long long)best,
+         (unsigned long long)fb.skipped, (unsigned long long)fb.pan_err,
+         fb.pushes ? fb.fence_ns_sum / 1e6 / fb.pushes : 0.0, (unsigned long long)fb.fence_timeouts, (unsigned long long)fb.bl_changes,
+         fb.bl_set);
     kbl_apply(1);                       /* back to KaiOS's value (KaiOS manages it again from here) */
     /* fd stays open until _exit: the last close powers the panel off (mdss_spi); the wrapper restarts KaiOS */
 }
@@ -336,7 +475,8 @@ void fb_init(void)
 
     /* black first frame: the panel content after power-on is undefined */
     memset(fb.mem, 0, (size_t)fb.line * LCD_H);
-    pan();
+    fb.commit = !fb_opt_pan && commit_init() == 0;
+    if (!fb.commit) pan();
 
     if (fb_opt_bl && *fb_opt_bl) {
         fb.blfd = open(fb_opt_bl, O_WRONLY | O_CLOEXEC);
@@ -353,6 +493,6 @@ void fb_init(void)
     pmic_write_hook = pmic_light;
     at_exit_hook(fb_fini);
     if (ipc_spawn("fb", fb_thread, NULL)) die("fb: cannot start thread");
-    LOGI("fb", "backend on %s: <= %d Hz, rot %d, %s, backlight %s (max %d, min %d)", fb_opt_dev, fb_opt_hz,
-         fb_opt_rot, fb.bgr ? "BGR565" : "RGB565", fb.blfd >= 0 ? fb_opt_bl : "-", fb_opt_bl_max, fb_opt_bl_min);
+    LOGI("fb", "backend on %s: %s, <= %d Hz, rot %d, %s, backlight %s (max %d, min %d)", fb_opt_dev,
+         fb.commit ? "MSMFB_ATOMIC_COMMIT" : "FBIOPAN_DISPLAY", fb_opt_hz, fb_opt_rot, fb.bgr ? "BGR565" : "RGB565", fb.blfd >= 0 ? fb_opt_bl : "-", fb_opt_bl_max, fb_opt_bl_min);
 }

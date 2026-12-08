@@ -51,7 +51,8 @@ static void usage(void)
             "  --fb-bl PATH      backlight file (default /sys/class/leds/lcd-backlight/brightness, '' = none)\n"
             "  --fb-bl-max N     backlight value at full firmware PWM level (default 210)\n"
             "  --fb-bl-min N     backlight floor (default 0: follow the firmware PMIC light registers)\n"
-            "  --fb-hz N         max frame pushes per second (default 10);  --fb-rot 0|180\n"
+            "  --fb-hz N         max frame pushes per second (default 30; the panel takes ~16-17);  --fb-rot 0|180\n"
+            "  --fb-pan          push frames with FBIOPAN_DISPLAY (old path, ~11 fps) instead of MSMFB_ATOMIC_COMMIT\n"
             "  --evdev           phone keys from /dev/input (grab keypad/pon/gpio_keys, hall flip -> slider; see evdev.h)\n"
             "  --evdev-emergency also exit on red END held 3 s or '*'+'#' held 1 s (debug; normal exit = EL71 switch-off)\n"
             "  --evdev-nograb    read the input devices without EVIOCGRAB (tests with sendevent)\n"
@@ -107,7 +108,7 @@ int main(int argc, char **argv)
         { "flash-work", 1, 0, 'W' }, { "flash-reset", 0, 0, 'R' }, { "esn", 1, 0, 'E' },
         { "vtime", 0, 0, 'V' }, { "sync-irq-only", 0, 0, 'Y' }, { "scn", 1, 0, 'n' }, { "prof", 2, 0, 'P' },
         { "fb", 2, 0, 'F' }, { "fb-bl", 1, 0, 'B' }, { "fb-bl-max", 1, 0, 'M' }, { "fb-hz", 1, 0, 'Z' }, { "fb-bl-min", 1, 0, 'N' },
-        { "fb-rot", 1, 0, 'O' }, { "evdev", 0, 0, 'K' }, { "evdev-nograb", 0, 0, 'G' }, { "evdev-dir", 1, 0, 'D' },
+        { "fb-rot", 1, 0, 'O' }, { "fb-pan", 0, 0, 0x1701 }, { "evdev", 0, 0, 'K' }, { "evdev-nograb", 0, 0, 'G' }, { "evdev-dir", 1, 0, 'D' },
         { "evdev-emergency", 0, 0, 'X' },
         { "hw", 1, 0, 0x1001 },
         { "snd", 1, 0, 0x1201 },
@@ -148,6 +149,7 @@ int main(int argc, char **argv)
         case 'N': fb_opt_bl_min = atoi(optarg); break;
         case 'Z': fb_opt_hz = atoi(optarg); break;
         case 'O': fb_opt_rot = atoi(optarg); break;
+        case 0x1701: fb_opt_pan = 1; break;
         case 'K': evdev_opt = 1; break;
         case 'G': evdev_opt = 1; evdev_opt_nograb = 1; break;
         case 'D': evdev_opt_dir = optarg; break;
