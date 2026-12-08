@@ -19,6 +19,7 @@
 #include "hle.h"
 #include "log.h"
 #include "mem.h"
+#include "mmu.h"
 #include "timers.h"
 
 #define EXTHP_MAGIC 0x50485845u          /* "EXHP" */
@@ -290,6 +291,30 @@ bool exthp_fw_free_sexit(cpu_regs_t *r, uint32_t site)
 static uint32_t java_bytes;
 static htimer_t *poke_timer;
 
+/* ---- buffers in the ext heap handed to drivers (card/DMA) ----
+ * The card driver (A04DD3F0, task T_FS: every sys_read/sys_write on 4:\ that reaches the card) turns the buffer
+ * address into physical runs for the DMA by walking the firmware's own L1/L2 tables (A054643C, L1 at 0x8C000).
+ * The ext windows are host memory the firmware never mapped, so the L1 entry is 0 -> SExit 8 at A0546520 (seen as
+ * the browser crash with a 2.8 KB write).  Fix: describe the windows in the guest L1 as 1:1 sections (virt = phys =
+ * host address): the walk then returns the address itself, the DMAC model (dmac.c) moves data at that address
+ * (exthp is a mem.c region), and an unaligned buffer still takes the firmware's own bounce path.  The entries are
+ * (re)checked with the boot-window poll below; the firmware does not rebuild its L1 after boot. */
+static void map_l1(void)
+{
+    static bool logged;
+    unsigned n = 0, busy = 0, b;
+    for (int i = 0; i < EXTHP_NAR; i++) {
+        if (!exthp_sz[i]) continue;
+        n += mmu_guest_identity_sections(exthp_lo[i], exthp_sz[i], &b);
+        busy += b;
+    }
+    if (n && !logged) LOGI("exthp", "guest L1: %u 1-MB sections 1:1 for the ext windows (card DMA of ext buffers)", n);
+    else if (n) LOGW("exthp", "guest L1: %u ext-window entries were cleared, restored", n);
+    if (n) logged = true;
+    if (busy && log_once(0x45584C0000000000ull | busy))
+        LOGW("exthp", "guest L1: %u MB of the ext windows already mapped by the firmware (left alone)", busy);
+}
+
 static void hle_java_alloc(cpu_regs_t *r)
 {
     uint32_t n = r->r[0];
@@ -316,6 +341,7 @@ static void poke(void *o)
     static unsigned calls;
     (void)o;
     if (++calls == 750) htimer_periodic_at(poke_timer, host_now_ns() + 5000000000ull, 5000000000ull);
+    map_l1();
     uint32_t t = W(SWILIB_PTR);
     if (t && mem_writable(t, 0x400)) {
         if (t != lib_tbl) LOGI("exthp", "ElfPack library table at %08x: malloc/mfree/calloc/realloc/GetFreeRamAvail -> ext heap", t);

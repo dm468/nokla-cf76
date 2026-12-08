@@ -64,6 +64,12 @@ void mmu_sync_page(uint32_t va);
 /* Per-page host protection where the MMU overrides the layout of mem.c (VM window, remapped flash/SDRAM
  * pages); -1 = no override, mem.c's region record applies.  Used by mem_readable()/mem_writable(). */
 int  mmu_host_prot(uint32_t addr);
+/* dev/exthp.c: describe [base, base+size) (MB-aligned host memory outside the managed windows) as 1:1 sections in
+ * the GUEST's L1 table (TTBR), so firmware code that walks its own page table to turn a buffer address into a
+ * physical/DMA address (A054643C, used by the card driver A04DD3F0) finds a translation instead of SExit 8.
+ * Only empty L1 entries are filled (a firmware mapping is never replaced).  No-op while SCTLR.M=0.
+ * Returns the number of entries written; *conflicts (optional) = entries left alone because they were in use. */
+unsigned mmu_guest_identity_sections(uint32_t base, uint32_t size, unsigned *conflicts);
 
 /* Compare the guest page table with the process map: every valid guest translation must be served by the
  * host with the same data.  Overridden/VM pages are checked by an alias probe (write via phys, read via virt).

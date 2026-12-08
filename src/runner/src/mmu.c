@@ -274,6 +274,29 @@ void mmu_sync_all(void)
 
 void mmu_get_stats(mmu_stats_t *s) { *s = st; }
 
+unsigned mmu_guest_identity_sections(uint32_t base, uint32_t size, unsigned *conflicts)
+{
+    unsigned n = 0, busy = 0;
+    if (conflicts) *conflicts = 0;
+    if (!(cp15.sctlr & SCTLR_M) || !size) return 0;
+    uint32_t tbl = cp15.ttbr & 0xFFFFC000u, sd = 0;
+    /* attributes (AP, domain, C/B) of the SDRAM section at A8000000 when it is one; else AP=3, domain 0, C+B */
+    uint32_t tmpl = rd_phys32(tbl | (SDRAM_BASE >> 20) << 2, &sd) && (sd & 3) == 2 ? (sd & 0x000FFFFCu) | 2u : 0xC1Eu;
+    for (uint32_t mb = base >> 20, last = (base + size - 1) >> 20; mb <= last; mb++) {
+        uint32_t *p = pptr(tbl | mb << 2, 4), want_d = mb << 20 | tmpl;
+        if (!p) return n;
+        if (*p == want_d) continue;
+        if (*p & 3) {
+            if ((*p & 0xFFF00003u) != (want_d & 0xFFF00003u)) busy++;   /* the firmware uses this MB: keep it */
+            continue;
+        }
+        *p = want_d;
+        n++;
+    }
+    if (conflicts) *conflicts = busy;
+    return n;
+}
+
 /* ---- guest table vs process map ---- */
 static bool host_identity_serves(uint32_t va, uint32_t pa)
 {
@@ -286,6 +309,7 @@ static bool host_identity_serves(uint32_t va, uint32_t pa)
     if (va >> 20 == 0xC00) return pa == va;
     if (va >= 0xF0000000u && va < 0xF8000000u) return pa == va;
     if (va >= 0xF8000000u) return pa == va || pa == va - 0x08000000u;
+    if (exthp_owns(va)) return pa == va;                       /* ext-heap windows: 1:1 sections (dev/exthp.c) */
     return false;
 }
 
