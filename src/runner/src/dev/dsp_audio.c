@@ -41,7 +41,7 @@ static const unsigned cb_line[3] = { 1, 3, 0 };   /* SCU DSP_SRCn for each table
 
 static struct {
     uint16_t status;                 /* COM_STATUS bits 3..15 we own */
-    struct { bool busy; uint64_t due; int line; uint32_t player; } flag[16];
+    struct { bool busy, midi; uint64_t due; int line; uint32_t player; } flag[16];
     htimer_t *t;
     uint64_t blocks, frames_in, irqs, unknown_flags, late, amr_frames, amr_bad;
     int vb_level;                    /* voiceband volume (pipe 1 cmd 40: p0 0x4000 = on, p3 = level; media player 0..5, 5 = full scale, -3 dB a level) */
@@ -76,13 +76,19 @@ static void arm_timer(void)
     else htimer_mod(da.t, next);
 }
 
+static void midi_trace(const char *where);
 static void consume(void *opaque)
 {
+    midi_trace("irq");
     uint64_t now = host_now_ns();
     unsigned fill = snd_fill_frames();
     for (int n = 0; n < 16; n++) {
         if (!da.flag[n].busy || da.flag[n].due > now) continue;
-        if (fill > TARGET_FRAMES) {      /* the sink is behind: retry when ~ the excess has played */
+        /* MIDI: the DSP takes the next event block every 20 ms whatever the host sound device does.  The firmware's
+         * MIDI hand-shakes run on these interrupts (synth program download of a second player, the end/stop tail
+         * A06E3AE8 counts before it reports the end to AuMa); waiting for the host sink (ALSA open/drain) stretched
+         * them and left AuMa handles in its waiting lists (SExit 0x10 in AuMa_Stop, 2026-12-08). */
+        if (fill > TARGET_FRAMES && !da.flag[n].midi) {   /* the sink is behind: retry when ~ the excess has played */
             da.flag[n].due = now + (uint64_t)(fill - TARGET_FRAMES) * 1000000000ull / SND_RATE + 1000000ull;
             da.late++;
             continue;
@@ -212,12 +218,14 @@ static void rd_words(uint32_t buf, uint16_t *dst, unsigned words)
 }
 
 static bool midi_block(int n, int16_t *pcm, unsigned *frames, unsigned *rate, unsigned *ch, uint16_t *pid, int *line);
+static void midi_trace(const char *where);
 
 /* ARM -> DSP: COM_SET bits 3..15 (buffer flags) */
 void dsp_audio_com_set(uint32_t bits)
 {
     static int16_t pcm[0x800];
     static uint16_t raw[0x800];
+    midi_trace("set");
     for (int n = 3; n < 16; n++) {
         if (!(bits & (1u << n))) continue;
         uint16_t pid = 0;
@@ -319,6 +327,7 @@ void dsp_audio_com_set(uint32_t bits)
         uint64_t now = host_now_ns();
         da.flag[n].busy = true;
         da.flag[n].line = line;
+        da.flag[n].midi = midi;
         if (line < 0 && log_once(0xDA51000000000ull | pid))
             LOGW("dspa", "player %04x: no DSP interrupt callback registered - the next block will not come", pid);
         /* ring low (stream start): ask for the next block almost at once */
@@ -328,6 +337,33 @@ void dsp_audio_com_set(uint32_t bits)
 }
 
 uint32_t dsp_audio_status(void) { return da.status; }
+
+/* AuMa (audio manager, auma/ sources) keeps its handles in lists: A8E367E8 + 4*i (i = 0..7) and A8E36778 + 0xC, each a
+ * pointer to {first node}, node = {next, ?, ?, handle}, handle = {u16 id, .. +0xD, +0xE state, +0x10 type ..}.
+ * AuMa_Stop (A062F374) / AuMa_ReleaseHandle (A062F440) look only in +0x1C, +0xC and A8E36778+0xC and SExit when the
+ * id is elsewhere (svc 2 r1 0x6D at A062F3B8 / A062F3E0 / A062F4.. ) */
+void dsp_audio_fatal_dump(int lvl)
+{
+    static const uint32_t lists[9] = { 0xA8E367E8u, 0xA8E367ECu, 0xA8E367F0u, 0xA8E367F4u, 0xA8E367F8u, 0xA8E367FCu,
+                                       0xA8E36800u, 0xA8E36804u, 0xA8E36784u };
+    for (int i = 0; i < 9; i++) {
+        uint32_t l = rd32(lists[i]);
+        if (!l) continue;
+        uint32_t n = rd32(l);
+        char s[400]; int k = 0;
+        for (int j = 0; n && j < 16 && k < (int)sizeof s - 40; j++, n = rd32(n)) {
+            uint32_t h = rd32(n + 12);
+            k += snprintf(s + k, sizeof s - (size_t)k, " [%08x id %04x st %u ty %u d %u x24 %u]", h, rd16(h), rd8(h + 0xE),
+                          rd8(h + 0x10), rd8(h + 0xD), rd8(h + 0x24));
+        }
+        log_msg(lvl, "auma", "list %08x:%s", lists[i], k ? s : " (empty)");
+    }
+    for (int i = 0; i < 2; i++) {
+        uint32_t pl = 0xA8F0245Cu + (uint32_t)i * 0x70;     /* MIDI_PLAYERS */
+        log_msg(lvl, "auma", "MIDI player %d (%04x): state %u sub %u pos %u len %u end %u", i, rd16(pl), rd8(pl + 0x4E),
+                rd8(pl + 0x4F), rd32(pl + 0x1C), rd32(pl + 0x0C), rd32(pl + 0x50));
+    }
+}
 
 /* AMR recorder (T_RecAmr, group 0x58: voice recorder and the sound track of the camera's video recording).
  * Firmware (RE 2026-12-07, decomp A06E0DA0 / A06E0F1C / A0985FC0): pipe 2 cmd 25 p0 = 0x100 | mode << 12 starts the
@@ -419,6 +455,9 @@ static void rec_cmd(const uint16_t *par)
 void dsp_audio_com_clear(uint32_t bits)
 {
     if (bits & (1u << REC_FLAG)) da.status &= (uint16_t)~(1u << REC_FLAG);
+    /* MIDI stop/end (A06E36E4): the ARM withdraws its pending event block itself (COM_CLEAR 1 << 10) and expects the
+     * flag free at once; the DSP keeps its 20 ms interrupt (the tail after the stop counts on it) */
+    if (bits & (1u << 10)) da.status &= (uint16_t)~(1u << 10);
 }
 
 /* Tone generator (key tones "Tone", network/alert beeps): pipe 1 cmd 43 with p0 = FFF7 starts two sines, p4/p5 =
@@ -497,7 +536,7 @@ static void tone_cmd(const uint16_t *par)
 #define MIDI_PLAYERS 0xA8F0245Cu
 #define MIDI_FLAG 10
 #define MIDI_BUF (MMIO_ALIAS_DSP + 0x1BB6u)
-static struct { htimer_t *t; int line; uint64_t acks, blocks, jumps; uint32_t data, len, last_pos, prev_pos; bool loaded; } md;
+static struct { htimer_t *t; int line; uint64_t acks, acks_held, blocks, jumps; uint32_t data, len, last_pos, prev_pos; bool loaded; } md;
 static int midi_player(int state)
 {
     for (int i = 0; i < 2; i++)
@@ -505,8 +544,28 @@ static int midi_player(int state)
             return i;
     return -1;
 }
+/* EL71_MIDI_TRACE=1: log every state change of the two MIDI player structs (state +0x4E, sub +0x4F, pos +0x1C) */
+static void midi_trace(const char *where)
+{
+    static int on = -1;
+    static uint8_t last[2][2];
+    if (on < 0) on = getenv("EL71_MIDI_TRACE") != NULL;
+    if (!on) return;
+    for (int i = 0; i < 2; i++) {
+        uint32_t pl = MIDI_PLAYERS + (uint32_t)i * 0x70;
+        uint8_t st = rd8(pl + 0x4E), sub = rd8(pl + 0x4F);
+        if (st == last[i][0] && sub == last[i][1]) continue;
+        last[i][0] = st, last[i][1] = sub;
+        LOGI("dspa", "MIDI trace %s: player %d (%04x) state %u sub %u pos %u len %u flag10 %d pc=%08x", where, i,
+             rd16(pl), st, sub, rd32(pl + 0x1C), rd32(pl + 0x0C), (da.status >> MIDI_FLAG) & 1, bus_cur_pc);
+    }
+}
 static void midi_ack_tick(void *o)
 {
+    midi_trace("ack");
+    /* the downloading player's callback (A06E3AE8 -> A06E3A2C) only looks at the acknowledge while COM flag 10 is
+     * free: with another player's block pending, the acknowledge comes with the interrupt that frees the flag */
+    if (da.flag[MIDI_FLAG].busy && da.flag[MIDI_FLAG].line == md.line) { md.acks_held++; return; }
     if (md.line >= 0) { scu_dsp_irq((unsigned)md.line); da.irqs++; }
 }
 static void midi_chunk(void)
@@ -569,6 +628,7 @@ static bool midi_block(int n, int16_t *pcm, unsigned *frames, unsigned *rate, un
 void dsp_audio_cmd(int pipe, int16_t cmd, const uint16_t *par)
 {
     if (pipe == 0) return;
+    midi_trace("cmd");
     if ((pipe == 1 || pipe == 2) && cmd == 28) midi_chunk();
     if (pipe == 1 && cmd == 43 && par[0] == 0xFFF7) tone_cmd(par);
     if (pipe == 2 && cmd == 25) rec_cmd(par);
@@ -597,6 +657,8 @@ static void da_fini(void)
          "(bad %llu)", (unsigned long long)da.blocks, (unsigned long long)da.frames_in, (unsigned long long)da.irqs,
          (unsigned long long)da.late, (unsigned long long)da.unknown_flags, (unsigned long long)da.amr_frames,
          (unsigned long long)da.amr_bad);
+    if (md.acks) LOGI("dspa", "MIDI: %llu synth program chunks acknowledged (%llu with the flag-10 interrupt), %llu blocks",
+                      (unsigned long long)md.acks, (unsigned long long)md.acks_held, (unsigned long long)md.blocks);
     LOGI("snd", "48 kHz frames: pushed %llu, written %llu, silence pad %llu, dropped %llu; xruns %u, opens %u, errors %u",
          (unsigned long long)s->pushed, (unsigned long long)s->written, (unsigned long long)s->silence,
          (unsigned long long)s->dropped, s->xruns, s->opens, s->errors);

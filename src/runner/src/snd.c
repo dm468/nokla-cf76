@@ -256,6 +256,15 @@ static void *snd_thread(void *arg)
             st.written += PERIOD;
             /* real-time pacing like a device */
             uint64_t t = now_ns();
+            if (!next) {                    /* test knob EL71_SND_OPEN_MS: a device that needs time to open (ALSA) */
+                static long open_ms = -1;
+                if (open_ms < 0) { const char *e = getenv("EL71_SND_OPEN_MS"); open_ms = e ? atol(e) : 0; }
+                if (open_ms > 0) {
+                    struct timespec ts = { open_ms / 1000, (open_ms % 1000) * 1000000L };
+                    nanosleep(&ts, NULL);
+                    t = now_ns();
+                }
+            }
             if (!next || t > next + 100000000ull) next = t;
             next += (uint64_t)PERIOD * 1000000000ull / SND_RATE;
             if (next > t) {

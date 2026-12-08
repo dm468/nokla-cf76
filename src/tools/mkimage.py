@@ -194,7 +194,8 @@ class Builder:
                     raise SystemExit('hle.tsv:%d: slot %d used by %s and %s' % (ln, slot, slots[slot], stub))
             elif mode != 'RET':
                 raise SystemExit('hle.tsv:%d: mode %s needs a slot' % (ln, mode))
-            if self.user_changed(addr & ~1, 8):
+            # the swilib table (A0074000-A0077FFF) is the user's library: a LIT row there is checked by `expect`
+            if self.user_changed(addr & ~1, 8) and not (mode == 'LIT' and 0xA0074000 <= addr < 0xA0078000):
                 raise SystemExit('hle.tsv:%d: %08X was changed by the user\'s patches (base != stock)' % (ln, addr))
             cur = self.base.w32(addr & ~3) if mode != 'T' else self.base.w16(addr & ~1)
             if expect != '-' and cur != int(expect, 16):

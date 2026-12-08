@@ -43,6 +43,7 @@ void tpu_src_or(int i, uint32_t bits);
  * look at every accepted runtime command of pipes 1/2 (par = the words after the command word) */
 void dsp_audio_com_set(uint32_t bits);
 uint32_t dsp_audio_status(void);
+void dsp_audio_fatal_dump(int lvl);   /* at a guest STOP: AuMa handle lists + MIDI players (dev/dsp_audio.c) */
 void dsp_audio_com_clear(uint32_t bits);   /* COM_CLEAR from the ARM (DSP->ARM buffer flags, AMR recorder) */
 void dsp_audio_cmd(int pipe, int16_t cmd, const uint16_t *par);
 

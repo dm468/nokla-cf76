@@ -1,0 +1,10 @@
+# exthp.tsv - optional hle.tsv rows for the EL71_EXTHEAP_MB ELF/Java heap (runner/src/dev/exthp.c). Not loaded by default.
+# Build: cat patches/hle.tsv patches/exthp.tsv > OUT/hle.tsv; python3 tools/mkimage.py --hle OUT/hle.tsv --out-dir OUT
+# and run the runner with --hle OUT/hle.tsv. Rows are neutral without EL71_EXTHEAP_MB (stubs tail-call the originals),
+# but the image then NEEDS a runner with dev/exthp.c (else "unbound HLE slot"). Slots 300, 410-414.
+A0B38068	A	300	exthp_java_alloc	-	e1a01000	Java heap block (A0B44A64 only) -> ext heap if EL71_EXTHEAP_MB, else MemSys alloc type 0 (runner dev/exthp.c)
+A0074050	LIT	410	exthp_malloc	-	a0092f51	swilib 0x14 -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)
+A0074054	LIT	411	exthp_mfree	-	a0092f93	swilib 0x15 -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)
+A0074248	LIT	412	exthp_calloc	-	a0ba6eb0	swilib 0x92 -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)
+A00742E8	LIT	413	exthp_realloc	-	a0092f5d	swilib 0xba -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)
+A007417C	LIT	414	exthp_freeram	-	a0092f9b	swilib 0x5f -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)

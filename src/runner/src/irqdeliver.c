@@ -33,6 +33,7 @@
 #include <sys/timerfd.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
+#include "exthp.h"
 #include "vic.h"
 #include "vcpu.h"
 #include "nucleus.h"
@@ -111,7 +112,8 @@ static uint8_t rd8(uint32_t a) { return (uint8_t)(nu_rd(a & ~3u) >> ((a & 3) * 8
 bool irq_guest_code_pc(uint32_t pc)
 {
     return (pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_SIZE) || (pc >= SDRAM_BASE && pc < SDRAM_BASE + SDRAM_SIZE) ||
-           (pc >= VMWIN_BASE && pc < VMWIN_BASE + VMWIN_SIZE) || (pc >= SRAM_BASE && pc < SRAM_BASE + SRAM_SIZE);
+           (pc >= VMWIN_BASE && pc < VMWIN_BASE + VMWIN_SIZE) || (pc >= SRAM_BASE && pc < SRAM_BASE + SRAM_SIZE) ||
+           exthp_owns(pc);                                     /* ELF code in the EL71_EXTHEAP_MB heap */
 }
 
 static void set_pc(cpu_regs_t *r, uint32_t pc)

@@ -117,12 +117,17 @@ __attribute__((constructor(101))) static void mem_reserve_early(void)
     }
 }
 
+/* end of the dev/exthp.c early reservation that covers addr, or 0 (EL71_EXTHEAP_MB; weak: absent in tests) */
+uint32_t exthp_early_end(uint32_t addr) __attribute__((weak));
+
 /* [lo,hi) covered by the union of our reservations (adjacent ones show up merged in /proc/self/maps) */
 static int in_early_res(uint32_t lo, uint32_t hi)
 {
     uint64_t cur = lo;
     while (cur < hi) {
         int adv = 0;
+        uint32_t xe = exthp_early_end ? exthp_early_end((uint32_t)cur) : 0;
+        if (xe) { cur = xe; continue; }
         for (unsigned i = 0; i < ARRAY_SIZE(early_res); i++) {
             uint64_t b = early_res[i].base, e = b + early_res[i].size;
             if (early_ok[i] && cur >= b && cur < e) { cur = e; adv = 1; break; }

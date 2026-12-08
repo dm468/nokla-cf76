@@ -24,6 +24,12 @@
 # Logs: out/el71/run.log, out/el71/wrapper.log, el71d.log.
 P=/data/local/el71n
 export EL71N_DIR=$P
+# extra ELF/Java heap outside the firmware's 16 MB (runner dev/exthp.c; the image must carry patches/exthp.tsv rows):
+# default 87 MB for ELF malloc + 16 MB Java heap; the file $P/NO_EXTHEAP (or EL71_EXTHEAP_MB=0) turns it off
+if [ -f $P/NO_EXTHEAP ]; then EL71_EXTHEAP_MB=0; EL71_JAVAHEAP_MB=0; fi
+export EL71_EXTHEAP_MB=${EL71_EXTHEAP_MB:-87}
+[ "$EL71_EXTHEAP_MB" = 0 ] && EL71_JAVAHEAP_MB=0
+export EL71_JAVAHEAP_MB=${EL71_JAVAHEAP_MB:-16}
 NAME=el71
 OUT=$P/out/$NAME
 WL=/sys/power/wake_lock

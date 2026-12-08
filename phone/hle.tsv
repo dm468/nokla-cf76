@@ -148,3 +148,13 @@ A0547824	A	272	dma_start	-	e92d4010	lcd speed: DMA channel start (5 regs + enabl
 A060B3E8	A	273	dif_set_dmae	-	e51f0ae0	lcd speed: DIF DMAE := r1, 1 trap per DMA packet
 A051E560	A	274	lcd_job_kick	-	e1a0100b	display job queue: no surplus 0x1843 step message when the LCD state machine is busy (GBS pool exhaustion under Java, SExit A009429A)
 A0A1C8A6	T	275	java_fill_triangle	-	b5ff	java: Graphics.fillTriangle rasterizer (int16 Bresenham): skip triangles outside the clip, split edges > 16383 px (overflow -> endless scanline walk, whole EL71 frozen: Asphalt 4 race start); runner slot 497
+# exthp.tsv - optional hle.tsv rows for the EL71_EXTHEAP_MB ELF/Java heap (runner/src/dev/exthp.c). Not loaded by default.
+# Build: cat patches/hle.tsv patches/exthp.tsv > OUT/hle.tsv; python3 tools/mkimage.py --hle OUT/hle.tsv --out-dir OUT
+# and run the runner with --hle OUT/hle.tsv. Rows are neutral without EL71_EXTHEAP_MB (stubs tail-call the originals),
+# but the image then NEEDS a runner with dev/exthp.c (else "unbound HLE slot"). Slots 300, 410-414.
+A0B38068	A	300	exthp_java_alloc	-	e1a01000	Java heap block (A0B44A64 only) -> ext heap if EL71_EXTHEAP_MB, else MemSys alloc type 0 (runner dev/exthp.c)
+A0074050	LIT	410	exthp_malloc	-	a0092f51	swilib 0x14 -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)
+A0074054	LIT	411	exthp_mfree	-	a0092f93	swilib 0x15 -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)
+A0074248	LIT	412	exthp_calloc	-	a0ba6eb0	swilib 0x92 -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)
+A00742E8	LIT	413	exthp_realloc	-	a0092f5d	swilib 0xba -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)
+A007417C	LIT	414	exthp_freeram	-	a0092f9b	swilib 0x5f -> ext heap if EL71_EXTHEAP_MB, else the original entry (runner dev/exthp.c)

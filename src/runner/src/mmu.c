@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include "mmu.h"
+#include "exthp.h"
 #include "mem.h"
 #include "hle.h"
 #include "trap.h"
@@ -395,6 +396,8 @@ static void icache_flush_all(void)
 {
     __builtin___clear_cache((char *)SRAM_BASE, (char *)SRAM_BASE + SRAM_SIZE);
     __builtin___clear_cache((char *)SDRAM_BASE, (char *)SDRAM_BASE + SDRAM_SIZE);
+    for (int i = 0; i < EXTHP_NAR; i++)
+        if (exthp_sz[i]) __builtin___clear_cache((char *)exthp_lo[i], (char *)exthp_lo[i] + exthp_sz[i]);
 }
 
 static void icache_flush_mva(uint32_t mva)

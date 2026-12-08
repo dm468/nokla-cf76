@@ -13,6 +13,7 @@
 #include "trap.h"
 #include "vcpu.h"
 #include "log.h"
+#include "exthp.h"
 
 #define SWILIB_PTR   0xA8F6A490u
 #define SWILIB_FLASH 0xA0074000u
@@ -30,6 +31,7 @@ static int site_swi(cpu_regs_t *r, const trap_site_t *site)
     uint32_t n = num & ~0x8000u;
     swi_calls++;
     if (n > 0x1000) { r->r[15] = ret; return TRAP_DONE; }
+    if (exthp_size && exthp_swi(r, num, ret, thumb)) return TRAP_DONE;     /* EL71_EXTHEAP_MB (dev/exthp.c) */
     uint32_t fn = *(volatile uint32_t *)(uintptr_t)(tbl + 4 * n);
     if (num & 0x8000u) {
         r->r[0] = fn;
@@ -66,6 +68,7 @@ static int site_svc4(cpu_regs_t *r, const trap_site_t *site)
 uint64_t svc3_warnings;
 static int site_sexit(cpu_regs_t *r, const trap_site_t *site)
 {
+    if (site->arg == 2 && exthp_size && exthp_fw_free_sexit(r, site->addr)) return TRAP_DONE;   /* ext ptr freed */
     if (site->arg != 3) return TRAP_UNHANDLED;                     /* svc 2: guest_fatal path in trap.c */
     if (*(volatile uint32_t *)(uintptr_t)SEXIT_FATAL_FLAG) return TRAP_UNHANDLED;
     svc3_warnings++;

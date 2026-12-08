@@ -19,6 +19,7 @@
 #include "log.h"
 #include "hle.h"
 #include "gbsdiag.h"
+#include "baseband.h"
 
 void (*trap_fatal_hook)(cpu_regs_t *r, const char *what);
 
@@ -198,6 +199,7 @@ bool guest_fatal(cpu_regs_t *r, const char *what, bool allow_continue)
     LOGE("guest", "STOP: %s at pc=%08x [%s]", what, r->r[15], decode_insn_str(r->r[15], r->cpsr & CPSR_T, ib, sizeof ib));
     log_guest_state(LOG_ERR, "guest", r);
     gbs_pool_census(LOG_ERR);
+    dsp_audio_fatal_dump(LOG_ERR);
     if (trap_fatal_hook) { trap_fatal_hook(r, what); return false; }
     if (allow_continue && g_opts.sexit_warn) { LOGW("guest", "--sexit=warn: continuing"); return true; }
     runner_exit(3);
