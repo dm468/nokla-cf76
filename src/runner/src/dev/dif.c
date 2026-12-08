@@ -10,7 +10,14 @@
  *    with RUNCTRL=0 and then sets RUN).  Bytes are packed into RX FIFO words per RXFA, read from RXD.
  *  - STAT.BSY is never set (nothing is ever in flight).  DIF IRQs 134..137 are not raised (the firmware does not
  *    register them; transfer end is the DMAC TC IRQ) — RIS/MIS still read back sensible values.
- * GRACMD colour conversion (camera viewfinder YUV->RGB) per pmb887x-emu dif_convert_color (camera agent).
+ * GRACMD colour conversion per pmb887x-emu dif_convert_color (the EL71 firmware never enables it).
+ * YCbCr pixel tag (2026-12-08): in the 24-bit pixel mode (BSCONF 3x8, camera viewfinder / video recording / still
+ * preview / video player) the firmware's merge code writes every pixel of a YUV client as 0x8D|Y|Cb|Cr
+ * (A060C6C4, A0806B48, A0616038...) and every RGB565 UI pixel as 0x8C|R|G|B (A0616038, A0617948).  The CIF output
+ * of the viewfinder and the still is YCbCr (the JPEG encoder and the factory test A0603E98 take it as such), and
+ * no software or DIF matrix (COEFF regs, GRACMD) converts it, so the tagged words are converted on the way out:
+ * 0x8D -> RGB with BT.601 (studio range, like the video decoder output).  Where exactly the real EL71 does it
+ * (DIF word tag, panel) is not known; the tag is the firmware's own per-pixel marker.
  * Not modelled (logged once): serial mode, MRPS_CTRL, PBC pixel-pair conversion. */
 #include <string.h>
 #include <stdlib.h>
@@ -183,6 +190,19 @@ static uint32_t gra_convert(uint32_t v)
     return out;
 }
 
+/* 0x8D|Y|Cb|Cr -> 0x8C|R|G|B (BT.601 studio range, Q8); other words unchanged.  Only for 3-byte pixel modes. */
+static uint64_t dif_yuv_words;
+static inline uint32_t yuv_tag(uint32_t v)
+{
+    if ((v >> 24) != 0x8D) return v;
+    int y = (int)((v >> 16) & 0xFF) - 16, cb = (int)((v >> 8) & 0xFF) - 128, cr = (int)(v & 0xFF) - 128;
+    int yy = 298 * y + 128;
+    int r = (yy + 409 * cr) >> 8, g = (yy - 100 * cb - 208 * cr) >> 8, b = (yy + 516 * cb) >> 8;
+    r = r < 0 ? 0 : r > 255 ? 255 : r; g = g < 0 ? 0 : g > 255 ? 255 : g; b = b < 0 ? 0 : b > 255 ? 255 : b;
+    dif_yuv_words++;
+    return 0x8C000000u | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+}
+
 static void tx_word(uint32_t v, uint32_t cs)
 {
     d.tx_words++;
@@ -200,7 +220,8 @@ static void tx_word(uint32_t v, uint32_t cs)
         d.tx_rem -= d.tx_rem < per ? d.tx_rem : per;
         if (d.tx_rem == 0) { d.in_packet = false; d.packet_done = true; }
     }
-    if (n && (cs & DIFv2_CSREG_GRACMD)) {   /* camera viewfinder: per-lane YUV->RGB matrix, then mux */
+    if (n == 3 && !nine && align == 4) v = yuv_tag(v);
+    if (n && (cs & DIFv2_CSREG_GRACMD)) {   /* per-lane matrix (not used by the EL71 firmware), then mux */
         for (unsigned lane = 0; lane < per; lane++) {
             uint32_t lv = align == 4 ? v : (v >> (lane * align * 8)) & ((1u << (align * 8)) - 1);
             lv = do_mux(gra_convert(lv), cs);
@@ -476,6 +497,7 @@ static void p_tx_push_n(void *o, const void *src, uint32_t cnt, unsigned width)
     }
     uint8_t buf[4096];
     unsigned k = 0;
+    bool yuv3 = n == 3 && align == 4;
     for (uint32_t w = 0; w < cnt; w++, s += 4) {
         uint32_t v;
         memcpy(&v, s, 4);
@@ -483,6 +505,7 @@ static void p_tx_push_n(void *o, const void *src, uint32_t cnt, unsigned width)
             d.tx_rem -= d.tx_rem < per ? d.tx_rem : per;
             if (d.tx_rem == 0) { d.in_packet = false; d.packet_done = true; }
         }
+        if (yuv3) v = yuv_tag(v);
         v = do_mux(v, cs);
         for (unsigned lane = 0; lane < per; lane++)
             for (unsigned i = 0; i < n; i++) buf[k++] = (uint8_t)(v >> (8 * (lane * align + i)));
@@ -529,9 +552,10 @@ static int dif_init(void)
 
 static void dif_fini(void)
 {
-    LOGI("lcd", "dif: %llu TX words (%llu as RGB565 pixels), %llu bus bytes (%llu dropped), %llu RX bytes",
-         (unsigned long long)d.tx_words, (unsigned long long)st_fast_words, (unsigned long long)d.tx_bytes,
-         (unsigned long long)d.dropped, (unsigned long long)d.rx_bytes);
+    LOGI("lcd", "dif: %llu TX words (%llu as RGB565 pixels), %llu bus bytes (%llu dropped), %llu RX bytes, "
+         "%llu YCbCr-tagged pixels", (unsigned long long)d.tx_words, (unsigned long long)st_fast_words,
+         (unsigned long long)d.tx_bytes, (unsigned long long)d.dropped, (unsigned long long)d.rx_bytes,
+         (unsigned long long)dif_yuv_words);
 }
 
 EL71_DEVICE(dif, .init = dif_init, .reset = dif_reset, .fini = dif_fini, .prio = 61);

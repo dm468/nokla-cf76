@@ -12,19 +12,21 @@
  *   size derived from 038: 4:3 -> 256x192 for 0x12000) into the latched buffers and raise bit1.
  * Still (photo, OK in the camera): A051AD50 -> A060397C(1): 020 mode 1 (single), 048 = 0x500, 02C..038 = Y/Cb/Cr of a
  *   1280x1024 buffer, len 0x1E0000; one frame, then the model clears the 020 mode bits (HISR: mode 0 at end of frame ->
- *   descriptor type 2 "last") and the firmware JPEG-encodes it.  The still is written as YCbCr (the JPEG encoder takes the
- *   planes as Y/Cb/Cr), the viewfinder as R/G/B (see write_frame); only the short still preview on screen has
- *   false colours.  Output width from 048 (viewfinder 0x100, still 0x500).
+ *   descriptor type 2 "last") and the firmware JPEG-encodes it.  Every CIF output is YCbCr (viewfinder, still, video):
+ *   the firmware's display merge tags such pixels 0x8D|Y|Cb|Cr and dif.c converts them (until 2026-12-08 the
+ *   viewfinder was written as R/G/B, so video recording and the still preview showed false colours).
+ *   Output width from 048 (viewfinder 0x100, still 0x500).
  * Frame source (env EL71_CAM): unset -> /data/local/el71n/camgrab if present, else a test pattern;
  *   "pattern" -> test pattern; a path -> that camgrab binary (tools/camgrab: Nokia camera through cameraserver,
- *   I420 frames on a pipe).  EL71_CAM_ROT (default 90) = rotation applied by camgrab, EL71_CAM_FPS (default 10).
+ *   I420 frames on a pipe).  EL71_CAM_ROT (default 90) = rotation applied by camgrab, EL71_CAM_FPS (default 15,
+ *   the real EL71's video frame rate; was 10).
  *   camgrab runs only while the EL71 camera captures (stopped 3 s after the last frame request).
  *   EL71_CAM_SRC=WxH camgrab preview size (default 640x480), EL71_CAM_LOG=1 logs every CIF register access.
  * Quality (2026-12-07): camgrab -H (framed stream) -S 2592x1944 (EL71_CAM_STILL, "0" = off): a photo (020 mode 1)
  *   sends 'S' -> launcher -> SIGUSR1 -> camgrab takes one full-sensor still; the end of the CIF frame waits (<= 3 s)
  *   for it.  Scaling: crop to the target aspect, area average down / bilinear up (was nearest / upscale of the
- *   480x384 crop of a 640x480 frame).  Camera YUV is full range: viewfinder RGB with full-range BT.601, the still
- *   as is (JPEG = JFIF), video frames compressed to studio range.
+ *   480x384 crop of a 640x480 frame).  Camera YUV is full range: the still as is (JPEG = JFIF), viewfinder and video
+ *   frames compressed to studio range.
  * Video (020 bits 5-7 = 4, 0x996, QCIF 176x144): planar I420 into 02C/030/034.  On stop (0x990) the CIF finishes
  *   one more frame (HISR sees mode 0 -> "last frame" descriptor -> CamAE closes the stream) and 028 reads busy
  *   until its end is acknowledged (the stop routine A0603A54 polls it).  The AMR sound track: dsp_audio.c. */
@@ -453,28 +455,10 @@ static void write_frame(void)
         for (int i = 0; i < w * h; i++) f[i] = cif.frames < 40 ? (uint8_t)(i / w) : (uint8_t)(i % w);
         memset(f + w * h, 128, (size_t)w * h / 2);
     } else pattern(f, w, h, cif.frames);
-    if (ofmt == 2 && !still) {
-        /* 020 bits 5-7 = 2 (viewfinder): the firmware shows the three planes as R, G, B (seen on the display:
-         * R = "Y" byte, G = "Cb", B = "Cr"), i.e. the CIF converts to RGB here -> convert on the host.  The camera
-         * gives full-range (JFIF) BT.601: R = Y + 1.402 Cr, G = Y - 0.344 Cb - 0.714 Cr, B = Y + 1.772 Cb (Q8);
-         * R at full resolution, G and B per 2x2 block (block luma = mean of the 4 Y) */
-        uint8_t *Yp = f, *Up = f + w * h, *Vp = Up + w * h / 4;
-        for (int j = 0; j < h / 2; j++)
-            for (int i = 0; i < w / 2; i++) {
-                int c = j * (w / 2) + i, cb = Up[c] - 128, cr = Vp[c] - 128;
-                uint8_t *y0 = Yp + (2 * j) * w + 2 * i, *y1 = y0 + w;
-                int ly = (y0[0] + y0[1] + y1[0] + y1[1] + 2) / 4 * 256;
-                int g = (ly - 88 * cb - 183 * cr + 128) >> 8, bl = (ly + 454 * cb + 128) >> 8;
-                Up[c] = g < 0 ? 0 : g > 255 ? 255 : g;
-                Vp[c] = bl < 0 ? 0 : bl > 255 ? 255 : bl;
-                uint8_t *py[4] = { y0, y0 + 1, y1, y1 + 1 };
-                for (int k = 0; k < 4; k++) {
-                    int r = (*py[k] * 256 + 359 * cr + 128) >> 8;
-                    *py[k] = r < 0 ? 0 : r > 255 ? 255 : r;
-                }
-            }
-    } else if (ofmt == 4 && src.grab) {
-        /* video: the MPEG-4/H.263 encoder works in studio range (Y 16..235, C 16..240); the camera is full range */
+    if (src.grab && !still) {
+        /* viewfinder (fmt 2) and video (fmt 4): studio-range YCbCr (Y 16..235, C 16..240).  The video encoder works
+         * in studio range, and the display converts the firmware's YCbCr-tagged pixels with the studio-range
+         * BT.601 matrix (dif.c yuv_tag); the camera gives full range.  The still stays full range (JPEG = JFIF). */
         for (int i = 0; i < w * h; i++) f[i] = (uint8_t)(16 + (f[i] * 219 + 127) / 255);
         for (int i = w * h; i < w * h * 3 / 2; i++) f[i] = (uint8_t)(128 + ((f[i] - 128) * 224) / 255);
     }
@@ -651,8 +635,8 @@ static int cam_init(void)
     else src.grab = e;
     cam_log = getenv("EL71_CAM_LOG") && atoi(getenv("EL71_CAM_LOG"));
     src.rot = getenv("EL71_CAM_ROT") ? atoi(getenv("EL71_CAM_ROT")) : 90;
-    cif.fps = getenv("EL71_CAM_FPS") ? atoi(getenv("EL71_CAM_FPS")) : 10;
-    if (cif.fps < 1 || cif.fps > 30) cif.fps = 10;
+    cif.fps = getenv("EL71_CAM_FPS") ? atoi(getenv("EL71_CAM_FPS")) : 15;
+    if (cif.fps < 1 || cif.fps > 30) cif.fps = 15;
     if ((e = getenv("EL71_CAM_FMT"))) {
         static const char *const nm[] = { "i420", "yuyv", "uyvy", "yvyu", "vyuy", "cif420" };
         for (int i = 0; i < 6; i++) if (!strcmp(e, nm[i])) out_fmt = i;

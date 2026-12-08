@@ -7,6 +7,7 @@
 #include "hle.h"
 #include "decode.h"
 #include "log.h"
+#include "gbsdiag.h"
 
 static uint32_t rd(uint32_t a)
 {
@@ -278,12 +279,13 @@ HLE_STUB("dif_set_dmae", hle_dif_set_dmae, 0);
  * (mutex unlock): the machine takes the job from the ring at its next state-7 step anyway (every non-idle state
  * ends in state 7 or in the DMA wait whose HISR message continues the chain), and the "wait for the DMA" step is
  * then only ever run by the HISR's message, as the driver intends.  The idle path sends as before. */
-static uint64_t lcd_kick_sent, lcd_kick_skipped;
+static uint64_t lcd_kick_sent, lcd_kick_skipped, lcd_kick_stale;
 static void lcd_kick_stats(void)
 {
     if (lcd_kick_sent || lcd_kick_skipped)
-        LOGI("hle", "display job queue: %llu kicks sent, %llu surplus kicks dropped (machine in the DMA wait)",
-             (unsigned long long)lcd_kick_sent, (unsigned long long)lcd_kick_skipped);
+        LOGI("hle", "display job queue: %llu kicks sent, %llu surplus kicks dropped (machine in the DMA wait), "
+             "%llu sent in the DMA wait (pool not filling)", (unsigned long long)lcd_kick_sent, (unsigned long long)lcd_kick_skipped,
+             (unsigned long long)lcd_kick_stale);
 }
 static void hle_lcd_job_kick(cpu_regs_t *r)
 {
@@ -295,8 +297,16 @@ static void hle_lcd_job_kick(cpu_regs_t *r)
     /* drop only while the machine waits for the frame DMA (state 20): the HISR's 0x1843 surely continues it.
      * Every other busy state may need this kick: e.g. state 17 (A051EFF0) sets state 7 and returns WITHOUT
      * re-sending (camera viewfinder: dropping the kick there froze the display, 2026-12-07 22:xx). */
-    if (r->r[7] == blk && *(volatile uint8_t *)(uintptr_t)(blk + 1) == 20) { lcd_kick_skipped++; r->r[15] = 0xA051E56Cu; }
-    else { lcd_kick_sent++; r->r[15] = 0xA051E568u; }
+    /* ... but only while the surplus is really piling up (2026-12-08): during camera video recording the machine sits
+     * in state 20 and the HISR's message does not come, so dropping every kick froze the screen and the Stop key
+     * after 0.1..7 s of recording (the camera queues its next frame only after this one).  The pool exhaustion this
+     * guards against needs hundreds of circulating messages; normal use keeps ~60-80 blocks of the pool in use. */
+    if (r->r[7] == blk && *(volatile uint8_t *)(uintptr_t)(blk + 1) == 20 && gbs_pool_in_use() > 150) {
+        lcd_kick_skipped++; r->r[15] = 0xA051E56Cu;
+    } else {
+        if (r->r[7] == blk && *(volatile uint8_t *)(uintptr_t)(blk + 1) == 20) lcd_kick_stale++;
+        lcd_kick_sent++; r->r[15] = 0xA051E568u;
+    }
     r->cpsr &= ~0x20u;                                     /* ARM */
 }
 HLE_STUB("lcd_job_kick", hle_lcd_job_kick, 0);
