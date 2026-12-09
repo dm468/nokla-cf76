@@ -295,8 +295,8 @@ static int bb_init(void)
     }
     bb_reset();
     if (dsp_lle_enabled()) {                    /* --dsp=lle: real DSP (dev/dsp_lle.c) on the same shared RAM */
-        if (dsp_lle_start(dsp_shm)) return -1;
-        dsp_lle_active = true;
+        if (dsp_lle_start(dsp_shm) == 0) dsp_lle_active = true;
+        else LOGW("bb", "--dsp=lle: the DSP emulation did not start: falling back to the DSP stub");
     }
     LOGD("bb", "DSP stub (mask %04x), GPRSCU, AFC%s%s", DSP_ROM_MASK_ID, tpu.regs_mapped ? ", TPU fallback regs" : "",
          tpu.ram_mapped ? ", TPU RAM" : "");

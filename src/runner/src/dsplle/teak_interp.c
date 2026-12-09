@@ -38,14 +38,14 @@ typedef struct ix_t {
 	uint32_t access;    /* data access number inside the instruction */
 } ix_t;
 
-static inline int64_t sx36(uint64_t value) {
+static inline __attribute__((always_inline)) int64_t sx36(uint64_t value) {
 	return (int64_t) (value << TEAK_ACCUMULATOR_HOST_SHIFT) >> TEAK_ACCUMULATOR_HOST_SHIFT;
 }
 
-static inline uint64_t ext16s(uint32_t v) { return (uint64_t) (int64_t) (int16_t) v; }
+static inline __attribute__((always_inline)) uint64_t ext16s(uint32_t v) { return (uint64_t) (int64_t) (int16_t) v; }
 
 /* tcg_emit_accumulator_value_flags on a raw 64-bit value */
-static inline void flags64(teak_state_t *s, uint64_t v) {
+static inline __attribute__((always_inline)) void flags64(teak_state_t *s, uint64_t v) {
 	uint8_t fe = v != (uint64_t) (int64_t) (int32_t) v;
 	uint32_t bits = (uint32_t) (v >> 30) & 3U;
 	s->fz = v == 0;
@@ -75,9 +75,10 @@ static uint32_t tj_pgen[256];
 static uint32_t tj_ggen = 1;
 
 static uint32_t tj_epoch = 1;	/* bumped whenever a translation may become invalid: chained links check it */
+static uint32_t tj_pepoch = 1;	/* el71-native: bumped by program page invalidations (only links into them are cut) */
 static void tj_invalidate_page(uint32_t address) {
 	tj_pgen[(address & 0xFFFFU) >> 8]++;
-	tj_epoch++;
+	tj_pepoch++;
 }
 static void tj_invalidate_all(void) {
 	tj_ggen++;
@@ -188,12 +189,12 @@ static void tcg_set_accumulator_value_flags(teak_state_t *state, uint64_t value)
 	state->fn = state->fz || (!state->fe && bit31 != bit30);
 }
 
-static uint64_t *tcg_accumulator(teak_state_t *state, uint8_t accumulator) {
+static inline __attribute__((always_inline)) uint64_t *tcg_accumulator(teak_state_t *state, uint8_t accumulator) {
 	uint64_t *bank = accumulator < 2 ? state->b : state->a;
 	return &bank[accumulator & 1U];
 }
 
-static int64_t tcg_data_bus_saturate(teak_state_t *state, uint64_t value) {
+static inline __attribute__((always_inline)) int64_t tcg_data_bus_saturate(teak_state_t *state, uint64_t value) {
 	int64_t signed_value = sx36(value);
 	bool representable = signed_value >= INT32_MIN && signed_value <= INT32_MAX;
 	if (state->sat || representable)
@@ -371,6 +372,7 @@ void teak_tcg_set_program_context(teak_tcg_core_t *core, uint32_t context) {
 	core->program_context = context;
 }
 
+uint64_t teak_interrupts_taken[4];	/* el71-native stats: interrupts entered (0..2 maskable, 3 NMI) */
 bool teak_tcg_service_interrupt(teak_tcg_core_t *core) {
 	teak_state_t *state = &core->state;
 	uint32_t pending;
@@ -392,6 +394,7 @@ bool teak_tcg_service_interrupt(teak_tcg_core_t *core) {
 		if (!state->ie || pending == 0)
 			return false;
 		interrupt = (uint8_t) ctz32(pending);
+		teak_interrupts_taken[interrupt & 3]++;
 		context_switch = (state->interrupt_context & BIT(interrupt)) != 0;
 		qatomic_set(&state->maskable_interrupt_active, 1);
 		state->ie = 0;
@@ -689,6 +692,9 @@ static inline uint16_t dread_space(ix_t *x, uint32_t address, teak_data_space_t 
 	tcg_add_data_wait_cycles(x->core, address);
 	if (__builtin_expect(tj_phase != TJ_PHASE_OFF, 0))
 		return tj_hook_mmio_read(x->core, address);
+	if (x->core->memory.wait_state_host != NULL && address - x->core->memory.wait_state_base <
+		x->core->memory.wait_state_size)	/* el71-native: shared RAM, as dsp_runtime_data_read reads it */
+		return qatomic_read(&x->core->memory.wait_state_host[address - x->core->memory.wait_state_base]);
 	return teak_data_read(x->core, address);
 }
 
@@ -696,11 +702,15 @@ static inline uint16_t dread(ix_t *x, uint32_t address) {
 	return dread_space(x, address, TEAK_DATA_SPACE_ALL);
 }
 
+uint32_t teak_watch_addr = 0xFFFFFFFFU;	/* el71-native debug (EL71_DSP_WATCH=hex, interpreter only): log writes */
 static inline void dwrite(ix_t *x, uint32_t address, uint16_t value) {
 	uint32_t access = x->access++;
 	uint16_t *page;
 
 	address &= 0xFFFFU;
+	if (__builtin_expect(address == teak_watch_addr, 0))
+		fprintf(stderr, "dsp-watch: [%04x] <- %04x at pc %04x ctx %x sp %04x r0 %04x\n", address, value, x->pc,
+			x->core->program_context, x->s->sp, x->s->r[0]);
 	page = x->core->data_map.write_pages[address >> TEAK_DATA_PAGE_SHIFT];
 	if (page != NULL) {
 		if (__builtin_expect(tj_phase != TJ_PHASE_OFF, 0))
@@ -748,6 +758,9 @@ static void alb_memory(ix_t *x, uint32_t address, uint16_t mask, teak_alb_operat
 		value = tj_phase != TJ_PHASE_OFF ? tj_hook_mmio_read(core, address) : teak_data_read(core, address);
 	}
 	result = tcg_alb_result(x->s, op, value, mask);
+	if (__builtin_expect(address == teak_watch_addr, 0) && tcg_alb_modifies_operand(op))
+		fprintf(stderr, "dsp-watch: [%04x] <- %04x (alb %u, was %04x) at pc %04x ctx %x sp %04x\n", address, result, op,
+			value, x->pc, core->program_context, x->s->sp);
 	if (tcg_alb_modifies_operand(op)) {
 		if (tj_phase != TJ_PHASE_OFF && core->data_map.write_pages[address / TEAK_DATA_PAGE_WORDS] != NULL)
 			tj_log_add(TJ_LOG_RAMW, address, result,
@@ -775,7 +788,9 @@ static uint64_t ic_owner;
 
 static uint32_t bc_generation = 1;	/* decoded-block cache (el71-native): bumped by every invalidation */
 
+uint64_t teak_ic_invalidations;	/* program words invalidated (statistics, dev/dsp_lle.c) */
 static void ic_invalidate_word(uint32_t address) {
+	teak_ic_invalidations++;
 	bc_generation++;
 	tj_invalidate_page(address);
 	ic_page_t *page = ic_pages[(address & 0xFFFFU) >> IC_PAGE_SHIFT];
@@ -823,9 +838,23 @@ size_t teak_tcg_precompile_entry(teak_tcg_core_t *core, uint32_t entry) {
 }
 
 /* teak_decode through the cache; returns NULL when the word is not decodable */
+/* el71-native: the part of program_context a decoded instruction depends on (as tj_ctx_key): program RAM -> the
+ * program generation, fixed mask ROM -> nothing, banked mask ROM -> the bank.  Set by teak_jit_set_layout(). */
+static uint32_t ic_rom_base = 0x10000, ic_bank_base = 0x10000, ic_bank_count;
+static inline uint32_t ic_ctx_key(uint32_t address, uint32_t ctx) {
+	if (ic_bank_count == 0)
+		return ctx;
+	if (address < ic_rom_base)
+		return 0x20000000U | ctx / ic_bank_count;
+	if (address + 1 < ic_bank_base)
+		return 0x80000000U;
+	return 0x40000000U | ctx % ic_bank_count;
+}
+
 static const teak_insn_t *ic_decode(teak_tcg_core_t *core, uint32_t address) {
 	ic_page_t *page;
 	uint32_t index;
+	uint32_t key;
 
 	address &= TEAK_PROGRAM_ADDRESS_MASK;
 	if (ic_owner != core->cache_id) {
@@ -838,14 +867,20 @@ static const teak_insn_t *ic_decode(teak_tcg_core_t *core, uint32_t address) {
 		ic_pages[address >> IC_PAGE_SHIFT] = page;
 	}
 	index = address & (IC_PAGE_WORDS - 1);
-	if (page->gen[index] == ic_generation && page->ctx[index] == core->program_context)
+	key = ic_ctx_key(address, core->program_context);
+	if (page->gen[index] == ic_generation && page->ctx[index] == key)
 		return &page->insn[index];
+	/* el71-native: the slot is re-decoded for another bank/program: decoded blocks (bc_entries) point at these slots,
+	 * so they must go (else a cached block of one bank runs instructions of another: "MIDI silent after the voice
+	 * recorder", 2026-12-08) */
+	if (page->gen[index] == ic_generation)
+		bc_generation++;
 	if (!teak_decode(core, address, &page->insn[index])) {
 		page->gen[index] = 0;
 		return NULL;
 	}
 	page->gen[index] = ic_generation;
-	page->ctx[index] = core->program_context;
+	page->ctx[index] = key;
 	core->cache_compiles++;
 	return &page->insn[index];
 }
@@ -1031,7 +1066,7 @@ static uint8_t tcg_delay_slot_cycles(const teak_insn_t *instruction) {
 	}
 }
 
-static bool cond_true(const teak_state_t *s, teak_condition_t condition) {
+static inline __attribute__((always_inline)) bool cond_true(const teak_state_t *s, teak_condition_t condition) {
 	switch (condition) {
 		case TEAK_COND_TRUE:
 			return true;
@@ -1150,11 +1185,11 @@ static inline void mov_reg_write(ix_t *x, uint8_t register_code, uint16_t value)
 	tcg_mov_write_register(x->core, x->s, register_code, value);
 }
 
-static inline uint64_t *ab(teak_state_t *s, uint8_t accumulator) {
+static inline __attribute__((always_inline)) uint64_t *ab(teak_state_t *s, uint8_t accumulator) {
 	return tcg_accumulator(s, accumulator);
 }
 
-static uint64_t *acc_reg(teak_state_t *s, uint8_t register_code) {
+static inline __attribute__((always_inline)) uint64_t *acc_reg(teak_state_t *s, uint8_t register_code) {
 	if (register_code >= 16 && register_code <= 19)
 		return &s->b[register_code & 1U];
 	g_assert(register_code >= 24 && register_code <= 29);
@@ -1206,7 +1241,7 @@ static inline __attribute__((always_inline)) uint16_t rn_address(teak_state_t *s
 }
 
 /* ------------------------------------------------------------------------------------------------ ALU */
-static inline void saturate(teak_state_t *s, uint64_t *value, bool disabled) {
+static inline __attribute__((always_inline)) void saturate(teak_state_t *s, uint64_t *value, bool disabled) {
 	uint64_t v = *value;
 	bool condition = v != (uint64_t) (int64_t) (int32_t) v;
 
@@ -1217,7 +1252,7 @@ static inline void saturate(teak_state_t *s, uint64_t *value, bool disabled) {
 	s->flm |= condition;
 }
 
-static inline void add_sub_flags(teak_state_t *s, uint64_t left, uint64_t right, uint64_t result, bool subtract) {
+static inline __attribute__((always_inline)) void add_sub_flags(teak_state_t *s, uint64_t left, uint64_t right, uint64_t result, bool subtract) {
 	uint64_t adjusted = subtract ? ~right : right;
 	uint8_t flag;
 
@@ -1499,7 +1534,7 @@ static void alu_immediate_accumulator(teak_state_t *s, const teak_insn_t *instru
 }
 
 /* ------------------------------------------------------------------------------------------------ shifts */
-static uint64_t shift_left(teak_state_t *s, uint64_t value, uint32_t amount) {
+static inline __attribute__((always_inline)) uint64_t shift_left(teak_state_t *s, uint64_t value, uint32_t amount) {
 	int64_t canonical = sx36(value);
 	uint64_t result = value << amount;
 	int64_t temporary = (int64_t) (value << (TEAK_ACCUMULATOR_HOST_SHIFT + amount)) >> (TEAK_ACCUMULATOR_HOST_SHIFT + amount);
@@ -1512,7 +1547,7 @@ static uint64_t shift_left(teak_state_t *s, uint64_t value, uint32_t amount) {
 	return result;
 }
 
-static uint64_t shift_right(teak_state_t *s, uint64_t value, uint32_t amount) {
+static inline __attribute__((always_inline)) uint64_t shift_right(teak_state_t *s, uint64_t value, uint32_t amount) {
 	int64_t canonical = sx36(value);
 	uint64_t carry = value >> (amount - 1);
 	uint64_t result = s->s == 0 ? (uint64_t) (canonical >> amount) : value >> amount;
@@ -1523,7 +1558,7 @@ static uint64_t shift_right(teak_state_t *s, uint64_t value, uint32_t amount) {
 	return result;
 }
 
-static uint64_t shift_zero(teak_state_t *s, uint64_t value) {
+static inline __attribute__((always_inline)) uint64_t shift_zero(teak_state_t *s, uint64_t value) {
 	s->fc0 = 0;
 	if (s->s == 0)
 		s->fv = 0;
@@ -3396,7 +3431,7 @@ bool teak_tcg_execute_block(teak_tcg_core_t *core) {
 
 bool teak_tcg_execute_slice(teak_tcg_core_t *core, size_t max_cycles) {
 	teak_state_t *s = &core->state;
-	iblock_t scratch, *block;
+	iblock_t scratch, *block = NULL;
 	bool success = true;
 
 	g_assert(max_cycles != 0);
@@ -3439,13 +3474,47 @@ bool teak_tcg_execute_slice(teak_tcg_core_t *core, size_t max_cycles) {
 		if (__builtin_expect(teak_trace_ring != NULL, 0)) {
 			teak_trace_ring[teak_trace_pos++ & 63] = s->pc | (uint32_t) core->program_context << 16;
 			static unsigned watch_hits;
-			if (s->pc == teak_trace_watch_pc && watch_hits++ < 4) {
-				fprintf(stderr, "dsp-trace: pc %04x ctx %x r %04x %04x %04x %04x %04x %04x a0 %llx a1 %llx data 4128:", s->pc,
-					core->program_context, s->r[0], s->r[1], s->r[2], s->r[3], s->r[4], s->r[5],
+			static unsigned watch_follow;
+			if (s->pc == teak_trace_watch_pc && watch_hits < 40)
+				watch_follow = 6;
+			if (watch_follow > 0 && watch_hits++ < 200) {
+				watch_follow--;
+				fprintf(stderr, "dsp-trace: pc %04x sp %04x page %02x fsplit %u/%04x lastblk %04x n %u ctx %x r %04x %04x %04x %04x %04x %04x a0 %llx a1 %llx", s->pc,
+					s->sp, s->page, s->fetch_split_pending, s->fetch_split_target, block ? block->pc : 0xFFFF,
+					block ? block->instruction_count : 0, core->program_context, s->r[0], s->r[1], s->r[2], s->r[3], s->r[4], s->r[5],
 					(unsigned long long) s->a[0] & 0xFFFFFFFFFULL, (unsigned long long) s->a[1] & 0xFFFFFFFFFULL);
-				for (uint32_t a = 0x4128; a < 0x4160; a++)
-					fprintf(stderr, " %04x", teak_data_read(core, a));
-				fprintf(stderr, "\n");
+				fprintf(stderr, " lp %u bcn %u rep %u repc %u ie %u |", s->lp, s->bcn, s->repeat_active, s->repc, s->ie);
+				if (block != NULL)
+					for (uint32_t k = 0; k < block->instruction_count; k++)
+						fprintf(stderr, " %04x:%04x/%u", block->instructions[k]->address, block->instructions[k]->word,
+							block->instructions[k]->opcode);
+				fprintf(stderr, " | simple %u rr %u ebr %u\n", block->simple, block->repeat_resume, block->ends_block_repeat);
+			}
+			{	/* el71-native debug: a long ring with registers (dumped with the loader entry below) */
+				static uint32_t ring2[8192][3];
+				static unsigned pos2;
+				uint32_t *e2 = ring2[pos2++ & 8191];
+				e2[0] = s->pc | (uint32_t) core->program_context << 16;
+				e2[1] = teak_jit_mode == 0 && block != NULL ? (uint32_t) (block->pc & 0xFFFF) << 16 | block->instruction_count << 8 | s->fetch_split_pending << 4 | block->splits_delayed_return_slot << 1 | block->fetch_split : 0xFFFFFFFFU;
+				e2[2] = (uint32_t) s->sp << 16 | s->page << 8 | (s->r[0] & 0xFF);
+				if (s->pc <= 2 && (teak_trace_ring[(teak_trace_pos - 2) & 63] & 0xFFFFU) > 2) {
+					uint32_t last = 0xFFFFFFFFU;
+					unsigned rep = 0;
+					fprintf(stderr, "dsp-trace: long ring (pc ctx | r4 r5 | sp a0l), repeats collapsed:\n");
+					for (unsigned k = 0; k < 8192; k++) {
+						uint32_t *q = ring2[(pos2 + k) & 8191];
+						if (q[0] == last) {
+							rep++;
+							continue;
+						}
+						if (rep)
+							fprintf(stderr, "dsp-trace:   (x%u)\n", rep);
+						rep = 0;
+						last = q[0];
+						fprintf(stderr, "dsp-trace:   after %05x ctx %04x | block %04x n %u flags %02x | sp %04x page %02x\n", q[0] & 0xFFFF,
+							q[0] >> 16, q[1] >> 16, q[1] >> 8 & 0xFF, q[1] & 0xFF, q[2] >> 16, q[2] >> 8 & 0xFF);
+					}
+				}
 			}
 			if (s->pc <= 2 || (s->pc >= 0x2000 && s->pc <= 0x20FF)) {
 				uint32_t prev = teak_trace_ring[(teak_trace_pos - 2) & 63] & 0xFFFFU;

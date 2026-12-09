@@ -72,4 +72,5 @@ uint16_t dsp_runtime_get_irq_flags(dsp_runtime_t *runtime, size_t group);
 int dsp_runtime_debug_state(dsp_runtime_t *runtime, char *buf, size_t size);	/* el71-native */
 void dsp_runtime_debug_trace(dsp_runtime_t *runtime);
 void dsp_runtime_debug_dump_data(dsp_runtime_t *runtime, const char *path, uint32_t words);
+void dsp_runtime_debug_dump_program(dsp_runtime_t *runtime, const char *path);
 void dsp_runtime_debug_fill_data(dsp_runtime_t *runtime, uint32_t from, uint32_t to, uint16_t value);

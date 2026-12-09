@@ -39,6 +39,13 @@ struct dsp_runtime_t {
 	bool mutable_program_started;
 	bool program_start;
 	bool reschedule;
+	/* el71-native: the slice being executed (dsp_runtime_run): an I2S register write only cuts it when the event
+	 * horizon it changes falls before the slice end (see dsp_runtime_events_changed) */
+	bool in_slice;
+	size_t slice_end;
+	bool bank_unmapped;	/* EL71_DSP_BANK_LAZY: the data ROM bank range is unmapped ... */
+	uint8_t bank_mapped[0x50];	/* ... but these pages (of the active bank), mapped since the last switch */
+	unsigned bank_nmapped;
 	uint32_t program_start_pc;
 	uint32_t clock_divider;
 };
@@ -52,6 +59,10 @@ static inline uint16_t *dsp_runtime_word(dsp_runtime_t *runtime, uint16_t addres
 
 void dsp_runtime_set_shared(dsp_runtime_t *runtime, uint16_t *shared) {
 	runtime->shared = shared;
+	/* el71-native: slow-path reads of the shared RAM straight from it (dread_space), not via memory.data.read */
+	if (runtime->core.memory.wait_state_size == runtime->config->shared_size &&
+		runtime->core.memory.wait_state_base == runtime->config->shared_base)
+		runtime->core.memory.wait_state_host = shared;
 }
 
 static uint16_t dsp_runtime_read_u16(const uint8_t *data) {
@@ -118,6 +129,7 @@ static uint16_t dsp_runtime_data_bank_read(const dsp_runtime_t *runtime, uint16_
 	return bank[address - runtime->config->data_bank_base];
 }
 
+int dsp_bank_lazy = 1;	/* el71-native: EL71_DSP_BANK_LAZY=0: map the data ROM banks again (dev/dsp_lle.c) */
 static void dsp_runtime_map_data_bank(dsp_runtime_t *runtime, size_t bank) {
 	const pmb887x_dsp_config_t *config = runtime->config;
 	size_t bank_words = config->shared_base - config->data_bank_base;
@@ -130,7 +142,24 @@ static void dsp_runtime_map_data_bank(dsp_runtime_t *runtime, size_t bank) {
 		return;
 	}
 
-	teak_data_map_read(&runtime->core, config->data_bank_base, bank_words, dsp_runtime_data_bank(runtime, bank));
+	/* el71-native (EL71_DSP_BANK_LAZY=1, default): the data ROM bank pages are mapped one by one when read
+	 * (dsp_runtime_data_read: the first read of a page after a switch maps it) and a switch unmaps only those.
+	 * The DSP interrupt handlers switch banks ~30000 times a second under AAC without touching bank data:
+	 * remapping 80 pages x 4 tables each time was ~2.4 % of the DSP thread; the MIDI synth reads a few bank
+	 * pages heavily (all unmapped: slow reads, ~10 % slower) */
+	if (dsp_bank_lazy) {
+		if (!runtime->bank_unmapped) {
+			teak_data_unmap_read(&runtime->core, config->data_bank_base, bank_words);
+			runtime->bank_unmapped = true;
+			runtime->bank_nmapped = 0;
+		}
+		for (unsigned i = 0; i < runtime->bank_nmapped; i++)
+			teak_data_unmap_read(&runtime->core, (uint32_t) runtime->bank_mapped[i] << TEAK_DATA_PAGE_SHIFT,
+				TEAK_DATA_PAGE_WORDS);
+		runtime->bank_nmapped = 0;
+	} else {
+		teak_data_map_read(&runtime->core, config->data_bank_base, bank_words, dsp_runtime_data_bank(runtime, bank));
+	}
 	dsp_slice_stats[4]++;	/* el71-native: data bank switches */
 	runtime->active_data_bank = bank;
 }
@@ -173,8 +202,21 @@ static void dsp_runtime_comm_changed(void *opaque, uint16_t flags, bool set) {
 	dsp_runtime_kick(runtime);
 }
 
+int dsp_events_lazy = 1;	/* el71-native: EL71_DSP_EVENTS_LAZY=0: every events change cuts the slice (old) */
 static void dsp_runtime_events_changed(void *opaque) {
 	dsp_runtime_t *runtime = opaque;
+	/* el71-native: the slice was sized to end at the next peripheral event; an I2S register write (the DSP's
+	 * interrupt handlers move the ring interrupt address ~27000 times a second under AAC) changes that event.
+	 * The bus is synchronized to the access (timed device), so the new event is advanced_cycles + ev into the
+	 * slice: only when that is before the slice end must the slice be cut (else the exit and the new slice cost
+	 * a C round trip for nothing: the new slice would reach at least as far). */
+	if (dsp_events_lazy && runtime->in_slice) {
+		size_t ev = dsp_bus_get_cycles_until_event(runtime->bus);
+		if (ev != SIZE_MAX)
+			ev /= runtime->clock_divider;
+		if (ev == SIZE_MAX || (size_t) runtime->core.advanced_cycles + ev >= runtime->slice_end)
+			return;
+	}
 	teak_tcg_request_exit(&runtime->core);
 }
 
@@ -254,8 +296,17 @@ static uint16_t dsp_runtime_data_read(void *opaque, uint32_t address) {
 
 	if (dsp_runtime_is_mmio(runtime, data_address))
 		return dsp_bus_read_at(runtime->bus, data_address, runtime->core.state.trace_pc);
-	if (dsp_runtime_is_data_bank(runtime, data_address))
+	if (dsp_runtime_is_data_bank(runtime, data_address)) {
+		if (runtime->bank_unmapped && runtime->active_data_bank < runtime->config->data_bank_count &&
+			runtime->bank_nmapped < ARRAY_SIZE(runtime->bank_mapped)) {	/* lazy bank mapping: this page now */
+			uint32_t page = data_address >> TEAK_DATA_PAGE_SHIFT;
+			const uint16_t *bank = dsp_runtime_data_bank(runtime, runtime->active_data_bank);
+			teak_data_map_read(&runtime->core, page << TEAK_DATA_PAGE_SHIFT, TEAK_DATA_PAGE_WORDS,
+				bank + ((page << TEAK_DATA_PAGE_SHIFT) - runtime->config->data_bank_base));
+			runtime->bank_mapped[runtime->bank_nmapped++] = (uint8_t) page;
+		}
 		return dsp_runtime_data_bank_read(runtime, data_address);
+	}
 	if (data_address >= runtime->config->shared_base)
 		return qatomic_read(dsp_runtime_word(runtime, data_address));
 	return runtime->data[data_address];
@@ -294,6 +345,25 @@ static uint16_t dsp_runtime_bus_data_read(void *opaque, uint16_t address) {
 static void dsp_runtime_bus_data_write(void *opaque, uint16_t address, uint16_t value) {
 	dsp_runtime_t *runtime = opaque;
 	qatomic_set(dsp_runtime_word(runtime, address), value);
+}
+
+/* el71-native: plain data RAM only (no MMIO, data ROM bank, shared RAM or modulator RAM in the range) */
+static uint16_t *dsp_runtime_ram_ptr(void *opaque, uint16_t address, uint16_t words) {
+	dsp_runtime_t *runtime = opaque;
+	const pmb887x_dsp_config_t *config = runtime->config;
+	uint32_t end = (uint32_t) address + words;
+	if (end > 0x10000U || words == 0)
+		return NULL;
+	if (address < config->mmio_base + config->mmio_size && end > config->mmio_base)
+		return NULL;
+	if (address < config->shared_base + config->shared_size && end > config->data_bank_base)
+		return NULL;	/* data ROM banks and shared RAM */
+	if (address < config->data_rom_base + 0U && end > config->data_rom_base)
+		return NULL;
+	if (runtime->modulator != NULL && address < runtime->modulator->ram_base + runtime->modulator->ram_size &&
+		end > runtime->modulator->ram_base)
+		return NULL;
+	return &runtime->data[address];
 }
 
 static uint16_t dsp_runtime_external_read(void *opaque, uint32_t index) {
@@ -378,6 +448,7 @@ dsp_runtime_t *dsp_runtime_create(
 		.get_time_ns = dsp_runtime_get_time_ns,
 		.data_read = dsp_runtime_bus_data_read,
 		.data_write = dsp_runtime_bus_data_write,
+		.ram_ptr = dsp_runtime_ram_ptr,
 		.ssc_transfer = ssc_transfer,
 	};
 	runtime->bus = dsp_bus_create(config, &host, ports, dbg);
@@ -473,6 +544,7 @@ static size_t dsp_runtime_get_event_cycles(const dsp_runtime_t *runtime) {
 	return MAX(dsp_bus_get_cycles_until_event(runtime->bus) / runtime->clock_divider, (size_t) 1);
 }
 
+size_t dsp_slice_cap = DSP_SLICE_CYCLES;	/* el71-native: EL71_DSP_SLICE (dev/dsp_lle.c) */
 size_t dsp_runtime_run(dsp_runtime_t *runtime, size_t max_cycles, bool *deferred) {
 	uint64_t cache_compiles = runtime->core.cache_compiles;
 	uint64_t cache_decoded_hits = runtime->core.cache_decoded_hits;
@@ -495,10 +567,10 @@ size_t dsp_runtime_run(dsp_runtime_t *runtime, size_t max_cycles, bool *deferred
 		uint32_t block_pc;
 		size_t remaining_cycles = max_cycles - cycles;
 		size_t event_cycles = dsp_runtime_get_event_cycles(runtime);
-		size_t slice_cycles = MIN(MIN(remaining_cycles, (size_t) DSP_SLICE_CYCLES), event_cycles);
+		size_t slice_cycles = MIN(MIN(remaining_cycles, dsp_slice_cap), event_cycles);
 		dsp_slice_stats[0]++;
 		dsp_slice_stats[1] += slice_cycles;
-		if (event_cycles < remaining_cycles && event_cycles < DSP_SLICE_CYCLES)
+		if (event_cycles < remaining_cycles && event_cycles < dsp_slice_cap)
 			dsp_slice_stats[2]++;
 		bool mutable_program = runtime->core.state.pc < runtime->config->program_rom_base;
 		bool new_program_lifecycle = !qatomic_read(&runtime->mutable_program_started);
@@ -535,7 +607,11 @@ size_t dsp_runtime_run(dsp_runtime_t *runtime, size_t max_cycles, bool *deferred
 		block_pc = runtime->core.state.pc;
 		block_repeat_level = runtime->core.state.bcn;
 		runtime->core.state.exit_reason = TEAK_EXIT_NONE;
-		if (!teak_tcg_execute_slice(&runtime->core, slice_cycles)) {
+		runtime->in_slice = true;
+		runtime->slice_end = slice_cycles;
+		bool slice_ok = teak_tcg_execute_slice(&runtime->core, slice_cycles);
+		runtime->in_slice = false;
+		if (!slice_ok) {
 			if (runtime->core.translation_error == TEAK_TRANSLATION_ERROR_RETRY) {
 				*deferred = true;
 				break;
@@ -841,6 +917,15 @@ void dsp_runtime_debug_dump_data(dsp_runtime_t *runtime, const char *path, uint3
 		uint16_t v = dsp_runtime_is_mmio(runtime, (uint16_t) a) ? 0 : dsp_runtime_data_read(runtime, a);
 		fwrite(&v, 2, 1, f);
 	}
+	fclose(f);
+}
+
+/* el71-native debug: program RAM [0, program_rom_base) to a file */
+void dsp_runtime_debug_dump_program(dsp_runtime_t *runtime, const char *path) {
+	FILE *f = fopen(path, "wb");
+	if (f == NULL)
+		return;
+	fwrite(runtime->program, 2, runtime->config->program_rom_base, f);
 	fclose(f);
 }
 

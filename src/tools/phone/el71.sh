@@ -146,6 +146,8 @@ start)
     # emulation (Teak through the block JIT) only for debugging, while the file $P/DSP_LLE exists (el71.sh card dsp
     # on|off, no app item)
     [ -f $P/DSP_LLE ] && EL71_ARGS="${EL71_ARGS:-} --dsp=lle"
+    # with the real DSP: its thread pinned to core 3 and 40 ms of allowed lag (round 8: 0 gaps in a Java game)
+    if [ -f $P/DSP_LLE ]; then export EL71_DSP_CPU=${EL71_DSP_CPU:-3} EL71_DSP_BACKLOG_MS=${EL71_DSP_BACKLOG_MS:-40}; fi
     # data cable (USART0: AT + OBEX) on tcp 127.0.0.1:2771 for tools/el71-obex.sh on the PC; EL71_CABLE=0 disables
     export EL71_CABLE=${EL71_CABLE:-2771}
     # cable detect (runner dev/cable.c): "auto" = EL71 sees the cable (DCA-510) only while a PC client is connected,
@@ -306,12 +308,23 @@ card)
         if running; then echo "error: EL71 is running (the image is in use)"; exit 1; fi
         card_create "${3:-}"
         ;;
-    dsp)    # full DSP emulation for debugging (flag $P/DSP_LLE; no app item); takes effect at the next EL71 start
+    dsp)    # the real DSP (Teak emulation, flag $P/DSP_LLE; app item «DSP») vs the stub; takes effect at the next EL71 start
         case "${3:-get}" in
         on) touch $P/DSP_LLE ;;
         off) rm -f $P/DSP_LLE ;;
+        get) ;;
+        *) echo "error: card dsp [on|off]"; exit 1 ;;
         esac
         if [ -f $P/DSP_LLE ]; then echo "dsp on"; else echo "dsp off"; fi
+        ;;
+    mem)    # extra ELF/Java heap (87 + 16 MB; flag $P/NO_EXTHEAP = off; app item «Доп. ОЗУ»); next EL71 start
+        case "${3:-get}" in
+        on) rm -f $P/NO_EXTHEAP ;;
+        off) touch $P/NO_EXTHEAP ;;
+        get) ;;
+        *) echo "error: card mem [on|off]"; exit 1 ;;
+        esac
+        if [ -f $P/NO_EXTHEAP ]; then echo "mem off"; else echo "mem on"; fi
         ;;
     cable)  # data cable detect: auto (plugged while a PC client is connected) | off (flag $P/NO_CABLE); next EL71 start
         case "${3:-get}" in
@@ -322,7 +335,7 @@ card)
         esac
         if [ -f $P/NO_CABLE ]; then echo "cable off"; else echo "cable auto"; fi
         ;;
-    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]|cable [auto|off]"; exit 1 ;;
+    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]|mem [on|off]|cable [auto|off]"; exit 1 ;;
     esac
     ;;
 hook-on)

@@ -37,6 +37,8 @@ struct dsp_host_t {
 	uint32_t (*get_pc)(void *opaque);
 	uint16_t (*data_read)(void *opaque, uint16_t address);
 	void (*data_write)(void *opaque, uint16_t address, uint16_t value);
+	/* el71-native: a direct pointer to [address, address + words) of plain data RAM, or NULL (optional) */
+	uint16_t *(*ram_ptr)(void *opaque, uint16_t address, uint16_t words);
 	uint32_t (*ssc_transfer)(void *opaque, uint32_t value);
 };
 

@@ -279,6 +279,7 @@ static int exec_thumb(cpu_regs_t *r, uint16_t i)
     return DEC_OK;
 }
 
+uint32_t bus_cur_sp;	/* guest sp of the instruction being emulated (debug: EL71_DSP_CMDLOG=2 call stacks) */
 int decode_exec_mem(cpu_regs_t *r, uint32_t fault_addr)
 {
     uint32_t pc = r->r[15];
@@ -286,6 +287,7 @@ int decode_exec_mem(cpu_regs_t *r, uint32_t fault_addr)
     /* the faulting insn was being executed, so its page is mapped and readable */
     bus_cur_pc = pc;
     bus_cur_lr = r->r[14];
+    bus_cur_sp = r->r[13];
     bad_addr = 0;
     int rc = thumb ? exec_thumb(r, *(uint16_t *)(uintptr_t)pc) : exec_arm(r, *(uint32_t *)(uintptr_t)pc);
     if (rc == DEC_BUSFAULT) {

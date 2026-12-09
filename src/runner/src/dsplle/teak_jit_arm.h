@@ -35,7 +35,7 @@
 
 #define RCORE	R4
 #define RRD	R5
-#define RWR	R6
+#define RFLAT	R6	/* el71-native round 8: core->jit_flat (was the write page table; that is now reached through r4) */
 
 #define FZ	1U
 #define FM	2U
@@ -50,6 +50,9 @@
 #define TJ_CODE_BYTES	(8U << 20)
 
 typedef int (*tj_fn_t)(teak_tcg_core_t *core);
+typedef struct tk_kernel_t tk_kernel_t;	/* teak_kernels.h */
+static tk_kernel_t *tk_match(teak_tcg_core_t *core, const iblock_t *b, uint32_t *delta);
+static int tk_call(teak_tcg_core_t *core, tk_kernel_t *k, uint32_t delta);
 
 typedef struct tj_entry_t {
 	uint32_t pc, ctx, end, start;
@@ -58,7 +61,13 @@ typedef struct tj_entry_t {
 	uint16_t page0, page1;
 	tj_fn_t code;
 	void *chain_entry;	/* entry point for chained jumps (after the prologue), NULL if not chainable into */
+	void *body_entry;	/* el71-native: the body itself (chained jumps from a block that vouches for the guards) */
+	uint8_t gmask;	/* guards (1 << TJ_G_*) checked at entry, their translation-time values: */
+	bool keeps_modes;	/* the block changes no guarded field (so its guards still hold at its end) */
+	uint16_t gval[8];
 	uint32_t runs, bails;
+	tk_kernel_t *kern;	/* a C kernel runs this block (teak_kernels.h), NULL: the translated code */
+	uint32_t kdelta;
 	iblock_t blk;
 	teak_insn_t insn[];	/* blk.instruction_count copies (the entry is allocated to size) */
 } tj_entry_t;
@@ -70,12 +79,25 @@ typedef struct tj_link_t {
 	void *code;	/* successor chain entry */
 	uint32_t pc;	/* successor pc (constant per link, or the last one seen for a dynamic link) */
 	uint32_t dynamic;	/* the block's successor is computed (return): pc is compared at run time */
+	struct tj_entry_t *target;	/* the linked translation (selective unlinking) */
+	struct tj_entry_t *owner;	/* the block whose chain tail this link belongs to */
+	/* keyed links (a tail whose block may change the block-repeat / repeat state): the successor translation's key
+	 * lp | bcn << 8 (repeat 0, no fetch split) and, with lp, its block-repeat end / start and where they live */
+	uint32_t key, kend, kstart;
+	int32_t endoff;	/* offset of state.block_repeat_end[slot] in the core, 0: lp == 0 */
+	uint16_t slots, rr;	/* el71-native: head of a static group (same pc, one slot per program context): slots, next
+				 * slot to replace */
 } tj_link_t;
-#define TJ_MAX_LINKS	(1U << 16)
+#define TJ_SCTX	2	/* program contexts remembered per static successor (a fixed-region block jumping into banked ROM) */
+#define TJ_MAX_LINKS	(1U << 17)
+#define TJ_DYN	16	/* targets remembered by a dynamic (return) link: slot = TJ_DYN_HASH(pc) (el71-native) */
+#define TJ_DYN_WAYS	4	/* a target lives in the group of TJ_DYN_WAYS slots at TJ_DYN_HASH(pc) */
+#define TJ_DYN_HASH(pc)	(((pc) ^ (pc) >> 5 ^ (pc) >> 10) & (TJ_DYN - TJ_DYN_WAYS))
 static tj_link_t *tj_links;
 static unsigned tj_nlinks;
 static tj_link_t *tj_want_link;	/* set by a chain tail that found its link invalid */
 static uint32_t tj_links_epoch;	/* tj_epoch when the links were last known valid (else they are cleared from C) */
+static uint32_t tj_links_pepoch;	/* tj_pepoch when the links into stale program pages were last cut */
 static uint64_t tj_links_made;
 #define TJ_L1	256U
 static tj_entry_t *tj_l1[TJ_L1];
@@ -92,31 +114,101 @@ static uint32_t tj_nojit_pc[TJ_HASH];
 static uint64_t tj_owner;
 static uint32_t *tj_code;
 static size_t tj_code_used;	/* words */
+uint64_t teak_jit_rc_stats[8];	/* register cache (translation time): loads forwarded, dead stores, write-backs, fails;
+				 * unlink passes (tj_try), program word invalidations */
 uint64_t teak_jit_stats[12];	/* runs, compiles, flushes, bails, build failures, diff checks, diff mismatches, fallback
 				 * sites, stale drops, hash replacements, nojit skips */
 
 
+/* register cache (teak_jit_emit.h): the Teak registers and flags native code works on; none of them is touched by
+ * the C slow paths of data accesses (tj_slow_read / tj_slow_write) */
+static bool tj_rc_field(int32_t off, unsigned size) {
+	static const struct { int32_t off, size; } fields[] = {
+		{ TJ_S(a), 16 }, { TJ_S(b), 16 }, { TJ_S(p), 8 }, { TJ_S(r), 16 }, { TJ_S(x), 4 }, { TJ_S(y), 4 },
+		{ TJ_S(sp), 2 }, { TJ_S(shift_value), 2 }, { TJ_S(fz), TJ_S(fr) + 1 - TJ_S(fz) },
+		{ TJ_S(sat), TJ_S(s) + 1 - TJ_S(sat) }, { TJ_S(page), 1 }, { TJ_S(product_extension), 2 },
+	};
+	if (off < 0 || (size != 1 && size != 4 && off > 255) || off > 4095)
+		return false;
+	for (unsigned k = 0; k < ARRAY_SIZE(fields); k++)
+		if (off >= fields[k].off && off + (int32_t) size <= fields[k].off + fields[k].size)
+			return true;
+	return false;
+}
+static bool tj_rc_enabled = true;	/* EL71_DSP_JIT_RC=0: off (A/B tests) */
+static bool tj_flat_on = true;	/* EL71_DSP_JIT_FLAT=0: every data access through the page tables (as round 7) */
+static uint64_t tj_flat_reads, tj_flat_writes;	/* translated fast-path accesses (statistics: sites) */
+/* rd = data_map.jit_write[ridx] (ridx: page index; rd may be ridx); through r4 (r6 is the flat base) */
+static void tj_wtab(int rd, int ridx) {
+	uint32_t q = (uint32_t) TJ_OFF(data_map.jit_write) / 4;
+	int src = ridx;
+	while (q != 0) {
+		int sh = __builtin_ctz(q) & ~1;
+		uint32_t chunk = q & (0xFFU << sh);
+		tj_dpi(DP_ADD, 0, rd, src, chunk);
+		src = rd;
+		q -= chunk;
+	}
+	tj_mov(rd, src);
+	tj_ldr_rs(rd, RCORE, rd, 2);
+}
+/* the flat layout core->jit_flat describes, checked page by page */
+static uintptr_t tj_flat_compute(const teak_tcg_core_t *core) {
+	const teak_data_map_t *m = &core->data_map;
+	const uint16_t *b = m->read_pages[TEAK_DATA_SPACE_ALL][0];
+	if (b == NULL)
+		return 0;
+	for (uint32_t pg = 0; pg < 0x80; pg++) {
+		const uint16_t *h = b + pg * TEAK_DATA_PAGE_WORDS;
+		if (m->read_pages[TEAK_DATA_SPACE_ALL][pg] != h || m->read_pages[TEAK_DATA_SPACE_XZ][pg] != h ||
+			m->write_pages[pg] != h || m->jit_read[TEAK_DATA_SPACE_XZ][pg] != (uintptr_t) b ||
+			m->jit_read[TEAK_DATA_SPACE_ALL][pg] != (uintptr_t) b || m->jit_write[pg] != (uintptr_t) b)
+			return 0;
+	}
+	for (uint32_t pg = 0xEC; pg < 0x100; pg++)
+		if (m->read_pages[TEAK_DATA_SPACE_Y][pg] != b + pg * TEAK_DATA_PAGE_WORDS ||
+			m->jit_read[TEAK_DATA_SPACE_Y][pg] != (uintptr_t) b)
+			return 0;
+	return (uintptr_t) b;
+}
+static bool tj_xs_on = true;	/* EL71_DSP_JIT_XS=0: request-check exits flush the register cache inline (as round 7) */
+
 /* ---------------------------------------------------------------------------------------------- runtime helpers */
+uint32_t teak_jit_slow_pg[2][256];	/* slow-path data accesses of translated code by page (statistics) */
+uint32_t teak_jit_slow_pc[2][1024];	/* ... by pc (hashed: low 10 bits), with the last pc seen */
+uint32_t teak_jit_slow_pcv[2][1024];
+static inline void tj_slow_count(int w, uint32_t address, uint32_t pc) {
+	teak_jit_slow_pg[w][(address >> 8) & 255]++;
+	teak_jit_slow_pc[w][pc & 1023]++;
+	teak_jit_slow_pcv[w][pc & 1023] = pc | (address & 0xFFFFU) << 16;
+}
 static uint32_t tj_slow_read(teak_tcg_core_t *core, uint32_t address, uint32_t packed, uint32_t space) {
+	tj_slow_count(0, address, packed & 0xFFFFU);
 	ix_t x = { .core = core, .s = &core->state, .pc = packed & 0xFFFFU, .cycle = packed >> 16 & 0xFFU,
 		.access = packed >> 24 };
 	return dread_space(&x, address, (teak_data_space_t) space);
 }
 
 static void tj_slow_write(teak_tcg_core_t *core, uint32_t address, uint32_t value, uint32_t packed) {
+	tj_slow_count(1, address, packed & 0xFFFFU);
 	ix_t x = { .core = core, .s = &core->state, .pc = packed & 0xFFFFU, .cycle = packed >> 16 & 0xFFU,
 		.access = packed >> 24 };
 	dwrite(&x, address, (uint16_t) value);
+	core->jit_wexit = qatomic_read(&core->state.exit_request) | qatomic_read(&core->state.interrupt_request);
 }
 
 uint64_t teak_jit_interp_blocks;	/* blocks the interpreter ran in JIT mode, by (hashed) pc */
 uint32_t teak_jit_interp_pcs[1024], teak_jit_interp_hist[1024];
-uint32_t teak_jit_fb_ops[128];	/* fallback executions by opcode (dumped by dev/dsp_lle.c) */
+uint32_t teak_jit_fb_ops[128];
+uint32_t teak_jit_fb_regs[2][64];	/* fallbacks of mov #imm, REG / alb REG by register code (statistics) */	/* fallback executions by opcode (dumped by dev/dsp_lle.c) */
 static void tj_fallback(teak_tcg_core_t *core, const teak_insn_t *in, uint32_t cycle) {
 	ix_t x = { .core = core, .s = &core->state, .pc = in->address, .cycle = cycle, .access = 0 };
 	teak_jit_fb_ops[in->opcode & 127]++;
+	if (in->opcode == TEAK_OP_MOV_IMM_REGISTER || in->opcode == TEAK_OP_ALB_REGISTER)
+		teak_jit_fb_regs[in->opcode == TEAK_OP_ALB_REGISTER][in->register_code & 63]++;
 	core->state.pc = in->address;
 	exec_insn(&x, in);
+	core->jit_wexit = qatomic_read(&core->state.exit_request) | qatomic_read(&core->state.interrupt_request);
 }
 
 static uint32_t tj_check_requests(teak_tcg_core_t *core) {
@@ -129,9 +221,18 @@ static uint32_t tj_reg_read_c(teak_tcg_core_t *core, uint32_t reg) {
 static void tj_reg_write_c(teak_tcg_core_t *core, uint32_t reg, uint32_t value) {
 	tcg_write_register(core, &core->state, (uint8_t) reg, (uint16_t) value);
 }
+/* alb on a status / config register (st0..st2, cfgi, cfgj): alb_register's non-plain path without exec_insn */
+static void tj_alb_reg_c(teak_tcg_core_t *core, uint32_t reg, uint32_t mask_op) {
+	teak_state_t *s = &core->state;
+	teak_alb_operation_t op = (teak_alb_operation_t) (mask_op >> 16);
+	uint16_t value = tcg_read_register(core, s, (uint8_t) reg);
+	uint16_t result = tcg_alb_result(s, op, value, (uint16_t) mask_op);
+	if (tcg_alb_modifies_operand(op))
+		tcg_write_register(core, s, (uint8_t) reg, result);
+}
 
 /* ---------------------------------------------------------------------------------------------- compile context */
-enum { SLOW_READ, SLOW_WRITE };
+enum { SLOW_READ, SLOW_WRITE, SLOW_READ_T, SLOW_WRITE_T };	/* _T: page table first, then C (flat fast path missed) */
 typedef struct tj_slow_t {
 	uint32_t *site, *resume;
 	uint8_t kind, ra, rv, space;
@@ -141,6 +242,8 @@ typedef struct tj_slow_t {
 typedef struct tj_exit_t {
 	uint32_t *site;
 	uint32_t next_pc, adjust;
+	uint8_t ndirty;	/* el71-native (EL71_DSP_JIT_XS): register-cache stores done by the exit stub, not inline */
+	tj_rc_ent_t dirty[TJ_RC_N];
 } tj_exit_t;
 
 typedef struct tj_ctx_t {
@@ -157,6 +260,7 @@ typedef struct tj_ctx_t {
 	teak_modulo_step_t rep_mod;
 	uint32_t guards;	/* TJ_G_* fields the code relies on: checked at block entry */
 	bool diff;
+	bool flat;	/* core->jit_flat fast paths (r6) */
 	tj_slow_t slow[256];
 	unsigned nslow;
 	tj_exit_t exits[TEAK_TCG_MAX_BLOCK_INSTRUCTIONS];
@@ -238,32 +342,48 @@ static inline uint32_t tj_packed(tj_ctx_t *c) {
 static void tj_dread(tj_ctx_t *c, int rd, int ra, teak_data_space_t space) {
 	tj_slow_t *sl;
 
-	tj_dpr_c(C_AL, DP_MOV, 0, R12, 0, ra, SH_LSR, 8);
-	if (space != TEAK_DATA_SPACE_ALL)
-		tj_dpi(DP_ADD, 0, R12, R12, 256U * space);
-	tj_ldr_rs(R12, RRD, R12, 2);
-	tj_ubfx(rd, ra, 0, 8);	/* in the load shadow (in-order A53) */
-	tj_dpi(DP_CMP, 1, 0, R12, 0);
 	if (c->nslow >= ARRAY_SIZE(c->slow)) {
 		tjb.overflow = true;
 		return;
 	}
+	if (c->flat) {	/* X RAM (Y space: Y RAM) straight from the flat base, the rest out of line */
+		tj_rc_def(rd);
+		tj_dpi(DP_CMP, 1, 0, ra, space == TEAK_DATA_SPACE_Y ? 0xEC00U : 0x8000U);
+		sl = &c->slow[c->nslow++];
+		sl->site = tj_b_stub(space == TEAK_DATA_SPACE_Y ? C_LO : C_HS);
+		sl->kind = SLOW_READ_T;
+		sl->ra = (uint8_t) ra;
+		sl->rv = (uint8_t) rd;
+		sl->space = (uint8_t) space;
+		sl->packed = tj_packed(c);
+		tj_dpr_c(C_AL, DP_MOV, 0, rd, 0, ra, SH_LSL, 1);
+		tj_ldsthr(true, 0xB, rd, RFLAT, rd);
+		sl->resume = tj_rc_resume();
+		c->access++;
+		tj_flat_reads++;
+		return;
+	}
+	tj_dpr_c(C_AL, DP_MOV, 0, R12, 0, ra, SH_LSR, 8);
+	if (space != TEAK_DATA_SPACE_ALL)
+		tj_dpi(DP_ADD, 0, R12, R12, 256U * space);
+	tj_ldr_rs(R12, RRD, R12, 2);	/* biased page (data_map.jit_read) */
+	tj_rc_def(rd);	/* before the slow-path branch (register cache) */
+	tj_dpi(DP_CMP, 1, 0, R12, 0);
 	sl = &c->slow[c->nslow++];
-	sl->site = tj_b_c(C_EQ, NULL);
+	sl->site = tj_b_stub(C_EQ);
 	sl->kind = SLOW_READ;
 	sl->ra = (uint8_t) ra;
 	sl->rv = (uint8_t) rd;
 	sl->space = (uint8_t) space;
 	sl->packed = tj_packed(c);
-	tj_dpr_c(C_AL, DP_ADD, 0, R12, R12, rd, SH_LSL, 1);
+	tj_dpr_c(C_AL, DP_ADD, 0, R12, R12, ra, SH_LSL, 1);
 	tj_ldrh(rd, R12, 0);
-	sl->resume = tjb.p;
+	sl->resume = tj_rc_resume();
 	c->access++;
 }
 
-
 /* r2 = Y-space data[r0], r3 = XZ-space data[r1] (multiply dual): both page lookups first so their load latencies
- * overlap; Y is still accessed (and, through the slow path, synchronised) before X.  Clobbers r7, r12. */
+ * overlap; Y is still accessed (and, through the slow path, synchronised) before X. */
 static void tj_dread_yx(tj_ctx_t *c) {
 	tj_slow_t *sy, *sx;
 
@@ -271,37 +391,41 @@ static void tj_dread_yx(tj_ctx_t *c) {
 		tjb.overflow = true;
 		return;
 	}
-	tj_dpr_c(C_AL, DP_MOV, 0, R12, 0, R0, SH_LSR, 8);
-	tj_dpr_c(C_AL, DP_MOV, 0, R7, 0, R1, SH_LSR, 8);
-	tj_dpi(DP_ADD, 0, R12, R12, 256U * TEAK_DATA_SPACE_Y);
-	tj_dpi(DP_ADD, 0, R7, R7, 256U * TEAK_DATA_SPACE_XZ);
-	tj_ldr_rs(R12, RRD, R12, 2);
-	tj_ldr_rs(R7, RRD, R7, 2);
-	tj_ubfx(R2, R0, 0, 8);
-	tj_ubfx(R3, R1, 0, 8);
-	tj_dpi(DP_CMP, 1, 0, R12, 0);
+	if (c->flat) {	/* Y from Y RAM, X from X RAM through the flat base; r2 / r3 are the scratch */
+		tj_dread(c, R2, R0, TEAK_DATA_SPACE_Y);
+		tj_dread(c, R3, R1, TEAK_DATA_SPACE_XZ);
+		return;
+	}
+	/* el71-native: the page pointers in r2 / r3 themselves (r7, r12 keep cached values, e.g. the product) */
+	tj_dpr_c(C_AL, DP_MOV, 0, R2, 0, R0, SH_LSR, 8);
+	tj_dpr_c(C_AL, DP_MOV, 0, R3, 0, R1, SH_LSR, 8);
+	tj_dpi(DP_ADD, 0, R2, R2, 256U * TEAK_DATA_SPACE_Y);
+	tj_dpi(DP_ADD, 0, R3, R3, 256U * TEAK_DATA_SPACE_XZ);
+	tj_ldr_rs(R2, RRD, R2, 2);
+	tj_ldr_rs(R3, RRD, R3, 2);
+	tj_dpi(DP_CMP, 1, 0, R2, 0);
 	sy = &c->slow[c->nslow++];
-	sy->site = tj_b_c(C_EQ, NULL);
+	sy->site = tj_b_stub(C_EQ);
 	sy->kind = SLOW_READ;
 	sy->ra = R0;
 	sy->rv = R2;
 	sy->space = TEAK_DATA_SPACE_Y;
 	sy->packed = tj_packed(c);
-	tj_dpr_c(C_AL, DP_ADD, 0, R12, R12, R2, SH_LSL, 1);
-	tj_ldrh(R2, R12, 0);
-	sy->resume = tjb.p;
+	tj_dpr_c(C_AL, DP_ADD, 0, R2, R2, R0, SH_LSL, 1);
+	tj_ldrh(R2, R2, 0);
+	sy->resume = tj_rc_resume();
 	c->access++;
-	tj_dpi(DP_CMP, 1, 0, R7, 0);
+	tj_dpi(DP_CMP, 1, 0, R3, 0);
 	sx = &c->slow[c->nslow++];
-	sx->site = tj_b_c(C_EQ, NULL);
+	sx->site = tj_b_stub(C_EQ);
 	sx->kind = SLOW_READ;
 	sx->ra = R1;
 	sx->rv = R3;
 	sx->space = TEAK_DATA_SPACE_XZ;
 	sx->packed = tj_packed(c);
-	tj_dpr_c(C_AL, DP_ADD, 0, R7, R7, R3, SH_LSL, 1);
-	tj_ldrh(R3, R7, 0);
-	sx->resume = tjb.p;
+	tj_dpr_c(C_AL, DP_ADD, 0, R3, R3, R1, SH_LSL, 1);
+	tj_ldrh(R3, R3, 0);
+	sx->resume = tj_rc_resume();
 	c->access++;
 }
 
@@ -320,19 +444,31 @@ static void tj_dwrite(tj_ctx_t *c, int ra, int rv, int rt) {
 	sl->packed = tj_packed(c);
 	if (c->diff) {
 		/* diff mode: every write goes through dwrite() so the data-write log sees it */
-		sl->site = tj_b_c(C_AL, NULL);
-		sl->resume = tjb.p;
+		sl->site = tj_b_stub(C_AL);
+		sl->resume = tj_rc_resume();
 		c->access++;
 		return;
 	}
+	(void) rt;
+	if (c->flat) {
+		tj_rc_def(R12);
+		tj_dpi(DP_CMP, 1, 0, ra, 0x8000U);
+		sl->kind = SLOW_WRITE_T;
+		sl->site = tj_b_stub(C_HS);
+		tj_dpr_c(C_AL, DP_MOV, 0, R12, 0, ra, SH_LSL, 1);
+		tj_ldsthr(false, 0xB, rv, RFLAT, R12);
+		sl->resume = tj_rc_resume();
+		c->access++;
+		tj_flat_writes++;
+		return;
+	}
 	tj_dpr_c(C_AL, DP_MOV, 0, R12, 0, ra, SH_LSR, 8);
-	tj_ldr_rs(R12, RWR, R12, 2);
-	tj_ubfx(rt, ra, 0, 8);
+	tj_wtab(R12, R12);
 	tj_dpi(DP_CMP, 1, 0, R12, 0);
-	sl->site = tj_b_c(C_EQ, NULL);
-	tj_dpr_c(C_AL, DP_ADD, 0, R12, R12, rt, SH_LSL, 1);
+	sl->site = tj_b_stub(C_EQ);
+	tj_dpr_c(C_AL, DP_ADD, 0, R12, R12, ra, SH_LSL, 1);
 	tj_strh(rv, R12, 0);
-	sl->resume = tjb.p;
+	sl->resume = tj_rc_resume();
 	c->access++;
 }
 
@@ -357,8 +493,29 @@ static void tj_emit_stubs(tj_ctx_t *c) {
 	for (unsigned k = 0; k < c->nslow; k++) {
 		tj_slow_t *sl = &c->slow[k];
 		tj_patch(sl->site, tjb.p);
+		if (sl->kind == SLOW_READ_T) {	/* page table (rv is the scratch: r12 may hold a cached value) */
+			tj_dpr_c(C_AL, DP_MOV, 0, sl->rv, 0, sl->ra, SH_LSR, 8);
+			if (sl->space != TEAK_DATA_SPACE_ALL)
+				tj_dpi(DP_ADD, 0, sl->rv, sl->rv, 256U * sl->space);
+			tj_ldr_rs(sl->rv, RRD, sl->rv, 2);
+			tj_dpi(DP_CMP, 1, 0, sl->rv, 0);
+			uint32_t *to_c = tj_b_raw(C_EQ, NULL);
+			tj_dpr_c(C_AL, DP_ADD, 0, sl->rv, sl->rv, sl->ra, SH_LSL, 1);
+			tj_ldrh(sl->rv, sl->rv, 0);
+			tj_b_raw(C_AL, sl->resume);
+			tj_patch(to_c, tjb.p);
+		} else if (sl->kind == SLOW_WRITE_T) {	/* r12 is free here (defined by the inline path) */
+			tj_dpr_c(C_AL, DP_MOV, 0, R12, 0, sl->ra, SH_LSR, 8);
+			tj_wtab(R12, R12);
+			tj_dpi(DP_CMP, 1, 0, R12, 0);
+			uint32_t *to_c = tj_b_raw(C_EQ, NULL);
+			tj_dpr_c(C_AL, DP_ADD, 0, R12, R12, sl->ra, SH_LSL, 1);
+			tj_strh(sl->rv, R12, 0);
+			tj_b_raw(C_AL, sl->resume);
+			tj_patch(to_c, tjb.p);
+		}
 		tj_push(0x500F);	/* r0-r3, r12, lr */
-		if (sl->kind == SLOW_READ) {
+		if (sl->kind == SLOW_READ || sl->kind == SLOW_READ_T) {
 			tj_stub_arg(R1, sl->ra);
 			tj_mov(R0, RCORE);
 			tj_mov32(R2, sl->packed);
@@ -386,8 +543,29 @@ static int tj_r_off(uint8_t ar) {
 	return TJ_S(r) + 2 * ar;
 }
 
+/* deferred post-modification (el71-native, register cache): a plain add of a translation-time constant is applied
+ * by tj_rn_commit() in the address register itself once the access is done, so the stepped Rn stays in that host
+ * register for the next instruction (no reload) */
+static bool tj_rn_defer;	/* set by the caller around tj_rn_address: defer if possible */
+static int32_t tj_rn_pending[4];	/* by rd (r0..r3): delta to commit, or 0 */
+static uint8_t tj_rn_pending_ar[4];
+static bool tj_rn_deferred[4];
+static void tj_rn_commit(int rd) {
+	if (rd > R3 || !tj_rn_deferred[rd])
+		return;
+	tj_rn_deferred[rd] = false;
+	if (tj_rn_pending[rd] == 0)
+		return;
+	tj_addi(rd, rd, tj_rn_pending[rd]);
+	tj_strh(rd, RCORE, tj_r_off(tj_rn_pending_ar[rd]));
+}
+
 /* rd = old Rn (zero-extended), Rn stepped (rn_address); clobbers r7, lr, r12 */
 static void tj_rn_address(int rd, uint8_t ar, teak_step_t step, bool disable_modulo) {
+	bool defer = tj_rn_defer && rd <= R3;
+	tj_rn_defer = false;
+	if (rd <= R3)
+		tj_rn_deferred[rd] = false;
 	tj_ldrh(rd, RCORE, tj_r_off(ar));
 	if (step == TEAK_STEP_ZERO)
 		return;
@@ -429,6 +607,12 @@ static void tj_rn_address(int rd, uint8_t ar, teak_step_t step, bool disable_mod
 				tj_strh(R7, RCORE, tj_r_off(ar));
 				return;
 			}
+		}
+		if (defer && sv >= -255 && sv <= 255) {
+			tj_rn_deferred[rd] = true;
+			tj_rn_pending[rd] = sv;
+			tj_rn_pending_ar[rd] = ar;
+			return;
 		}
 		tj_addi(RLR, rd, sv);
 		tj_strh(RLR, RCORE, tj_r_off(ar));
@@ -520,6 +704,14 @@ static void tj_saturate(int lo, int hi, int flag_off) {
 		skip1 = tj_b_c(C_NE, NULL);
 	}
 	tj_dpr_c(C_AL, DP_CMP, 1, 0, hi, lo, SH_ASR, 31);
+	if (skip1 == NULL) {	/* branch-free: overflow (NE) -> flm = 1, (lo, hi) = 0x7FFFFFFF ^ (hi >> 31) extended */
+		tj_dpi_c(C_NE, DP_MOV, 0, R7, 0, 1);
+		tj_ldst_c(C_NE, false, true, R7, RCORE, TJ_S(flm));
+		tj_dpi_c(C_NE, DP_MVN, 0, R7, 0, 0x80000000U);
+		tj_dpr_c(C_NE, DP_EOR, 0, lo, R7, hi, SH_ASR, 31);
+		tj_dpr_c(C_NE, DP_MOV, 0, hi, 0, lo, SH_ASR, 31);
+		return;
+	}
 	skip2 = tj_b_c(C_EQ, NULL);
 	tj_dpi(DP_MOV, 0, R7, 0, 1);
 	tj_strb(R7, RCORE, TJ_S(flm));
@@ -562,6 +754,11 @@ static bool tj_read_reg(tj_ctx_t *c, int rd, uint8_t reg, bool mov) {
 		tj_ldrh(rd, RCORE, TJ_S(sp));
 	} else if (reg == 31) {
 		tj_ldrh(rd, RCORE, TJ_S(shift_value));
+	} else if (reg == 14 || reg == 15) {	/* cfgi / cfgj: step | mod << 7 */
+		tj_ldrh(rd, RCORE, reg == 14 ? TJ_S(modi) : TJ_S(modj));
+		tj_ldrb(R12, RCORE, reg == 14 ? TJ_S(stepi) : TJ_S(stepj));
+		tj_dpr_c(C_AL, DP_ORR, 0, rd, R12, rd, SH_LSL, 7);
+		tj_uxth(rd, rd);
 	} else if (reg == 24 || reg == 25) {
 		tj_ldrh(rd, RCORE, tj_a_off(reg));
 	} else if (tj_is_half(reg)) {
@@ -623,6 +820,75 @@ static bool tj_write_reg(tj_ctx_t *c, uint8_t reg, int rv, uint32_t live) {
 	return true;
 }
 
+/* product forwarding: a multiply whose next instruction accumulates the shifted product leaves that in r8/r9
+ * (tj_pf_avail, cleared by any write to r8/r9, label or call: teak_jit_emit.h) */
+static int tj_pf_ps;
+static bool tj_pf_on = true;	/* EL71_DSP_JIT_PF=0: off (A/B tests) */
+static uint64_t tj_pf_hits, tj_pf_made;
+/* an instruction that neither writes p / pe / the product shift nor ends the straight line: a forwarded product
+ * survives it (r8/r9 are still checked by the emitter: any write to them ends the forwarding) */
+static bool tj_safe_dst(uint8_t r) {
+	return r <= 7 || r == 13 || (r >= 16 && r <= 19) || (r >= 24 && r <= 29) || r == 31;
+}
+static bool tj_insn_keeps_product(const teak_insn_t *in) {
+	switch (in->opcode) {
+		case TEAK_OP_NOP:
+		case TEAK_OP_MODIFY_RN:
+		case TEAK_OP_MODA4_ACCUMULATOR:
+		case TEAK_OP_MODB3_ACCUMULATOR:
+		case TEAK_OP_MOV_REGISTER_DATA_RN_STEP:
+		case TEAK_OP_MOV_REGISTER_DATA_IMM8:
+			return true;
+		case TEAK_OP_ALU_IMMEDIATE_ACCUMULATOR:
+		case TEAK_OP_ALU_DATA_IMM8_ACCUMULATOR:
+		case TEAK_OP_ALU_DATA_IMM16_ACCUMULATOR:
+		case TEAK_OP_ALU_R7_OFFSET7_ACCUMULATOR:
+		case TEAK_OP_ALU_R7_OFFSET16_ACCUMULATOR:
+		case TEAK_OP_ALU_RN_STEP_ACCUMULATOR:
+		case TEAK_OP_ALU_REGISTER_ACCUMULATOR:
+			return !tcg_alu_uses_multiply(in->alu_operation);
+		case TEAK_OP_MOV_DATA_RN_STEP_REGISTER:
+		case TEAK_OP_MOV_DATA_IMM8_REGISTER:
+			return tj_safe_dst(in->register_code);
+		case TEAK_OP_MOV_REGISTER_REGISTER:
+			return tj_safe_dst(in->destination_register_code);
+		default:
+			return false;
+	}
+}
+
+static bool tj_next_uses_product(const tj_ctx_t *c) {
+	if (c->blk == NULL)
+		return false;
+	uint32_t j = c->i + 1;
+	while (j < c->n && j < c->i + 8 && tj_insn_keeps_product(c->blk->instructions[j]))
+		j++;
+	if (j >= c->n)
+		return false;
+	const teak_insn_t *nx = c->blk->instructions[j];
+	switch (nx->opcode) {
+		case TEAK_OP_MULTIPLY_DUAL_RN:
+		case TEAK_OP_MULTIPLY_RN_STEP:
+		case TEAK_OP_MULTIPLY_IMMEDIATE:
+		case TEAK_OP_MULTIPLY_DATA_IMM8:
+		case TEAK_OP_MULTIPLY_RN_IMMEDIATE:
+			break;
+		case TEAK_OP_MULTIPLY_REGISTER:
+			if (nx->register_code == 24 || nx->register_code == 25)
+				return false;
+			break;
+		default:
+			return false;
+	}
+	switch (nx->multiply_operation) {
+		case TEAK_MULTIPLY_MAC: case TEAK_MULTIPLY_MACUS: case TEAK_MULTIPLY_MACSU: case TEAK_MULTIPLY_MAA:
+		case TEAK_MULTIPLY_MACUU: case TEAK_MULTIPLY_MAASU: case TEAK_MULTIPLY_MSU:
+			return true;
+		default:
+			return false;
+	}
+}
+
 /* (lo, hi) = shifted_product(); needs a known product shift */
 static bool tj_shifted_product(tj_ctx_t *c, int lo, int hi) {
 	if (c->ps < 0)
@@ -630,6 +896,10 @@ static bool tj_shifted_product(tj_ctx_t *c, int lo, int hi) {
 	if (c->ps_entry) {
 		c->ps_entry_used = true;
 		c->guards |= 1U << TJ_G_PS;
+	}
+	if (tj_pf_use && lo == R8 && hi == R9 && tj_pf_ps == c->ps && tj_pf_on) {
+		tj_pf_hits++;
+		return true;	/* the previous instruction's multiply left it in r8/r9 */
 	}
 	tj_ldr(lo, RCORE, TJ_S(p));
 	tj_ldrb(hi, RCORE, TJ_S(product_extension));
@@ -654,13 +924,45 @@ static bool tj_shifted_product(tj_ctx_t *c, int lo, int hi) {
 	return true;
 }
 
+/* (r10, r11) +-= (r8, r9), both sign-extended 36-bit (the accumulator is made so first): the result is sx36'd,
+ * fv (if live) / fvl from "the exact sum does not fit in 36 bits"; clobbers r7, r12 */
+static void tj_ovf_add(bool sub, uint32_t live) {
+	tj_sbfx(R11, R11, 0, 4);
+	tj_dpr(sub ? DP_SUB : DP_ADD, 1, R10, R10, R8);
+	tj_dpr(sub ? DP_SBC : DP_ADC, 0, R11, R11, R9);
+	tj_sbfx(R7, R11, 0, 4);
+	tj_dpr(DP_CMP, 1, 0, R7, R11);
+	tj_mov(R11, R7);
+	tj_dpi_c(C_NE, DP_MOV, 0, R12, 0, 1);
+	if (live & FV) {
+		tj_dpi_c(C_EQ, DP_MOV, 0, R12, 0, 0);
+		tj_strb(R12, RCORE, TJ_S(fv));
+	}
+	tj_ldst_c(C_NE, false, true, R12, RCORE, TJ_S(fvl));
+}
+
+/* el71-native round 8 (EL71_DSP_JIT_OVF): set by callers whose operand (r8, r9) is a sign-extended 36-bit value
+ * (products, 16-bit operands): add / sub then get the 36-bit overflow from the exact 64-bit sum (result does not
+ * fit in 36 bits) instead of the xor / bic form; consumed by tj_alu_acc */
+static bool tj_opnd_canon;
+static bool tj_ovf_on = true;
 /* alu_accumulator(index, op, operand in (r8, r9)): result in (r10, r11); clobbers r7, lr, r12 */
 static bool tj_alu_acc(tj_ctx_t *c, uint8_t index, teak_alu_operation_t op, uint32_t live) {
 	bool comparison = false, saturating = false;
+	bool canon = tj_opnd_canon && tj_ovf_on && !(live & FC), done_sx = false;
+	tj_opnd_canon = false;
 
 	bool add_sub = op == TEAK_ALU_ADD || op == TEAK_ALU_ADDH || op == TEAK_ALU_ADDL || op == TEAK_ALU_SUB ||
 		op == TEAK_ALU_SUBH || op == TEAK_ALU_SUBL || op == TEAK_ALU_CMP || op == TEAK_ALU_CMPU;
 	tj_ldrd(R10, RCORE, tj_a_off(index));
+	switch (op) {	/* written back below on every path (tj_saturate's branches are internal): drop the old value */
+		case TEAK_ALU_OR: case TEAK_ALU_AND: case TEAK_ALU_XOR: case TEAK_ALU_ADD: case TEAK_ALU_ADDH:
+		case TEAK_ALU_ADDL: case TEAK_ALU_SUB: case TEAK_ALU_SUBH: case TEAK_ALU_SUBL:
+			tj_rc_forget(tj_a_off(index), 8);
+			break;
+		default:
+			break;
+	}
 	/* the 36-bit masking matters only for the carry out of bit 35 (fc0) and for the logic ops' upper bits; the
 	 * overflow bit (35) and the sign-extended result do not depend on bits >= 36 of the inputs */
 	if (add_sub && (live & FC)) {
@@ -684,6 +986,11 @@ static bool tj_alu_acc(tj_ctx_t *c, uint8_t index, teak_alu_operation_t op, uint
 		case TEAK_ALU_ADDH:
 		case TEAK_ALU_ADDL:
 			saturating = true;
+			if (canon) {
+				tj_ovf_add(false, live);
+				done_sx = true;
+				break;
+			}
 			tj_mov(RLR, R11);
 			tj_dpr(DP_ADD, 1, R10, R10, R8);
 			tj_dpr(DP_ADC, 0, R11, R11, R9);
@@ -707,6 +1014,11 @@ static bool tj_alu_acc(tj_ctx_t *c, uint8_t index, teak_alu_operation_t op, uint
 		case TEAK_ALU_SUBH:
 		case TEAK_ALU_SUBL:
 			saturating = !comparison;
+			if (canon) {
+				tj_ovf_add(true, live);
+				done_sx = true;
+				break;
+			}
 			tj_mov(RLR, R11);
 			tj_dpr(DP_SUB, 1, R10, R10, R8);
 			tj_dpr(DP_SBC, 0, R11, R11, R9);
@@ -725,7 +1037,8 @@ static bool tj_alu_acc(tj_ctx_t *c, uint8_t index, teak_alu_operation_t op, uint
 		default:
 			return false;
 	}
-	tj_sbfx(R11, R11, 0, 4);
+	if (!done_sx)
+		tj_sbfx(R11, R11, 0, 4);
 	tj_flags64(R10, R11, live);
 	if (comparison)
 		return true;
@@ -858,6 +1171,7 @@ static bool tj_alu_value16(tj_ctx_t *c, const teak_insn_t *in, int rv, uint32_t 
 	if (tcg_alu_uses_multiply(op))
 		return tj_alu_multiply(c, in, rv, live);
 	tj_alu_operand16(rv, op);
+	tj_opnd_canon = true;
 	return tj_alu_acc(c, in->accumulator_index, op, live);
 }
 
@@ -883,13 +1197,56 @@ static void tj_multiply(int rx, bool ux, bool uy) {
 	}
 	tj_str(R7, RCORE, TJ_S(p));
 	if (ux && uy)
-		tj_dpi(DP_MOV, 0, R7, 0, 0);
+		tj_dpi(DP_MOV, 0, RLR, 0, 0);
 	else
-		tj_dpr_c(C_AL, DP_MOV, 0, R7, 0, R7, SH_LSR, 31);
-	tj_strb(R7, RCORE, TJ_S(product_extension));
+		tj_dpr_c(C_AL, DP_MOV, 0, RLR, 0, R7, SH_LSR, 31);
+	tj_strb(RLR, RCORE, TJ_S(product_extension));	/* r7 keeps p (register cache) */
+	if (tj_pf_on && tj_c.ps >= 0 && tj_next_uses_product(&tj_c)) {
+		/* shifted_product() of (p = r7, pe = ux && uy ? 0 : p >> 31) for the next instruction */
+		bool u = ux && uy;
+		int sh = u ? SH_LSR : SH_ASR;
+		switch (tj_c.ps) {
+			case 0:
+				tj_mov(R8, R7);
+				if (u)
+					tj_dpi(DP_MOV, 0, R9, 0, 0);
+				else
+					tj_dpr_c(C_AL, DP_MOV, 0, R9, 0, R7, SH_ASR, 31);
+				break;
+			case 1:
+				tj_dpr_c(C_AL, DP_MOV, 0, R8, 0, R7, sh, 1);
+				if (u)
+					tj_dpi(DP_MOV, 0, R9, 0, 0);
+				else
+					tj_dpr_c(C_AL, DP_MOV, 0, R9, 0, R7, SH_ASR, 31);
+				break;
+			default: {
+				int k = tj_c.ps - 1;
+				tj_dpr_c(C_AL, DP_MOV, 0, R9, 0, R7, sh, 32 - k);
+				tj_dpr_c(C_AL, DP_MOV, 0, R8, 0, R7, SH_LSL, k);
+				break;
+			}
+		}
+		tj_pf_ps = tj_c.ps;
+		tj_pf_avail = true;
+		tj_pf_made++;
+	}
 }
 
 /* multiply_operation(op, x in rx); rx must not be r7-r12/lr */
+/* tj_multiply_operation() will succeed for this instruction (no fallback after code was emitted) */
+static bool tj_mul_native(const tj_ctx_t *c, const teak_insn_t *in) {
+	switch (in->multiply_operation) {
+		case TEAK_MULTIPLY_MPY: case TEAK_MULTIPLY_MPYSU:
+			return true;
+		case TEAK_MULTIPLY_MAC: case TEAK_MULTIPLY_MACUS: case TEAK_MULTIPLY_MACSU: case TEAK_MULTIPLY_MAA:
+		case TEAK_MULTIPLY_MACUU: case TEAK_MULTIPLY_MAASU: case TEAK_MULTIPLY_MSU:
+			return c->ps >= 0;
+		default:
+			return false;
+	}
+}
+
 static bool tj_multiply_operation(tj_ctx_t *c, const teak_insn_t *in, teak_multiply_operation_t op, int rx,
 	uint32_t live
 ) {
@@ -922,8 +1279,14 @@ static bool tj_multiply_operation(tj_ctx_t *c, const teak_insn_t *in, teak_multi
 				tj_dpr_c(C_AL, DP_MOV, 0, R9, 0, R8, SH_ASR, 31);
 			}
 		}
+		tj_rc_forget(TJ_S(p), 4);	/* old product consumed: tj_multiply stores the new p / pe */
+		tj_rc_forget(TJ_S(product_extension), 1);
+		tj_opnd_canon = !(register_operand && (in->register_code == 24 || in->register_code == 25));
 		if (!tj_alu_acc(c, in->accumulator_index, add ? TEAK_ALU_ADD : TEAK_ALU_SUB, live))
 			return false;
+	} else {
+		tj_rc_forget(TJ_S(p), 4);
+		tj_rc_forget(TJ_S(product_extension), 1);
 	}
 	tj_multiply(rx, ux, uy);
 	return true;
@@ -1065,6 +1428,7 @@ static void tj_alb_mem(teak_tcg_core_t *core, uint32_t address, uint32_t packed,
 	ix_t x = { .core = core, .s = &core->state, .pc = packed & 0xFFFFU, .cycle = packed >> 16 & 0xFFU,
 		.access = packed >> 24 };
 	alb_memory(&x, address, (uint16_t) mask_op, (teak_alb_operation_t) (mask_op >> 16));
+	core->jit_wexit = qatomic_read(&core->state.exit_request) | qatomic_read(&core->state.interrupt_request);
 }
 
 /* r1 = tcg_alb_result(op, value r1, mask): fz/fm/fc0 as the interpreter; for TST only fz (r1 unchanged) */
@@ -1121,6 +1485,10 @@ static void tj_flag_effects(const teak_insn_t *in, uint32_t *reads, uint32_t *wr
 
 	switch (in->opcode) {
 		case TEAK_OP_NOP:
+		case TEAK_OP_EINT:
+		case TEAK_OP_DINT:
+		case TEAK_OP_LOAD_STEPI:
+		case TEAK_OP_LOAD_STEPJ:
 		case TEAK_OP_LOAD_PRODUCT_SHIFT:
 		case TEAK_OP_CALL_ACCUMULATOR:
 		case TEAK_OP_REPEAT_IMMEDIATE:
@@ -1199,6 +1567,10 @@ static void tj_flag_effects(const teak_insn_t *in, uint32_t *reads, uint32_t *wr
 			r = 0;
 			w = FZ | FM | FN | FE | FC;
 			break;
+		case TEAK_OP_LIMIT_ACCUMULATOR:
+			r = 0;
+			w = FZ | FM | FN | FE;
+			break;
 		case TEAK_OP_ALB_DATA_IMM8:
 		case TEAK_OP_ALB_RN_STEP:
 		case TEAK_OP_ALB_REGISTER:
@@ -1255,6 +1627,36 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 		case TEAK_OP_NOP:
 			return true;
 
+		case TEAK_OP_LIMIT_ACCUMULATOR:	/* lim: clamp to 32 bits, flm |= clamped */
+			tj_ldrd(R8, RCORE, tj_a_off(in->source_accumulator));
+			tj_dpr_c(C_AL, DP_CMP, 1, 0, R9, R8, SH_ASR, 31);
+			tj_dpi_c(C_NE, DP_MOV, 0, R7, 0, 1);
+			tj_ldst_c(C_NE, false, true, R7, RCORE, TJ_S(flm));
+			tj_dpi_c(C_NE, DP_MVN, 0, R7, 0, 0x80000000U);
+			tj_dpr_c(C_NE, DP_EOR, 0, R8, R7, R9, SH_ASR, 31);
+			tj_dpr_c(C_NE, DP_MOV, 0, R9, 0, R8, SH_ASR, 31);
+			tj_flags64(R8, R9, live);
+			tj_strd(R8, RCORE, tj_a_off(in->destination_accumulator));
+			return true;
+
+		case TEAK_OP_LOAD_STEPI:
+		case TEAK_OP_LOAD_STEPJ: {	/* the step, then the modulo table of its group (C, without exec_insn) */
+			_Static_assert(offsetof(teak_tcg_core_t, state) == 0, "state first");
+			bool j = in->opcode == TEAK_OP_LOAD_STEPJ;
+			tj_mov32(R0, (uint8_t) in->immediate);
+			tj_strb(R0, RCORE, j ? TJ_S(stepj) : TJ_S(stepi));
+			tj_mov(R0, RCORE);
+			tj_dpi(DP_MOV, 0, R1, 0, j);
+			tj_call((const void *) teak_update_modulo_steps_group);
+			return true;
+		}
+
+		case TEAK_OP_EINT:
+		case TEAK_OP_DINT:
+			tj_dpi(DP_MOV, 0, R0, 0, in->opcode == TEAK_OP_EINT);
+			tj_strb(R0, RCORE, TJ_S(ie));
+			return true;
+
 		case TEAK_OP_REPEAT_IMMEDIATE:
 			tj_mov32(R0, in->immediate);
 			tj_strh(R0, RCORE, TJ_S(repc));
@@ -1289,8 +1691,10 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 				else
 					tj_uxth(R1, R8);
 			}
+			tj_rn_defer = true;
 			tj_rn_address(R0, in->address_register, in->step, in->disable_modulo);
 			tj_dwrite(c, R0, R1, R2);
+			tj_rn_commit(R0);
 			return true;
 		}
 
@@ -1298,8 +1702,10 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 			uint8_t reg = in->register_code;
 			if (reg == 12 || !(reg <= 7 || reg == 13 || reg == 31 || reg == 24 || reg == 25 || tj_is_half(reg)))
 				return false;
+			tj_rn_defer = true;
 			tj_rn_address(R0, in->address_register, in->step, in->disable_modulo);
 			tj_dread(c, R1, R0, TEAK_DATA_SPACE_ALL);
+			tj_rn_commit(R0);
 			return tj_write_reg(c, reg, R1, live);
 		}
 
@@ -1346,6 +1752,55 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 			tj_mov(R0, RCORE);
 			tj_dpi(DP_MOV, 0, R1, 0, dst);
 			tj_call((const void *) tj_reg_write_c);
+			return true;
+		}
+
+		/* el71-native: the DSP interrupt handlers' context moves (~150000 a second under AAC went through C) */
+		case TEAK_OP_MOV_MIXP_REGISTER:
+			if (in->destination_register_code == 12)
+				return true;	/* no effect (the interpreter skips it too) */
+			tj_ldrh(R1, RCORE, TJ_S(mixp));
+			return tj_write_reg(c, in->destination_register_code, R1, live);
+
+		case TEAK_OP_MOV_REGISTER_MIXP:
+			if (in->special_register != TEAK_SPECIAL_MIXP)
+				return false;
+			if (in->register_code == 12)
+				tj_mov32(R1, insn_end(in));
+			else if (in->register_code == 11 || !tj_read_reg(c, R1, in->register_code, true))
+				return false;
+			tj_strh(R1, RCORE, TJ_S(mixp));
+			return true;
+
+		case TEAK_OP_MOV_SPECIAL_ACCUMULATOR: {
+			int off;
+			switch (in->special_register) {
+				case TEAK_SPECIAL_REPC: off = TJ_S(repc); break;
+				case TEAK_SPECIAL_DVM: off = TJ_S(dvm); break;
+				case TEAK_SPECIAL_X0: off = TJ_S(x); break;
+				case TEAK_SPECIAL_MIXP: off = TJ_S(mixp); break;
+				default: return false;
+			}
+			tj_ldrh(R8, RCORE, off);
+			tj_sxth(R8, R8);
+			tj_dpr_c(C_AL, DP_MOV, 0, R9, 0, R8, SH_ASR, 31);
+			tj_flags64(R8, R9, live);
+			tj_strd(R8, RCORE, tj_acc_off(in->destination_accumulator));
+			return true;
+		}
+
+		case TEAK_OP_MOV_ACCUMULATOR_LOW_SPECIAL: {
+			static const uint8_t low_registers[] = { 18, 19, 26, 27 };
+			int off;
+			switch (in->special_register) {
+				case TEAK_SPECIAL_DVM: off = TJ_S(dvm); break;
+				case TEAK_SPECIAL_X0: off = TJ_S(x); break;
+				case TEAK_SPECIAL_MIXP: off = TJ_S(mixp); break;
+				default: return false;
+			}
+			if (in->source_accumulator > 3 || !tj_read_reg(c, R1, low_registers[in->source_accumulator], true))
+				return false;
+			tj_strh(R1, RCORE, off);
 			return true;
 		}
 
@@ -1397,6 +1852,14 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 			}
 			if (reg == 12)
 				return false;
+			if (in->opcode == TEAK_OP_MOV_IMM_REGISTER && ((reg >= 8 && reg <= 10) || reg == 14 || reg == 15)) {
+				/* st0..st2, cfgi, cfgj: tcg_write_register (= mov_imm_register for these) without exec_insn */
+				tj_mov(R0, RCORE);
+				tj_dpi(DP_MOV, 0, R1, 0, reg);
+				tj_mov32(R2, v);
+				tj_call((const void *) tj_reg_write_c);
+				return true;
+			}
 			tj_mov32(R1, v);
 			return tj_write_reg(c, reg, R1, live);
 		}
@@ -1517,16 +1980,38 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 			tj_str(R12, RCORE, TJ_S(exit_reason));
 			return true;
 
-		case TEAK_OP_MULTIPLY_DUAL_RN:
+		case TEAK_OP_MULTIPLY_DUAL_RN: {
+			bool d = in->y_address_register != in->address_register;	/* same Rn: the second step sees the first */
+			if (tj_mul_native(c, in)) {	/* the instruction will be translated: x / y are stored again */
+				tj_rc_forget(TJ_S(y), 2);
+				tj_rc_forget(TJ_S(x), 2);
+			}
+			tj_rn_defer = d;
 			tj_rn_address(R0, in->y_address_register, in->y_step, false);
+			tj_rn_defer = d;
 			tj_rn_address(R1, in->address_register, in->step, false);
 			tj_dread_yx(c);
 			tj_strh(R2, RCORE, TJ_S(y));
 			tj_y_reg = R2;	/* r2 survives the accumulate part (r7-r12, lr) */
-			return tj_multiply_operation(c, in, in->multiply_operation, R3, live);
+			bool ok = tj_multiply_operation(c, in, in->multiply_operation, R3, live);
+			tj_rn_commit(R0);	/* r0, r1 survive it too */
+			tj_rn_commit(R1);
+			return ok;
+		}
 
-		case TEAK_OP_MULTIPLY_RN_STEP:
+		case TEAK_OP_MULTIPLY_RN_STEP: {
+			tj_rn_defer = true;
 			tj_rn_address(R0, in->address_register, in->step, in->disable_modulo);
+			tj_dread(c, R3, R0, TEAK_DATA_SPACE_ALL);
+			bool ok = tj_multiply_operation(c, in, in->multiply_operation, R3, live);
+			tj_rn_commit(R0);
+			return ok;
+		}
+
+		case TEAK_OP_MULTIPLY_DATA_IMM8:	/* x = [page:imm8] */
+			tj_ldrb(R0, RCORE, TJ_S(page));
+			tj_dpr_c(C_AL, DP_MOV, 0, R0, 0, R0, SH_LSL, 8);
+			tj_dpi(DP_ORR, 0, R0, R0, in->memory_address);
 			tj_dread(c, R3, R0, TEAK_DATA_SPACE_ALL);
 			return tj_multiply_operation(c, in, in->multiply_operation, R3, live);
 
@@ -1546,10 +2031,13 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 				return false;
 			return tj_multiply_operation(c, in, in->multiply_operation, R3, live);
 
-		case TEAK_OP_ALU_RN_STEP_ACCUMULATOR:
+		case TEAK_OP_ALU_RN_STEP_ACCUMULATOR: {
+			tj_rn_defer = true;
 			tj_rn_address(R0, in->address_register, in->step, in->disable_modulo);
 			tj_dread(c, R1, R0, TEAK_DATA_SPACE_ALL);
+			tj_rn_commit(R0);
 			return tj_alu_value16(c, in, R1, live);
+		}
 
 		case TEAK_OP_ALU_DATA_IMM8_ACCUMULATOR:
 			tj_ldrb(R0, RCORE, TJ_S(page));
@@ -1588,12 +2076,14 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 			if (reg == 11) {
 				if (!tj_shifted_product(c, R8, R9))
 					return false;
+				tj_opnd_canon = true;
 			} else if (reg == 24 || reg == 25) {
 				tj_ldrd(R8, RCORE, tj_a_off(reg));
 			} else {
 				if (!tj_read_reg(c, R1, reg, true))
 					return false;
 				tj_alu_operand16(R1, op);
+				tj_opnd_canon = true;
 			}
 			return tj_alu_acc(c, in->accumulator_index, op, live);
 		}
@@ -1784,17 +2274,16 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 			/* diff mode: modifying forms always through the logged C path */
 			miss1 = tj_b_c(c->diff && modifies ? C_AL : C_EQ, NULL);
 			if (modifies) {
-				tj_ldr_rs(R2, RWR, R2, 2);
+				tj_wtab(R2, R2);
 				tj_dpi(DP_CMP, 1, 0, R2, 0);
 				miss2 = tj_b_c(C_EQ, NULL);
 			}
-			tj_ubfx(R8, R0, 0, 8);
-			tj_dpr_c(C_AL, DP_ADD, 0, R3, R3, R8, SH_LSL, 1);
+			tj_dpr_c(C_AL, DP_ADD, 0, R3, R3, R0, SH_LSL, 1);
 			tj_ldrh(R1, R3, 0);
 			tj_dpi(DP_MOV, 0, R12, 0, 0);
 			tj_alb_result(op, in->expansion, live, false);
 			if (modifies) {
-				tj_dpr_c(C_AL, DP_ADD, 0, R2, R2, R8, SH_LSL, 1);
+				tj_dpr_c(C_AL, DP_ADD, 0, R2, R2, R0, SH_LSL, 1);
 				tj_strh(R1, R2, 0);
 			}
 			done = tj_b_c(C_AL, NULL);
@@ -1815,7 +2304,16 @@ static bool tj_insn(tj_ctx_t *c, const teak_insn_t *in, uint32_t live) {
 			uint8_t reg = in->register_code;
 			teak_alb_operation_t op = in->alb_operation;
 			bool plain = reg <= 7 || reg == 13, half = tj_is_half(reg);
-			if (!(plain || half) || op > TEAK_ALB_SUBV)
+			if (op > TEAK_ALB_SUBV)
+				return false;
+			if ((reg >= 8 && reg <= 10) || reg == 14 || reg == 15) {	/* status / config: C without exec_insn */
+				tj_mov(R0, RCORE);
+				tj_dpi(DP_MOV, 0, R1, 0, reg);
+				tj_mov32(R2, (uint32_t) op << 16 | in->expansion);
+				tj_call((const void *) tj_alb_reg_c);
+				return true;
+			}
+			if (!(plain || half))
 				return false;
 			if (!tj_read_reg(c, R1, reg, false))
 				return false;
@@ -1998,27 +2496,37 @@ static void tj_emit_one(tj_ctx_t *c, const teak_insn_t *in, uint32_t i, uint32_t
 	int ps = c->ps;
 	bool ps_used = c->ps_entry_used, ps_entry = c->ps_entry;
 	uint32_t guards = c->guards;
+	__typeof__(tjrc) rc = tjrc;
 
 	c->in = in;
 	c->i = i;
 	c->access = 0;
+	tj_pf_use = tj_pf_avail;	/* only the next instruction may use a forwarded product */
+	tj_pf_avail = false;
 	tj_y_reg = -1;
+	tj_rn_defer = false;
+	memset(tj_rn_deferred, 0, sizeof(tj_rn_deferred));
 	if (tj_force_fallback || !tj_insn(c, in, live) || tjb.overflow) {
 		if (tjb.overflow && tjb.p >= tjb.end)
 			return;
 		tjb.p = mark;
 		tjb.overflow = false;
+		tjrc = rc;
 		c->nslow = nslow;
 		c->ps = ps;
 		c->ps_entry_used = ps_used;
 		c->ps_entry = ps_entry;
 		c->guards = guards;
+		tj_pf_kill();
 		tj_mov(R0, RCORE);
 		tj_mov32(R1, (uint32_t) (uintptr_t) in);
 		tj_mov32(R2, i);
 		tj_call((const void *) tj_fallback);
 		c->fallbacks++;
 	}
+	if (tj_pf_use && !tj_pf_avail && tj_insn_keeps_product(in))
+		tj_pf_avail = true;	/* still in r8/r9 (nothing wrote them), p unchanged: pass it on */
+	tj_pf_use = false;
 	if (tj_may_write_mode(in))
 		c->mode_known = false;
 	if (in->opcode == TEAK_OP_LOAD_PRODUCT_SHIFT) {
@@ -2182,22 +2690,57 @@ static bool tj_emit(tj_ctx_t *c, uint32_t i, uint32_t live) {
 
 typedef struct tj_sites_t {
 	uint32_t *site[8];
+	uint8_t why[8];	/* chain stop reason (statistics): TJ_STOP_* */
 	unsigned n;
 } tj_sites_t;
+enum { TJ_STOP_REQUEST, TJ_STOP_INTERRUPT, TJ_STOP_BUDGET, TJ_STOP_KEY, TJ_STOP_DYN, TJ_STOP_STATIC, TJ_STOP_GUARD,
+	TJ_STOP_N };
+static uint32_t tj_last_stop;	/* the reason of the last chain stop (written by the stop stubs) */
+uint64_t tj_stop_at[TJ_STOP_N];	/* chain stops by site: request, interrupt, budget, key change, dynamic link miss, static
+				 * link miss, chain entry guard */
+static void tj_site(tj_sites_t *t, uint32_t *site, int why) {
+	t->why[t->n] = (uint8_t) why;
+	t->site[t->n++] = site;
+}
 
 /* block_epilogue + the slice loop checks of teak_tcg_execute_slice, then a jump through a link into the next
  * block's chain entry; anything unusual -> return 2 (epilogue done) and the C loop takes over */
 /* jump through the link in rl if it is linked and was linked under the current program context; else falls through */
-static void tj_emit_link_jump(int rl) {
-	uint32_t *miss;
+/* keyed: lr holds the current key (lp | bcn << 8 | repeat_active << 16 | fetch_split_pending << 24) */
+static void tj_emit_link_jump(int rl, bool keyed) {
+	uint32_t *miss, *miss2 = NULL, *miss3 = NULL, *miss4 = NULL, *nolp = NULL;
 	tj_ldr(R0, rl, (int) offsetof(tj_link_t, ctx));
 	tj_ldr(R1, RCORE, TJ_OFF(program_context));
 	tj_dpr(DP_CMP, 1, 0, R0, R1);
+	tj_dpi_c(C_NE, DP_CMN, 1, 0, R0, 1);	/* TJ_CTX_ANY (0xFFFFFFFF): a successor that does not depend on the bank */
 	miss = tj_b_c(C_NE, NULL);
+	if (keyed) {
+		tj_ldr(R0, rl, (int) offsetof(tj_link_t, key));
+		tj_dpr(DP_CMP, 1, 0, R0, RLR);
+		miss2 = tj_b_c(C_NE, NULL);
+		tj_ldr(R0, rl, (int) offsetof(tj_link_t, endoff));
+		tj_dpi(DP_CMP, 1, 0, R0, 0);
+		nolp = tj_b_c(C_EQ, NULL);
+		tj_ldr_rs(R1, RCORE, R0, 0);	/* block_repeat_end[slot] */
+		tj_dpi(DP_SUB, 0, R0, R0, (uint32_t) (TJ_S(block_repeat_end) - TJ_S(block_repeat_start)));
+		tj_ldr_rs(R0, RCORE, R0, 0);	/* block_repeat_start[slot] */
+		tj_ldr(R12, rl, (int) offsetof(tj_link_t, kend));
+		tj_dpr(DP_CMP, 1, 0, R1, R12);
+		miss3 = tj_b_c(C_NE, NULL);
+		tj_ldr(R12, rl, (int) offsetof(tj_link_t, kstart));
+		tj_dpr(DP_CMP, 1, 0, R0, R12);
+		miss4 = tj_b_c(C_NE, NULL);
+		tj_patch(nolp, tjb.p);
+	}
 	tj_ldr(R0, rl, (int) offsetof(tj_link_t, code));
 	tj_dpi(DP_CMP, 1, 0, R0, 0);
 	tj_w(tj_cc(C_NE) | 0x012FFF10U | R0);	/* bxne r0 */
 	tj_patch(miss, tjb.p);
+	if (keyed) {
+		tj_patch(miss2, tjb.p);
+		tj_patch(miss3, tjb.p);
+		tj_patch(miss4, tjb.p);
+	}
 }
 
 /* end of a block that closes a block-repeat iteration: block_epilogue's part for it */
@@ -2206,8 +2749,9 @@ static void tj_brep_end(teak_tcg_core_t *core) {
 	complete_block_repeat(&core->state);
 }
 
+static inline uint32_t tj_ctx_key(uint32_t pc, uint32_t ctx);
 static void tj_emit_chain_tail(tj_ctx_t *c, const uint32_t *succ, unsigned nsucc, tj_sites_t *ret2,
-	const tj_entry_t *e, bool key_may_change, const uint32_t *self_body
+	const tj_entry_t *e, bool key_may_change, const uint32_t *self_body, int const_cycles
 ) {
 	uint32_t *skip;
 
@@ -2219,10 +2763,14 @@ static void tj_emit_chain_tail(tj_ctx_t *c, const uint32_t *succ, unsigned nsucc
 	}
 	/* block_epilogue: last_block_cycles += batch_block_cycles + wait_cycles, wait_cycles = 0 (jit_entries, a debug
 	 * counter, is not kept for chained blocks) */
-	tj_ldr(R0, RCORE, TJ_OFF(batch_block_cycles));
 	tj_ldr(R1, RCORE, TJ_OFF(wait_cycles));
 	tj_ldr(R2, RCORE, TJ_OFF(last_block_cycles));
-	tj_dpr(DP_ADD, 0, R2, R2, R0);
+	if (const_cycles > 0) {	/* a simple block: batch_block_cycles is its instruction count (tj_exec, chain entry) */
+		tj_addi(R2, R2, const_cycles);
+	} else {
+		tj_ldr(R0, RCORE, TJ_OFF(batch_block_cycles));
+		tj_dpr(DP_ADD, 0, R2, R2, R0);
+	}
 	tj_dpr(DP_ADD, 0, R2, R2, R1);
 	tj_str(R2, RCORE, TJ_OFF(last_block_cycles));
 	tj_dpi(DP_MOV, 0, R1, 0, 0);
@@ -2271,28 +2819,36 @@ static void tj_emit_chain_tail(tj_ctx_t *c, const uint32_t *succ, unsigned nsucc
 		tj_ldr(R2, RCORE, TJ_OFF(last_block_cycles));
 	}
 	/* slice loop: exit / interrupt requests, a serviceable interrupt, the cycle budget */
-	tj_ldr(R0, RCORE, TJ_S(exit_request));
-	tj_ldr(R1, RCORE, TJ_S(interrupt_request));
+	_Static_assert(offsetof(teak_state_t, exit_request) == offsetof(teak_state_t, interrupt_request) + 4 &&
+		offsetof(teak_state_t, interrupt_lines) == offsetof(teak_state_t, pending_interrupts) + 4 &&
+		offsetof(teak_state_t, interrupt_request) % 4 == 0 && offsetof(teak_state_t, pending_interrupts) % 4 == 0,
+		"ldrd pairs");
+	tj_ldrd(R0, RCORE, TJ_S(interrupt_request));	/* r0 interrupt_request, r1 exit_request */
 	tj_dpr(DP_ORR, 1, R0, R0, R1);
-	ret2->site[ret2->n++] = tj_b_c(C_NE, NULL);
-	tj_ldr(R0, RCORE, TJ_S(pending_interrupts));
-	tj_ldr(R1, RCORE, TJ_S(interrupt_lines));
+	tj_site(ret2, tj_b_c(C_NE, NULL), TJ_STOP_REQUEST);
+	tj_ldrd(R0, RCORE, TJ_S(pending_interrupts));	/* r0 pending_interrupts, r1 interrupt_lines */
 	tj_dpr(DP_ORR, 1, R0, R0, R1);
 	skip = tj_b_c(C_EQ, NULL);
 	tj_dpi(DP_TST, 1, 0, R0, 8);	/* NMI */
-	ret2->site[ret2->n++] = tj_b_c(C_NE, NULL);
+	tj_site(ret2, tj_b_c(C_NE, NULL), TJ_STOP_INTERRUPT);
 	tj_ldrb(R1, RCORE, TJ_S(ie));
 	tj_dpi(DP_CMP, 1, 0, R1, 0);
 	tj_ldst_c(C_NE, true, true, R1, RCORE, TJ_S(interrupt_mask));
 	tj_dpr_c(C_NE, DP_AND, 0, R0, R0, R1, SH_LSL, 0);
 	tj_dpi_c(C_NE, DP_TST, 1, 0, R0, 7);
-	ret2->site[ret2->n++] = tj_b_c(C_NE, NULL);
+	tj_site(ret2, tj_b_c(C_NE, NULL), TJ_STOP_INTERRUPT);
 	tj_patch(skip, tjb.p);
 	tj_ldr(R1, RCORE, TJ_OFF(chain_cycle_limit));
 	tj_dpr(DP_CMP, 1, 0, R2, R1);
-	ret2->site[ret2->n++] = tj_b_c(C_HS, NULL);
-	tj_dpi(DP_MOV, 0, R0, 0, TEAK_EXIT_NONE);
-	tj_str(R0, RCORE, TJ_S(exit_reason));
+	tj_site(ret2, tj_b_c(C_HS, NULL), TJ_STOP_BUDGET);
+	{	/* the C slice loop's exit_reason = NONE: only a branch, a transfer or a C-run instruction sets another */
+		const iblock_t *bb = c->blk;
+		const teak_insn_t *last = bb->instructions[bb->instruction_count - 1];
+		if (c->fallbacks != 0 || tj_block_kind(bb) != TJ_SHAPE_SIMPLE || tj_is_branch(last)) {
+			tj_dpi(DP_MOV, 0, R0, 0, TEAK_EXIT_NONE);
+			tj_str(R0, RCORE, TJ_S(exit_reason));
+		}
+	}
 	/* the block-repeat state must still be this block's key (then start/end are too: only bkrep, which ends a
 	 * block, changes them), no repeat, no fetch split: the successors' keys are then this block's key */
 	if (key_may_change) {	/* only C-run instructions (and a block-repeat end) can change it */
@@ -2301,32 +2857,53 @@ static void tj_emit_chain_tail(tj_ctx_t *c, const uint32_t *succ, unsigned nsucc
 		tj_dpr_c(C_AL, DP_ORR, 0, R0, R0, R1, SH_LSL, 16);
 		tj_ldrb(R1, RCORE, TJ_S(fetch_split_pending));
 		tj_dpr_c(C_AL, DP_ORR, 0, R0, R0, R1, SH_LSL, 24);
-		tj_mov32(R1, (uint32_t) e->lp | (uint32_t) e->bcn << 8);
-		tj_dpr(DP_CMP, 1, 0, R0, R1);
-		ret2->site[ret2->n++] = tj_b_c(C_NE, NULL);
+		/* el71-native: no stop on a changed key: keyed links (the key stays in lr; a fetch split or an active repeat
+		 * never matches a link key) */
+		tj_mov(RLR, R0);
+		(void) TJ_STOP_KEY;
 	}
-	if (nsucc == 0) {	/* dynamic successor: one link that remembers the last target */
-		tj_link_t *l = &tj_links[tj_nlinks++];
-		memset(l, 0, sizeof(*l));
-		l->dynamic = 1;
-		l->pc = 0xFFFFFFFFU;
+	if (nsucc == 0) {	/* dynamic successor (return): TJ_DYN links that remember the last targets (el71-native: 4) */
+		tj_link_t *l = &tj_links[tj_nlinks];
+		tj_nlinks += TJ_DYN;
+		memset(l, 0, TJ_DYN * sizeof(*l));
+		for (unsigned k = 0; k < TJ_DYN; k++) {
+			l[k].dynamic = k == 0 ? 1 : 0x100;	/* head: 1 + next slot to replace */
+			l[k].pc = 0xFFFFFFFFU;
+			l[k].owner = (tj_entry_t *) e;
+		}
+		_Static_assert(sizeof(tj_link_t) == 48, "dynamic link indexing");
 		tj_mov32(R3, (uint32_t) (uintptr_t) l);
 		tj_ldr(R0, RCORE, TJ_S(pc));
-		tj_ldr(R1, R3, (int) offsetof(tj_link_t, pc));
-		tj_dpr(DP_CMP, 1, 0, R0, R1);
-		uint32_t *miss1 = tj_b_c(C_NE, NULL);
-		tj_emit_link_jump(R3);
-		tj_patch(miss1, tjb.p);
+		tj_dpr_c(C_AL, DP_EOR, 0, R1, R0, R0, SH_LSR, 5);
+		tj_dpr_c(C_AL, DP_EOR, 0, R1, R1, R0, SH_LSR, 10);
+		tj_dpi(DP_AND, 0, R1, R1, TJ_DYN - TJ_DYN_WAYS);
+		tj_dpr_c(C_AL, DP_ADD, 0, R1, R1, R1, SH_LSL, 1);	/* x 3 */
+		tj_dpr_c(C_AL, DP_ADD, 0, R2, R3, R1, SH_LSL, 4);	/* x 16: the group */
+		for (int way = 0; way < TJ_DYN_WAYS; way++) {	/* return sites / contexts sharing the group */
+			tj_ldr(R0, RCORE, TJ_S(pc));
+			tj_ldr(R1, R2, (int) (way * sizeof(tj_link_t) + offsetof(tj_link_t, pc)));
+			tj_dpr(DP_CMP, 1, 0, R0, R1);
+			uint32_t *miss1 = tj_b_c(C_NE, NULL);
+			tj_addi(R3, R2, (int32_t) (way * sizeof(tj_link_t)));
+			tj_emit_link_jump(R3, key_may_change);
+			tj_patch(miss1, tjb.p);
+		}
+		tj_mov32(R3, (uint32_t) (uintptr_t) l);
 		tj_mov32(R12, (uint32_t) (uintptr_t) &tj_want_link);
 		tj_str(R3, R12, 0);
-		ret2->site[ret2->n++] = tj_b_c(C_AL, NULL);
+		tj_site(ret2, tj_b_c(C_AL, NULL), TJ_STOP_DYN);
 		return;
 	}
 	for (unsigned k = 0; k < nsucc; k++) {
-		tj_link_t *l = &tj_links[tj_nlinks++];
+		tj_link_t *l = &tj_links[tj_nlinks];
 		uint32_t *other = NULL;
-		memset(l, 0, sizeof(*l));
-		l->pc = succ[k];
+		tj_nlinks += TJ_SCTX;
+		memset(l, 0, TJ_SCTX * sizeof(*l));
+		for (unsigned j = 0; j < TJ_SCTX; j++) {
+			l[j].pc = succ[k];
+			l[j].owner = (tj_entry_t *) e;
+		}
+		l->slots = TJ_SCTX;
 		if (k + 1 < nsucc) {
 			tj_ldr(R0, RCORE, TJ_S(pc));
 			tj_mov32(R1, succ[k]);
@@ -2334,18 +2911,34 @@ static void tj_emit_chain_tail(tj_ctx_t *c, const uint32_t *succ, unsigned nsucc
 			other = tj_b_c(C_NE, NULL);
 		}
 		if (succ[k] == e->pc && self_body != NULL) {
-			/* loop back into this block: same key (checked above), same mode fields (the block changes none),
-			 * batch_block_cycles already n; only the program context must still be the translation's */
-			tj_ldr(R0, RCORE, TJ_OFF(program_context));
-			tj_mov32(R1, c->core->program_context);
-			tj_dpr(DP_CMP, 1, 0, R0, R1);
-			tj_b_c(C_EQ, self_body);
+			/* loop back into this block: same key, same mode fields (the block changes none); only the program
+			 * context must still be the translation's */
+			uint32_t *skip_self = NULL;
+			if (key_may_change) {
+				tj_mov32(R1, (uint32_t) e->lp | (uint32_t) e->bcn << 8);
+				tj_dpr(DP_CMP, 1, 0, RLR, R1);
+				skip_self = tj_b_c(C_NE, NULL);
+			}
+			if (tj_ctx_key(e->pc, c->core->program_context) & 0x80000000U) {	/* fixed ROM: any context */
+				tj_b_c(C_AL, self_body);
+			} else {
+				tj_ldr(R0, RCORE, TJ_OFF(program_context));
+				tj_mov32(R1, c->core->program_context);
+				tj_dpr(DP_CMP, 1, 0, R0, R1);
+				tj_b_c(C_EQ, self_body);
+			}
+			if (skip_self != NULL)
+				tj_patch(skip_self, tjb.p);
 		}
 		tj_mov32(R3, (uint32_t) (uintptr_t) l);
-		tj_emit_link_jump(R3);
+		tj_emit_link_jump(R3, key_may_change);
+		for (unsigned j = 1; j < TJ_SCTX; j++) {
+			tj_addi(R2, R3, (int32_t) (j * sizeof(tj_link_t)));
+			tj_emit_link_jump(R2, key_may_change);
+		}
 		tj_mov32(R12, (uint32_t) (uintptr_t) &tj_want_link);
 		tj_str(R3, R12, 0);
-		ret2->site[ret2->n++] = tj_b_c(C_AL, NULL);
+		tj_site(ret2, tj_b_c(C_AL, NULL), TJ_STOP_STATIC);
 		if (other != NULL)
 			tj_patch(other, tjb.p);
 	}
@@ -2363,6 +2956,10 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 	tj_sites_t ret2_sites = { .n = 0 };
 	bool repeat_block;
 	int kind = tj_block_kind(b);
+	/* [rep #imm, X] with a native X: chainable both ways (el71-native) */
+	bool rep_chain = kind == TJ_SHAPE_REPEAT && n == 2 && !b->repeat_resume && !e->repeat &&
+		b->instructions[0]->opcode == TEAK_OP_REPEAT_IMMEDIATE;
+	uint32_t rep_cycles = rep_chain ? 2U + b->instructions[0]->immediate : 0;
 
 	if (!tj_block_shape(b, &repeat_block))
 		return NULL;
@@ -2371,6 +2968,7 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 	c->blk = b;
 	c->n = n;
 	c->diff = diff;
+	c->flat = tj_flat_on && core->jit_flat != 0;
 	c->ps = core->state.product_shift <= 3 ? core->state.product_shift : -1;
 	c->ps_entry = true;
 	c->mode_known = true;
@@ -2389,13 +2987,19 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 	tjb.end = tj_code + TJ_CODE_BYTES / 4;
 	tjb.overflow = false;
 	start = tjb.p;
+	tjrc.on = false;
+	tjrc.n = 0;
+	tjrc.stub_open = false;
+	tjrc.base = RCORE;
+	tj_pf_kill();
 
 	tj_push(0x4FF8);	/* r3-r11, lr (8-byte aligned stack for the helper calls) */
 	tj_mov(RCORE, R0);
-	tj_addi(RRD, RCORE, TJ_OFF(data_map.read_pages));
-	tj_addi(RWR, RCORE, TJ_OFF(data_map.write_pages));
+	tj_addi(RRD, RCORE, TJ_OFF(data_map.jit_read));
+	tj_ldr(RFLAT, RCORE, TJ_OFF(jit_flat));
 	guard = tj_b_c(C_AL, NULL);	/* -> entry guards (emitted at the end) -> body */
 	body = tjb.p;
+	tjrc.on = tj_rc_enabled && !repeat_block;	/* register cache over the straight-line body */
 
 	if (kind == TJ_SHAPE_TRANSFER) {
 		const teak_insn_t *t = b->instructions[0];
@@ -2468,13 +3072,22 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 					tj_mov(R0, RCORE);
 					tj_call((const void *) tj_check_requests);
 					tj_dpi(DP_CMP, 1, 0, R0, 0);
-				} else {
-					tj_ldr(R12, RCORE, TJ_S(exit_request));
+				} else {	/* only a C slow path can have raised a request (others: noticed at the block end) */
+					tj_ldr(R12, RCORE, TJ_OFF(jit_wexit));
 					tj_dpi(DP_CMP, 1, 0, R12, 0);
-					tj_ldst_c(C_EQ, true, false, R12, RCORE, TJ_S(interrupt_request));
-					tj_dpi_c(C_EQ, DP_CMP, 1, 0, R12, 0);
 				}
-				c->exits[c->nexits].site = tj_b_c(C_NE, NULL);
+				if (tj_xs_on && tjrc.on && !tjrc.stub_open) {
+					/* the deferred stores go to the (rarely taken) exit stub: the cache stays dirty here */
+					tj_exit_t *x = &c->exits[c->nexits];
+					x->ndirty = 0;
+					for (unsigned k = 0; k < tjrc.n; k++)
+						if (tjrc.e[k].dirty)
+							x->dirty[x->ndirty++] = tjrc.e[k];
+					x->site = tj_b_raw(C_NE, NULL);
+				} else {
+					c->exits[c->nexits].ndirty = 0;
+					c->exits[c->nexits].site = tj_b_c(C_NE, NULL);
+				}
 				c->exits[c->nexits].next_pc = insn_end(in);
 				c->exits[c->nexits].adjust = n - 1 - i;
 				c->nexits++;
@@ -2500,9 +3113,8 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 		uint32_t *reload_site = NULL, *cont = NULL;
 		if (page_cached) {	/* the write page is looked up again only when the address leaves it */
 			tj_dpr_c(C_AL, DP_MOV, 0, R12, 0, R0, SH_LSR, 8);
-			tj_ldr_rs(R12, RWR, R12, 2);
-			tj_ubfx(R8, R0, 0, 8);
-			tj_dpr_c(C_AL, DP_MOV, 0, R8, 0, R8, SH_LSL, 1);
+			tj_wtab(R12, R12);
+			tj_dpr_c(C_AL, DP_MOV, 0, R8, 0, R0, SH_LSL, 1);	/* biased page + 2 * address */
 		}
 		loop = tjb.p;
 		c->access = 0;
@@ -2567,8 +3179,8 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 			past_reload = tj_b_c(C_AL, NULL);
 			tj_patch(reload_site, tjb.p);
 			tj_dpr_c(C_AL, DP_MOV, 0, R12, 0, R0, SH_LSR, 8);
-			tj_ldr_rs(R12, RWR, R12, 2);
-			tj_dpi(DP_MOV, 0, R8, 0, step == 1 ? 0 : 0x1FE);
+			tj_wtab(R12, R12);
+			tj_dpr_c(C_AL, DP_MOV, 0, R8, 0, R0, SH_LSL, 1);
 			tj_b_c(C_AL, cont);
 			tj_patch(past_reload, tjb.p);
 		}
@@ -2589,6 +3201,8 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 		tj_dpi(DP_MOV, 0, R12, 0, 0);
 		tj_strb(R12, RCORE, TJ_S(repeat_active));
 		tj_set_pc_c(C_AL, insn_end(x), -1);
+		if (rep_chain)
+			succ[nsucc++] = insn_end(x);
 	} else {
 		uint32_t xi = n - 1;
 		const teak_insn_t *x = b->instructions[xi];
@@ -2626,7 +3240,16 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 		tj_strb(R12, RCORE, TJ_S(repeat_active));
 		if (native)
 			tj_set_pc_c(C_AL, insn_end(x), -1);
+		if (rep_chain && native)
+			succ[nsucc++] = insn_end(x);
+		else
+			rep_chain = false;
 	}
+	tj_rc_reset();	/* write back at the end of the body */
+	tjrc.on = false;
+	uint32_t *body_end = tjb.p;
+	if (tjrc.stub_open)
+		tjb.overflow = true;
 	if (b->ends_block_repeat && nsucc == 1 && !e->repeat) {	/* the iteration may loop back */
 		uint8_t slot = teak_block_repeat_slot(e->bcn);
 		if (e->lp && succ[0] == ((core->state.block_repeat_end[slot] + 1) & 0xFFFFU))
@@ -2635,22 +3258,29 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 			nsucc = 0;
 	}
 	bool dynamic = !b->ends_block_repeat && nsucc == 0 && (kind == TJ_SHAPE_TRANSFER || kind == TJ_SHAPE_SIMPLE);
-	if (tj_chain_on && !diff && (kind == TJ_SHAPE_SIMPLE || dynamic) && (nsucc > 0 || dynamic) &&
-		tj_nlinks + nsucc + 1 <= TJ_MAX_LINKS)
+	if (tj_chain_on && !diff && (kind == TJ_SHAPE_SIMPLE || dynamic || rep_chain) && (nsucc > 0 || dynamic) &&
+		tj_nlinks + nsucc * TJ_SCTX + TJ_DYN <= TJ_MAX_LINKS)
 		tj_emit_chain_tail(c, succ, nsucc, &ret2_sites, e, c->fallbacks != 0 || b->ends_block_repeat ||
-			(kind == TJ_SHAPE_TRANSFER && b->instructions[0]->opcode != TEAK_OP_DELAYED_RETURN),
-			kind == TJ_SHAPE_SIMPLE && c->mode_known && c->ps_entry ? body : NULL);
+			(kind == TJ_SHAPE_TRANSFER && b->instructions[0]->opcode != TEAK_OP_DELAYED_RETURN) || rep_chain,
+			kind == TJ_SHAPE_SIMPLE && c->mode_known && c->ps_entry ? body : NULL, rep_chain ? 0 : (int) n);
+	if (kind == TJ_SHAPE_SIMPLE || kind == TJ_SHAPE_TRANSFER) {	/* chained in: the C epilogue reads it */
+		tj_mov32(R12, n);
+		tj_str(R12, RCORE, TJ_OFF(batch_block_cycles));
+	}
 	ret = tjb.p;
 	tj_dpi(DP_MOV, 0, R0, 0, 0);
 	tj_pop(0x8FF8);
 	for (unsigned k = 0; k < c->nret; k++)
 		tj_patch(c->ret_sites[k], ret);
-	for (unsigned k = 0; k < c->nexits; k++) {
+	for (unsigned k = 0; k < c->nexits; k++) {	/* (simple blocks only) */
 		tj_patch(c->exits[k].site, tjb.p);
+		for (unsigned d = 0; d < c->exits[k].ndirty; d++)
+			tj_rc_raw_store(&c->exits[k].dirty[d]);
+		tj_dpi(DP_MOV, 0, R12, 0, 0);
+		tj_str(R12, RCORE, TJ_OFF(jit_wexit));
 		tj_mov32(R12, c->exits[k].next_pc);
 		tj_str(R12, RCORE, TJ_S(pc));
-		tj_ldr(R12, RCORE, TJ_OFF(batch_block_cycles));
-		tj_addi(R12, R12, -(int32_t) c->exits[k].adjust);
+		tj_mov32(R12, n - c->exits[k].adjust);
 		tj_str(R12, RCORE, TJ_OFF(batch_block_cycles));
 		tj_b_c(C_AL, ret);
 	}
@@ -2660,17 +3290,51 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 	ret2 = tjb.p;
 	tj_dpi(DP_MOV, 0, R0, 0, 2);	/* the chain tail did the block epilogue */
 	tj_pop(0x8FF8);
-	for (unsigned k = 0; k < ret2_sites.n; k++)
-		tj_patch(ret2_sites.site[k], ret2);
+	for (unsigned k = 0; k < ret2_sites.n; k++) {	/* via a stub that notes the reason */
+		tj_patch(ret2_sites.site[k], tjb.p);
+		tj_dpi(DP_MOV, 0, R1, 0, ret2_sites.why[k]);
+		tj_mov32(R12, (uint32_t) (uintptr_t) &tj_last_stop);
+		tj_str(R1, R12, 0);
+		tj_b_c(C_AL, ret2);
+	}
 	tj_emit_stubs(c);
 	/* chain entry: batch setup of execute_block for a simple block, product shift check, then the body */
-	if (tj_chain_on && !diff && (kind == TJ_SHAPE_SIMPLE || kind == TJ_SHAPE_TRANSFER)) {
+	if (tj_chain_on && !diff && (kind == TJ_SHAPE_SIMPLE || kind == TJ_SHAPE_TRANSFER || rep_chain)) {
 		/* batch_iterations and repeat_stop_repc are 0 for simple blocks already; batch_cycles_remaining is
 		 * never read (wait states only decrement it) */
 		chain = tjb.p;
-		tj_mov32(R1, n);
-		tj_str(R1, RCORE, TJ_OFF(batch_block_cycles));
-		tj_emit_guards(c, &core->state, ret2);
+		if (rep_chain) {
+			/* the whole repeat must fit the cycle budget (then repeat_stop_repc is 0), else the C loop runs it */
+			uint32_t *short_budget;
+			tj_ldr(R0, RCORE, TJ_OFF(chain_cycle_limit));
+			tj_ldr(R1, RCORE, TJ_OFF(last_block_cycles));
+			tj_dpr(DP_SUB, 0, R0, R0, R1);
+			tj_mov32(R1, rep_cycles);
+			tj_dpr(DP_CMP, 1, 0, R0, R1);
+			short_budget = tj_b_c(C_LO, NULL);
+			tj_str(R1, RCORE, TJ_OFF(batch_block_cycles));
+			tj_dpi(DP_MOV, 0, R1, 0, 0);
+			tj_str(R1, RCORE, TJ_OFF(repeat_stop_repc));
+			uint32_t *over = tj_b_c(C_AL, NULL);
+			tj_patch(short_budget, tjb.p);
+			tj_dpi(DP_MOV, 0, R1, 0, TJ_STOP_BUDGET);
+			tj_mov32(R12, (uint32_t) (uintptr_t) &tj_last_stop);
+			tj_str(R1, R12, 0);
+			tj_b_c(C_AL, ret2);
+			tj_patch(over, tjb.p);
+		}
+		/* simple / transfer blocks: batch_block_cycles is set where it is read (exits, return to C, tj_exec) */
+		uint32_t *gfail = NULL;
+		if (c->guards != 0) {
+			uint32_t *over = tj_b_c(C_AL, NULL);
+			gfail = tjb.p;
+			tj_dpi(DP_MOV, 0, R1, 0, TJ_STOP_GUARD);
+			tj_mov32(R12, (uint32_t) (uintptr_t) &tj_last_stop);
+			tj_str(R1, R12, 0);
+			tj_b_c(C_AL, ret2);
+			tj_patch(over, tjb.p);
+		}
+		tj_emit_guards(c, &core->state, gfail);
 		tj_b_c(C_AL, body);
 	}
 	tj_patch(guard, tjb.p);
@@ -2680,16 +3344,28 @@ static tj_fn_t tj_compile(teak_tcg_core_t *core, tj_entry_t *e, bool diff) {
 		return NULL;
 	e->ps = c->guards != 0 ? 0 : 0xFF;
 	e->chain_entry = chain;
+	e->body_entry = chain != NULL && !rep_chain ? body : NULL;
+	e->gmask = (uint8_t) c->guards;
+	e->keeps_modes = c->mode_known && c->ps_entry && kind == TJ_SHAPE_SIMPLE;
+	for (int g = 0; g < TJ_G_COUNT; g++)
+		e->gval[g] = (uint16_t) tj_guard_value(&core->state, g);
 	if (tj_map_file != NULL) {	/* EL71_DSP_JIT_MAP=PREFIX: PREFIX.map (host address, words, block) + PREFIX.code */
 		long off = ftell(tj_code_file);
 		fwrite(start, 4, (size_t) (tjb.p - start), tj_code_file);
-		fprintf(tj_map_file, "%08x %u %05x %u %u %ld\n", (uint32_t) (uintptr_t) start, (unsigned) (tjb.p - start),
-			e->pc | (e->ctx & 3) << 16, n, c->fallbacks, off);
+		fprintf(tj_map_file, "%08x %u %05x %u %u %ld %u %u %u %u\n", (uint32_t) (uintptr_t) start,
+			(unsigned) (tjb.p - start), e->pc | (e->ctx & 3) << 16, n, c->fallbacks, off, (unsigned) (body - start),
+			(unsigned) (body_end - start), (unsigned) (ret - start), chain ? (unsigned) (chain - start) : 0);
 		fflush(tj_map_file);
 		fflush(tj_code_file);
 	}
 	__builtin___clear_cache((char *) start, (char *) tjb.p);
 	tj_code_used = (size_t) (tjb.p - tj_code);
+	teak_jit_rc_stats[0] = tjrc.fwd;
+	teak_jit_rc_stats[1] = tjrc.dead;
+	teak_jit_rc_stats[2] = tjrc.flushed;
+	teak_jit_rc_stats[3] = tjrc.fails;
+	teak_jit_rc_stats[6] = tj_pf_made;
+	teak_jit_rc_stats[7] = tj_pf_hits;
 	teak_jit_stats[1]++;
 	teak_jit_stats[7] += c->fallbacks;
 	return (tj_fn_t) (void *) start;
@@ -2700,8 +3376,10 @@ static uint32_t tj_rom_base = 0x10000, tj_bank_base = 0x10000, tj_bank_count;
 
 /* the part of program_context a block at pc depends on: mask ROM blocks only on the bank (if banked) */
 static inline uint32_t tj_ctx_key(uint32_t pc, uint32_t ctx) {
-	if (pc < tj_rom_base || tj_bank_count == 0)
+	if (tj_bank_count == 0)
 		return ctx;
+	if (pc < tj_rom_base)	/* program RAM: the program generation, not the bank (el71-native) */
+		return 0x20000000U | ctx / tj_bank_count;
 	if (pc + TEAK_TCG_MAX_BLOCK_INSTRUCTIONS * 2 < tj_bank_base)
 		return 0x80000000U;
 	return 0x40000000U | ((tj_bank_count & (tj_bank_count - 1)) == 0 ? ctx & (tj_bank_count - 1) : ctx % tj_bank_count);
@@ -2717,11 +3395,26 @@ static inline unsigned tj_hash(uint32_t pc, uint32_t ctx, uint32_t end, const te
 	return h & (TJ_HASH - 2);	/* even: two-way set {h, h + 1} */
 }
 
+/* a translation goes away: cut the links into it, forget it in the front cache (no global unlink) */
+static void tj_forget(tj_entry_t *e) {
+	if (e == NULL)
+		return;
+	for (unsigned k = 0; k < tj_nlinks; k++)
+		if (tj_links[k].target == e) {
+			tj_links[k].code = NULL;
+			tj_links[k].target = NULL;
+			if (tj_links[k].dynamic)
+				tj_links[k].pc = 0xFFFFFFFFU;
+		}
+	for (unsigned k = 0; k < TJ_L1; k++)
+		if (tj_l1[k] == e)
+			tj_l1[k] = NULL;
+	tj_want_link = NULL;
+}
 static void tj_drop(unsigned h) {
+	tj_forget(tj_tab[h]);
 	free(tj_tab[h]);
 	tj_tab[h] = NULL;
-	tj_epoch++;
-	tj_want_link = NULL;
 }
 
 /* decode + translate the block at the current state into e (key fields set); false if not translatable */
@@ -2751,6 +3444,45 @@ static bool tj_fill(teak_tcg_core_t *core, tj_entry_t *e, uint32_t end, uint32_t
 		return true;
 	e->code = tj_compile(core, e, diff);
 	return e->code != NULL;
+}
+
+/* chain entry of a block a C kernel runs (teak_kernels.h): batch setup, the kernel; rc 1 (pre-check failed) -> the
+ * block's translated code, rc 2 (stopped, epilogue done) -> return 2, rc 0 (left the loop) -> a dynamic chain tail */
+static void *tj_kernel_entry(teak_tcg_core_t *core, tj_entry_t *e) {
+	uint32_t *orig = e->chain_entry, *start, *to_ret2, *ret2;
+	tj_sites_t sites = { .n = 0 };
+
+	if (orig == NULL || !tj_chain_on || teak_jit_mode != 1 || e->blk.ends_block_repeat || tj_nlinks + TJ_DYN > TJ_MAX_LINKS ||
+		TJ_CODE_BYTES / 4 - tj_code_used < 1024)
+		return NULL;
+	tjb.start = tjb.p = tj_code + tj_code_used;
+	tjb.end = tj_code + TJ_CODE_BYTES / 4;
+	tjb.overflow = false;
+	start = tjb.p;
+	tj_mov32(R1, e->blk.instruction_count);
+	tj_str(R1, RCORE, TJ_OFF(batch_block_cycles));
+	tj_mov(R0, RCORE);
+	tj_mov32(R1, (uint32_t) (uintptr_t) e->kern);
+	tj_mov32(R2, e->kdelta);
+	tj_call((const void *) tk_call);
+	tj_dpi(DP_CMP, 1, 0, R0, 1);
+	tj_b_c(C_EQ, orig);
+	tj_dpi(DP_CMP, 1, 0, R0, 2);
+	to_ret2 = tj_b_c(C_EQ, NULL);
+	tj_c.core = core;
+	tj_c.blk = &e->blk;
+	tj_emit_chain_tail(&tj_c, NULL, 0, &sites, e, false, NULL, 0);
+	ret2 = tjb.p;
+	tj_dpi(DP_MOV, 0, R0, 0, 2);
+	tj_pop(0x8FF8);
+	tj_patch(to_ret2, ret2);
+	for (unsigned k = 0; k < sites.n; k++)
+		tj_patch(sites.site[k], ret2);
+	if (tjb.overflow)
+		return NULL;
+	__builtin___clear_cache((char *) start, (char *) tjb.p);
+	tj_code_used = (size_t) (tjb.p - tj_code);
+	return start;
 }
 
 static tj_entry_t *tj_build(teak_tcg_core_t *core, unsigned h, uint32_t end, uint32_t start) {
@@ -2783,10 +3515,12 @@ static tj_entry_t *tj_build(teak_tcg_core_t *core, unsigned h, uint32_t end, uin
 		free(e);
 		return NULL;
 	}
+	e->kern = tk_match(core, &e->blk, &e->kdelta);
+	if (e->kern != NULL)
+		e->chain_entry = tj_kernel_entry(core, e);	/* NULL: entered from C only */
 	if (tj_tab[h + 1] != NULL) {
+		tj_forget(tj_tab[h + 1]);
 		free(tj_tab[h + 1]);	/* two-way: the older entry moves to the second way */
-		tj_epoch++;
-		tj_want_link = NULL;
 	}
 	tj_tab[h + 1] = tj_tab[h];
 	tj_tab[h] = e;
@@ -2795,6 +3529,10 @@ static tj_entry_t *tj_build(teak_tcg_core_t *core, unsigned h, uint32_t end, uin
 
 static void tj_diff_exec(teak_tcg_core_t *core, tj_entry_t *e, size_t max_cycles);
 
+uint64_t tj_entries_c;	/* translated code entered from C (slice loop) */
+uint32_t tj_stop_key[64], tj_stop_cnt[64];	/* statistics: chain stops by successor pc | lp << 16 | reason << 20 */
+uint64_t tj_link_why[3];	/* link requests: successor not chainable, context slot replaced, - */
+uint64_t tj_stop_why[6];	/* chains back in C: request, interrupt, budget, static link miss, dynamic link miss, other */
 static void tj_exec(teak_tcg_core_t *core, tj_entry_t *e, size_t max_abs, unsigned h) {
 	iblock_t *block = &e->blk;
 	uint32_t cycles;
@@ -2807,11 +3545,78 @@ static void tj_exec(teak_tcg_core_t *core, tj_entry_t *e, size_t max_abs, unsign
 	if (tj_want_link != NULL) {	/* a chain tail missed its link to this block: link it */
 		tj_link_t *l = tj_want_link;
 		tj_want_link = NULL;
-		if (l->dynamic && e->chain_entry != NULL)
+		static int dbg_pc = -2, dbg_n;
+		if (dbg_pc == -2)
+			dbg_pc = getenv("EL71_DSP_LINKDBG") ? (int) strtol(getenv("EL71_DSP_LINKDBG"), NULL, 16) : -1;
+		if ((int) e->pc == dbg_pc && dbg_n++ < 40) {
+			fprintf(stderr, "linkdbg: pc %04x dyn %x slots %u owner %04x chain %p kern %p repeat %u/%u ctx %x lp %u bcn %u",
+				e->pc, l->dynamic, l->slots, l->owner ? l->owner->pc : 0xFFFF, e->chain_entry, (void *) e->kern,
+				e->repeat, core->state.repeat_active, core->program_context, e->lp, e->bcn);
+			for (unsigned k = 0; k < (l->dynamic ? TJ_DYN : l->slots); k++)
+				fprintf(stderr, " [%u pc %04x ctx %x key %x code %p]", k, l[k].pc, l[k].ctx, l[k].key, l[k].code);
+			fprintf(stderr, "\n");
+		}
+		if (l->dynamic && e->chain_entry != NULL) {	/* a TJ_DYN group: the slot is a hash of the target pc */
+			unsigned g = TJ_DYN_HASH(e->pc), k = TJ_DYN;
+			uint32_t want = (tj_ctx_key(e->pc, core->program_context) & 0x40000000U) ? core->program_context :
+				0xFFFFFFFFU;
+			uint32_t wkey = (uint32_t) e->lp | (uint32_t) e->bcn << 8;
+			/* this target's slot under this context and key, else a free one, else replace (round robin) */
+			for (unsigned w = 0; w < TJ_DYN_WAYS && k == TJ_DYN; w++)
+				if (l[g + w].pc == e->pc && l[g + w].ctx == want && l[g + w].key == wkey)
+					k = g + w;
+			for (unsigned w = 0; w < TJ_DYN_WAYS && k == TJ_DYN; w++)
+				if (l[g + w].code == NULL)
+					k = g + w;
+			if (k == TJ_DYN) {
+				k = g + l->rr % TJ_DYN_WAYS;
+				l->rr = (uint16_t) (l->rr + 1);
+				tj_link_why[1]++;
+			}
+			l += k;
+			l->code = NULL;	/* (re)linked below */
+			l->target = NULL;
 			l->pc = e->pc;
+		} else if (l->slots > 1 && e->chain_entry != NULL) {	/* a static group: a free slot or this context's */
+			uint32_t want = (tj_ctx_key(e->pc, core->program_context) & 0x40000000U) ? core->program_context :
+				0xFFFFFFFFU;
+			uint32_t wkey = (uint32_t) e->lp | (uint32_t) e->bcn << 8;
+			unsigned k;
+			for (k = 0; k < l->slots && l[k].code != NULL && (l[k].ctx != want || l[k].key != wkey); k++)
+				;
+			if (k == l->slots) {
+				k = l->rr % l->slots;
+				l->rr = (uint16_t) (k + 1);
+				tj_link_why[1]++;
+			}
+			l += k;
+			l->code = NULL;	/* relinked below (or stays unlinked) */
+			l->target = NULL;
+		}
+		if (e->chain_entry == NULL)
+			tj_link_why[0]++;
 		if (e->chain_entry != NULL && l->pc == e->pc && !e->repeat && !core->state.repeat_active) {
 			l->code = e->chain_entry;
-			l->ctx = core->program_context;
+			l->target = e;
+			l->key = (uint32_t) e->lp | (uint32_t) e->bcn << 8;
+			l->kend = e->end;
+			l->kstart = e->start;
+			l->endoff = e->lp ? TJ_S(block_repeat_end) + 4 * teak_block_repeat_slot(e->bcn) : 0;
+			/* the predecessor's own guards still hold at its end and cover this block's: straight into the body */
+			const tj_entry_t *o = l->owner;
+			if (e->body_entry != NULL && e->kern == NULL && o != NULL && o->keeps_modes &&
+				(e->gmask & ~o->gmask) == 0) {
+				bool same = true;
+				for (int g = 0; g < TJ_G_COUNT; g++)
+					if ((e->gmask >> g & 1) && e->gval[g] != o->gval[g])
+						same = false;
+				if (same) {
+					l->code = e->body_entry;
+					tj_link_why[2]++;
+				}
+			}
+			/* a successor outside the banked ROM does not depend on the bank: any program context */
+			l->ctx = (tj_ctx_key(e->pc, core->program_context) & 0x40000000U) ? core->program_context : 0xFFFFFFFFU;
 			l->epoch = tj_epoch;
 			tj_links_made++;
 		}
@@ -2822,9 +3627,39 @@ static void tj_exec(teak_tcg_core_t *core, tj_entry_t *e, size_t max_abs, unsign
 	core->batch_cycles_remaining = MAX(max_cycles, (size_t) cycles);
 	core->repeat_stop_repc = repeat_stop_repc(core, block, cycles, max_cycles);
 	core->chain_cycle_limit = (uint32_t) max_abs;
-	int rc = e->code(core);
-	if (rc == 2)
-		return;	/* chained: the last block's epilogue is done */
+	tj_entries_c++;
+	/* requests pending at entry: the first writing instruction leaves, as in the interpreter (in chains the tails
+	 * check them before every block) */
+	core->jit_wexit = qatomic_read(&core->state.exit_request) | qatomic_read(&core->state.interrupt_request);
+	int rc = e->kern != NULL ? tk_call(core, e->kern, e->kdelta) : e->code(core);
+	if (rc == 2) {	/* chained: the last block's epilogue is done; why did the chain stop (stats) */
+		teak_state_t *s = &core->state;
+		tj_stop_at[tj_last_stop < TJ_STOP_N ? tj_last_stop : 0]++;
+		if (tj_last_stop == TJ_STOP_KEY || tj_last_stop == TJ_STOP_STATIC || tj_last_stop == TJ_STOP_DYN) {
+			/* statistics: where (successor pc, lp, reason) */
+			uint32_t key = (s->pc & 0xFFFFU) | (uint32_t) s->lp << 16 | tj_last_stop << 20;
+			unsigned i = (key * 2654435761u) >> 26;
+			if (tj_stop_key[i] != key && tj_stop_cnt[i] < 4) {
+				tj_stop_key[i] = key;
+				tj_stop_cnt[i] = 0;
+			}
+			if (tj_stop_key[i] == key)
+				tj_stop_cnt[i]++;
+		}
+		tj_last_stop = TJ_STOP_N;
+		uint32_t pend = (s->pending_interrupts | s->interrupt_lines);
+		if ((s->exit_request | s->interrupt_request) != 0)
+			tj_stop_why[0]++;
+		else if ((pend & 8) || (s->ie && (pend & s->interrupt_mask & 7)))
+			tj_stop_why[1]++;
+		else if (core->last_block_cycles >= core->chain_cycle_limit)
+			tj_stop_why[2]++;
+		else if (tj_want_link != NULL)
+			tj_stop_why[tj_want_link->dynamic ? 4 : 3]++;
+		else
+			tj_stop_why[5]++;
+		return;
+	}
 	if (rc != 0) {
 		teak_jit_stats[3]++;
 		execute_block(core, block, max_cycles);
@@ -2839,6 +3674,34 @@ static void tj_exec(teak_tcg_core_t *core, tj_entry_t *e, size_t max_abs, unsign
 	}
 	e->runs++;
 	teak_jit_stats[0]++;
+	{	/* debug (EL71_DSP_RC0DBG=pc): where chains started at pc end with rc 0 (final pc histogram) */
+		static int dbg = -2;
+		static uint32_t hpc[16], hcnt[16];
+		if (dbg == -2)
+			dbg = getenv("EL71_DSP_RC0DBG") ? (int) strtol(getenv("EL71_DSP_RC0DBG"), NULL, 16) : -1;
+		if (dbg >= 0 && (int) (e->pc & 0xFFFF) == dbg) {
+			uint32_t k = core->state.pc | (uint32_t) core->state.exit_reason << 20 | (uint32_t) (core->jit_wexit != 0) << 24;
+			unsigned i;
+			for (i = 0; i < 16 && hcnt[i] && hpc[i] != k; i++)
+				;
+			if (i < 16) {
+				hpc[i] = k;
+				if (++hcnt[i] % 20000 == 0)
+					fprintf(stderr, "rc0dbg: start %04x -> end pc %04x reason %u wexit %u: %u\n", dbg, k & 0xFFFF,
+						(k >> 20) & 0xF, k >> 24, hcnt[i]);
+			}
+		}
+	}
+	{	/* statistics: blocks that returned to C without a chain tail (block pc | kind << 20) */
+		uint32_t key = e->pc | (uint32_t) (8 + tj_block_kind(&e->blk)) << 20;
+		unsigned i = (key * 2654435761u) >> 26;
+		if (tj_stop_key[i] != key && tj_stop_cnt[i] < 4) {
+			tj_stop_key[i] = key;
+			tj_stop_cnt[i] = 0;
+		}
+		if (tj_stop_key[i] == key)
+			tj_stop_cnt[i]++;
+	}
 	if (e->lp)
 		teak_jit_stats[10]++;
 	if (e->repeat || e->blk.repeat_resume || (e->blk.iflags[0] & IF_REPEAT))
@@ -2856,6 +3719,12 @@ static void tj_init_mode(void) {
 	else
 		teak_jit_mode = atoi(v) != 0;
 	tj_force_fallback = nn != NULL && atoi(nn) != 0;
+	tj_rc_enabled = !(getenv("EL71_DSP_JIT_RC") && atoi(getenv("EL71_DSP_JIT_RC")) == 0);
+	tj_xs_on = !(getenv("EL71_DSP_JIT_XS") && atoi(getenv("EL71_DSP_JIT_XS")) == 0);
+	tj_dse_on = !(getenv("EL71_DSP_JIT_DSE") && atoi(getenv("EL71_DSP_JIT_DSE")) == 0);
+	tj_flat_on = !(getenv("EL71_DSP_JIT_FLAT") && atoi(getenv("EL71_DSP_JIT_FLAT")) == 0);
+	tj_ovf_on = !(getenv("EL71_DSP_JIT_OVF") && atoi(getenv("EL71_DSP_JIT_OVF")) == 0);
+	tj_pf_on = !(getenv("EL71_DSP_JIT_PF") && atoi(getenv("EL71_DSP_JIT_PF")) == 0);
 	tj_chain_on = teak_jit_mode == 1 && teak_prof_cycles == NULL && teak_trace_ring == NULL &&
 		!(getenv("EL71_DSP_JIT_CHAIN") && atoi(getenv("EL71_DSP_JIT_CHAIN")) == 0);
 	if (tj_chain_on && tj_links == NULL)
@@ -2881,17 +3750,44 @@ static bool tj_try(teak_tcg_core_t *core, size_t max_cycles) {	/* max_cycles: th
 	unsigned h;
 	tj_entry_t *e;
 
+	if (__builtin_expect(core->jit_flat_gen != teak_data_flat_gen, 0)) {
+		static uintptr_t last;
+		uintptr_t b = tj_flat_compute(core);
+		if (b != last && last != 0)
+			tj_flush();	/* translations made for another layout */
+		last = b;
+		core->jit_flat = b;
+		core->jit_flat_gen = teak_data_flat_gen;
+	}
 	if (tj_links_epoch != tj_epoch) {
+		teak_jit_rc_stats[4]++;
 		/* something was dropped or invalidated since: unlink everything (every such event leaves translated code
 		 * through an exit request or happens here in C, so no chain runs over a stale link meanwhile) */
 		for (unsigned k = 0; k < tj_nlinks; k++) {	/* the slots stay owned by their code: only unlink */
 			tj_links[k].code = NULL;
+			tj_links[k].target = NULL;
 			if (tj_links[k].dynamic)
 				tj_links[k].pc = 0xFFFFFFFFU;
 		}
 		tj_want_link = NULL;
 		tj_links_epoch = tj_epoch;
+		tj_links_pepoch = tj_pepoch;
 		memset(tj_l1, 0, sizeof(tj_l1));	/* entries may have been freed or moved */
+	} else if (tj_links_pepoch != tj_pepoch) {
+		/* program pages were written: only the links into translations that are now stale (C lookups check the
+		 * generations themselves; such a page write always leaves translated code through an exit request) */
+		teak_jit_rc_stats[4]++;
+		for (unsigned k = 0; k < tj_nlinks; k++) {
+			const tj_entry_t *t = tj_links[k].target;
+			if (tj_links[k].code != NULL && t != NULL && (t->ggen != tj_ggen || t->gen0 != tj_pgen[t->page0] ||
+				t->gen1 != tj_pgen[t->page1])) {
+				tj_links[k].code = NULL;
+				tj_links[k].target = NULL;
+				if (tj_links[k].dynamic)
+					tj_links[k].pc = 0xFFFFFFFFU;
+			}
+		}
+		tj_links_pepoch = tj_pepoch;
 	}
 	if (s->fetch_split_pending)
 		return false;
@@ -3039,7 +3935,7 @@ static void tj_diff_exec(teak_tcg_core_t *core, tj_entry_t *e, size_t max_cycles
 	core->batch_block_cycles = cycles;
 	core->batch_cycles_remaining = MAX(max_cycles, (size_t) cycles);
 	core->repeat_stop_repc = repeat_stop_repc(core, block, cycles, max_cycles);
-	int rc = e->code(core);
+	int rc = e->kern != NULL ? tk_call(core, e->kern, e->kdelta) : e->code(core);
 	if (rc == 0)
 		block_epilogue(core, block);
 	tj_phase = TJ_PHASE_OFF;
@@ -3127,10 +4023,13 @@ static uint16_t st_dr(void *o, uint32_t a) {
 	}
 	return st_dat[a & 0xFFFFU];
 }
+static teak_tcg_core_t *st_core;	/* the selftest core: MMIO writes may raise an exit request */
 static void st_dw(void *o, uint32_t a, uint16_t v) {
 	if ((a & 0xFF00U) == 0xDE00U) {
 		if (st_mmio_n < 256)
 			st_mmio_log[st_mmio_n++] = 0x20000U | (a & 0xFFU) << 8 | 0x80000000U | v;
+		if (st_core != NULL && (v & 0xFU) == 0xFU)	/* a register write that stops the core (like DSP_CTRL) */
+			qatomic_set(&st_core->state.exit_request, 1);
 		return;
 	}
 	if ((a & 0xFFFFU) < 0x8000U || (a & 0xFFFFU) >= 0x9000U)
@@ -3233,6 +4132,7 @@ int teak_jit_selftest(unsigned iterations, uint32_t seed, int verbose) {
 		.y_space_base = 0xEC00, .advance_cycles = st_ac, .cycle_sensitive_base = 0xDE00, .cycle_sensitive_size = 0x100,
 		.wait_state_base = 0xD000, .wait_state_size = 0x0C00, .wait_state_cycles = 2 };
 	teak_tcg_init(core, &m);
+	st_core = core;
 	teak_data_map_read(core, 0, 0xDE00, st_dat);
 	teak_data_map_write(core, 0, 0x8000, st_dat);
 	teak_data_map_write(core, 0x9000, 0x4E00, st_dat + 0x9000);
@@ -3280,6 +4180,33 @@ int teak_jit_selftest(unsigned iterations, uint32_t seed, int verbose) {
 				st_prog[0xA000 + k] = (uint16_t) (dsplle_prom_0801[2 * w] | dsplle_prom_0801[2 * w + 1] << 8);
 			}
 			core->state.pc = 0x2000 + st_rand() % 0xE000;
+			if (st_rand() % 2 == 0) {	/* a C kernel's loop (teak_kernels.h), bank 1 */
+				static const uint16_t heads[] = { 0xE26C, 0xE3E2, 0xE3F4, 0xE406, 0xDE09, 0xF768, 0xDDDE, 0xE4A5,
+					0xE4E5 };
+				bank = 1;
+				for (uint32_t k = 0; k < 0x6000; k++) {
+					uint32_t w = 0x8000 + bank * 0x6000 + k;
+					st_prog[0xA000 + k] = (uint16_t) (dsplle_prom_0801[2 * w] | dsplle_prom_0801[2 * w + 1] << 8);
+				}
+				core->state.pc = heads[st_rand() % ARRAY_SIZE(heads)];
+				if (st_rand() % 2 == 0) {	/* re-entered through chain links: 0x100: call SUB; br 0x100 */
+					static const uint16_t subs[] = { 0xE3DF, 0xE268, 0xDDFF, 0xDDDE, 0xE495 };
+					st_prog[0x100] = 0x41C0;
+					st_prog[0x101] = subs[st_rand() % ARRAY_SIZE(subs)];
+					st_prog[0x102] = 0x4180;
+					st_prog[0x103] = 0x0100;
+					core->state.pc = 0x100;
+					core->state.a[1] = 1 + st_rand() % 5;
+					core->state.sp = (uint16_t) (0x0800 + (st_rand() & 0xFF));
+				}
+				if (st_rand() % 3 != 0)
+					core->state.r[5] = (uint16_t) (st_rand() % 8);
+				if (st_rand() % 3 != 0)
+					core->state.r[0] = (uint16_t) (0x0400U + (st_rand() & 0x3FF));
+				if (st_rand() % 2 == 0)	/* the kernels' usual mode: no modulo on r0..r5 */
+					core->state.modulo_enable = 0;
+				teak_update_modulo_steps(&core->state);
+			}
 			core->state.lp = 0;
 			core->state.bcn = 0;
 			core->state.repeat_active = 0;
@@ -3398,6 +4325,7 @@ int teak_jit_selftest(unsigned iterations, uint32_t seed, int verbose) {
 			core->batch_cycles_remaining = MAX(max_cycles, (size_t) cycles);
 			core->repeat_stop_repc = repeat_stop_repc(core, &ent.blk, cycles, max_cycles);
 			core->chain_cycle_limit = (uint32_t) max_cycles;
+			core->jit_wexit = core->state.exit_request | core->state.interrupt_request;	/* as tj_exec */
 			int rc = ent.code(core);
 			if (rc == 1)
 				execute_block(core, &ent.blk, max_cycles);	/* guard failed: tj_exec runs the interpreter */
@@ -3449,6 +4377,11 @@ int teak_jit_selftest(unsigned iterations, uint32_t seed, int verbose) {
 			"block runs from C, %llu links made), %u mismatches\n", iterations, tested, total_insns,
 			(unsigned long long) teak_jit_stats[7], (unsigned long long) teak_jit_stats[0],
 			(unsigned long long) tj_links_made, fails);
+	if (verbose)
+		fprintf(stderr, "selftest: register cache: %llu loads forwarded, %llu dead stores, %llu write-backs, %llu "
+			"failed\n", (unsigned long long) tjrc.fwd, (unsigned long long) tjrc.dead,
+			(unsigned long long) tjrc.flushed, (unsigned long long) tjrc.fails);
+	st_core = NULL;
 	free(st_prog); free(st_dat); free(prog0); free(dat0); free(datref); free(progref);
 	tj_flush();
 	teak_jit_mode = saved_mode;
@@ -3456,9 +4389,14 @@ int teak_jit_selftest(unsigned iterations, uint32_t seed, int verbose) {
 #undef ent
 }
 
+#include "teak_kernels.h"
+
 #endif /* __arm__ */
 
 void teak_jit_set_layout(uint32_t rom_base, uint32_t bank_base, uint32_t bank_count) {
+	ic_rom_base = rom_base;	/* the decode cache keys (teak_interp.c) */
+	ic_bank_base = bank_base;
+	ic_bank_count = bank_count;
 #ifdef TEAK_JIT
 	tj_rom_base = rom_base;
 	tj_bank_base = bank_base;

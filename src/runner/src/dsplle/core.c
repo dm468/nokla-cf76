@@ -158,14 +158,24 @@ void teak_update_modulo_steps(teak_state_t *state) {
 	}
 }
 
+static uintptr_t teak_jit_bias(const uint16_t *page_host, uint32_t page) {	/* el71-native: see core.h */
+	uintptr_t b = (uintptr_t) page_host - (uintptr_t) page * TEAK_DATA_PAGE_WORDS * 2;
+	g_assert(page_host == NULL || b != 0);
+	return page_host == NULL ? 0 : b;
+}
+
 static void teak_data_map_init(teak_data_map_t *map, uint16_t y_space_base) {
 	uint32_t y_space_page = y_space_base / TEAK_DATA_PAGE_WORDS;
 
 	g_assert(y_space_base % TEAK_DATA_PAGE_WORDS == 0);
-	for (uint32_t page = 0; page < y_space_page; page++)
+	for (uint32_t page = 0; page < y_space_page; page++) {
 		map->read_pages[TEAK_DATA_SPACE_Y][page] = teak_zero_data_page;
-	for (uint32_t page = y_space_page; page < TEAK_DATA_PAGE_COUNT; page++)
+		map->jit_read[TEAK_DATA_SPACE_Y][page] = teak_jit_bias(teak_zero_data_page, page);
+	}
+	for (uint32_t page = y_space_page; page < TEAK_DATA_PAGE_COUNT; page++) {
 		map->read_pages[TEAK_DATA_SPACE_XZ][page] = teak_zero_data_page;
+		map->jit_read[TEAK_DATA_SPACE_XZ][page] = teak_jit_bias(teak_zero_data_page, page);
+	}
 }
 
 void teak_tcg_init(teak_tcg_core_t *core, const teak_memory_t *memory) {
@@ -206,26 +216,59 @@ static void teak_data_map_check_range(uint32_t address, uint32_t words) {
 }
 
 uint32_t teak_data_map_version;	/* el71-native: bumped by every remap (JIT diff mode skips blocks that remap) */
+uint32_t teak_data_flat_gen = 1;
+static void teak_data_flat_touch(uint32_t address, uint32_t words) {
+	if (address < 0x8000U || address + words > 0xEC00U)
+		teak_data_flat_gen++;
+}
 void teak_data_map_read(teak_tcg_core_t *core, uint32_t address, uint32_t words, const uint16_t *host) {
 	teak_data_map_version++;
+	teak_data_flat_touch(address, words);
 	teak_data_map_t *map = &core->data_map;
 
 	teak_data_map_check_range(address, words);
-	for (uint32_t offset = 0; offset < words; offset += TEAK_DATA_PAGE_WORDS) {
-		uint32_t page = (address + offset) / TEAK_DATA_PAGE_WORDS;
-		bool y_space = address + offset >= core->memory.y_space_base;
-		teak_data_space_t space = y_space ? TEAK_DATA_SPACE_Y : TEAK_DATA_SPACE_XZ;
+	/* el71-native: flat loops (data bank switches run this ~25000 times a second); the biased JIT pointer is
+	 * the same for every page of one contiguous host range */
+	uint32_t first = address / TEAK_DATA_PAGE_WORDS, end = (address + words) / TEAK_DATA_PAGE_WORDS;
+	uint32_t y_page = core->memory.y_space_base / TEAK_DATA_PAGE_WORDS;
+	uintptr_t bias = teak_jit_bias(host, first);
+	const uint16_t *h = host;
+	for (uint32_t page = first; page < end; page++, h += TEAK_DATA_PAGE_WORDS) {
+		teak_data_space_t space = page >= y_page ? TEAK_DATA_SPACE_Y : TEAK_DATA_SPACE_XZ;
+		map->read_pages[TEAK_DATA_SPACE_ALL][page] = h;
+		map->read_pages[space][page] = h;
+		map->jit_read[TEAK_DATA_SPACE_ALL][page] = bias;
+		map->jit_read[space][page] = bias;
+	}
+}
 
-		map->read_pages[TEAK_DATA_SPACE_ALL][page] = host + offset;
-		map->read_pages[space][page] = host + offset;
+/* el71-native: [address, address + words) unmapped for reads in the ALL and XZ spaces (the Y space keeps its zero
+ * pages): every read goes through memory.data.read (the data ROM banks: dsp_runtime_data_read) */
+void teak_data_unmap_read(teak_tcg_core_t *core, uint32_t address, uint32_t words) {
+	teak_data_map_version++;
+	teak_data_flat_touch(address, words);
+	teak_data_map_t *map = &core->data_map;
+	teak_data_map_check_range(address, words);
+	uint32_t first = address / TEAK_DATA_PAGE_WORDS, end = (address + words) / TEAK_DATA_PAGE_WORDS;
+	uint32_t y_page = core->memory.y_space_base / TEAK_DATA_PAGE_WORDS;
+	for (uint32_t page = first; page < end; page++) {
+		map->read_pages[TEAK_DATA_SPACE_ALL][page] = NULL;
+		map->jit_read[TEAK_DATA_SPACE_ALL][page] = 0;
+		teak_data_space_t space = page >= y_page ? TEAK_DATA_SPACE_Y : TEAK_DATA_SPACE_XZ;
+		map->read_pages[space][page] = NULL;
+		map->jit_read[space][page] = 0;
 	}
 }
 
 void teak_data_map_write(teak_tcg_core_t *core, uint32_t address, uint32_t words, uint16_t *host) {
 	teak_data_map_version++;
+	teak_data_flat_touch(address, words);
 	teak_data_map_check_range(address, words);
-	for (uint32_t offset = 0; offset < words; offset += TEAK_DATA_PAGE_WORDS)
+	for (uint32_t offset = 0; offset < words; offset += TEAK_DATA_PAGE_WORDS) {
 		core->data_map.write_pages[(address + offset) / TEAK_DATA_PAGE_WORDS] = host + offset;
+		core->data_map.jit_write[(address + offset) / TEAK_DATA_PAGE_WORDS] =
+			teak_jit_bias(host + offset, (address + offset) / TEAK_DATA_PAGE_WORDS);
+	}
 }
 
 uint16_t teak_program_read(teak_tcg_core_t *core, uint32_t address) {

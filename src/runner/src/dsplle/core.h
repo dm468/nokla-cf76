@@ -324,6 +324,7 @@ struct teak_memory_t {
 	uint32_t wait_state_base;
 	uint32_t wait_state_size;
 	uint32_t wait_state_cycles;
+	const uint16_t *wait_state_host;	/* el71-native: plain memory behind the wait-state range, or NULL */
 	uint16_t y_space_base;
 };
 
@@ -452,6 +453,10 @@ struct teak_state_t {
 struct teak_data_map_t {
 	const uint16_t *read_pages[TEAK_DATA_SPACES][TEAK_DATA_PAGE_COUNT];
 	uint16_t *write_pages[TEAK_DATA_PAGE_COUNT];
+	/* el71-native JIT: the same pages biased by the page's first address (word a of a mapped page is at
+	 * jit_read[space][a >> 8] + 2 * a), 0 if unmapped; kept in step by teak_data_map_init/read/write */
+	uintptr_t jit_read[TEAK_DATA_SPACES][TEAK_DATA_PAGE_COUNT];
+	uintptr_t jit_write[TEAK_DATA_PAGE_COUNT];
 };
 
 struct teak_tcg_core_t {
@@ -475,6 +480,14 @@ struct teak_tcg_core_t {
 	uint32_t chain_slice_limit;
 	uint32_t repeat_stop_repc;
 	uint32_t chain_exit_pc;
+	/* el71-native JIT: set by the C slow paths of data writes when an exit or interrupt request is pending
+	 * afterwards (the translated code's check after a writing instruction); cleared on the way out */
+	uint32_t jit_wexit;
+	/* el71-native round 8 (EL71_DSP_JIT_FLAT): host address of data word 0 when X RAM 0000-7FFF (read ALL/XZ and
+	 * write) and Y RAM EC00-FFFF (read Y) are mapped flat from it, else 0 (the translated code's r6); recomputed
+	 * when teak_data_flat_gen moves */
+	uintptr_t jit_flat;
+	uint32_t jit_flat_gen;
 	uint64_t cache_fast_hits;
 	uint64_t cache_decoded_hits;
 	uint64_t cache_compiles;
@@ -501,6 +514,8 @@ uint16_t teak_data_read(teak_tcg_core_t *core, uint32_t address);
 void teak_data_write(teak_tcg_core_t *core, uint32_t address, uint16_t value);
 void teak_data_map_read(teak_tcg_core_t *core, uint32_t address, uint32_t words, const uint16_t *host);
 void teak_data_map_write(teak_tcg_core_t *core, uint32_t address, uint32_t words, uint16_t *host);
+void teak_data_unmap_read(teak_tcg_core_t *core, uint32_t address, uint32_t words);
+extern uint32_t teak_data_flat_gen;	/* el71-native: bumped by remaps touching 0000-7FFF or EC00-FFFF */
 
 bool teak_decode(teak_tcg_core_t *core, uint32_t address, teak_insn_t *instruction);
 bool teak_decode_with_expansion_address(

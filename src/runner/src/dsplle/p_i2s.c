@@ -40,16 +40,32 @@ struct i2s_state_t {
 	 * changes (the phases grow linearly), so they are computed once per frame instead of per DSP slice */
 	bool horizon_valid[3];		/* until a TX frame, until an RX frame, until the RX interrupt */
 	size_t horizon[3];
+	/* el71-native: frame phase increments and sample rates by direction (0 = RX, 1 = TX), valid until a register
+	 * or clock changes (i2s_frame_phase_get / i2s_sample_rate_hz were ~2 % of the DSP thread per frame) */
+	bool phase_valid[2];
+	bool phase_ok[2];
+	uint64_t phase_cycle[2], phase_frame[2];
+	uint32_t rate_hz[2];
+	uint16_t *ring;	/* el71-native: the TX ring (+ I2S_RING_WORDS: RX) in DSP data RAM, or NULL: host callbacks */
 };
 
+extern int dsp_i2s_batch;
 static void i2s_horizon_invalidate(i2s_state_t *state) {
 	state->horizon_valid[0] = state->horizon_valid[1] = state->horizon_valid[2] = false;
 }
 
-static void i2s_horizon_advance(i2s_state_t *state, size_t cycles) {
+static void i2s_horizon_advance_reached(i2s_state_t *state, size_t cycles) {
 	for (int i = 0; i < 3; i++)
-		if (state->horizon_valid[i] && state->horizon[i] != SIZE_MAX)
-			state->horizon[i] = state->horizon[i] > cycles ? state->horizon[i] - cycles : 0;
+		if (state->horizon_valid[i] && state->horizon[i] != SIZE_MAX) {
+			if (state->horizon[i] > cycles)
+				state->horizon[i] -= cycles;
+			else
+				state->horizon_valid[i] = false;
+		}
+}
+
+static void i2s_phase_invalidate(i2s_state_t *state) {
+	state->phase_valid[0] = state->phase_valid[1] = false;
 }
 
 static bool i2s_transmit_active(const i2s_state_t *state) {
@@ -117,7 +133,8 @@ static void i2s_transmit_fetch(dsp_device_t *device, uint16_t words) {
 
 	for (uint16_t i = 0; i < words && i2s_transmit_active(state); i++) {
 		uint16_t address = device->config->ram_base + state->transmit_position;
-		state->transmit_fifo[state->transmit_fifo_words++] = state->host.data_read(state->host.opaque, address);
+		state->transmit_fifo[state->transmit_fifo_words++] = state->ring != NULL ?
+			state->ring[state->transmit_position] : state->host.data_read(state->host.opaque, address);
 		state->transmit_position = (state->transmit_position + 1) & TEAK_I2S_RWADDR_RDADDR;
 		if (state->transmit_position == state->registers[TEAK_I2S_TXINTADDR]) {
 			if (i2s_transmit_pcm(state))
@@ -183,7 +200,7 @@ static bool i2s_divider_get(const i2s_state_t *state, bool transmit, uint16_t *n
 }
 
 static inline uint64_t i2s_udiv64(uint64_t a, uint64_t b);
-static uint32_t i2s_sample_rate_hz(const i2s_state_t *state, bool transmit, uint16_t configuration) {
+static uint32_t i2s_sample_rate_hz_calc(const i2s_state_t *state, bool transmit, uint16_t configuration) {
 	uint16_t numerator_register;
 	uint16_t denominator;
 
@@ -233,7 +250,7 @@ static inline uint64_t i2s_div_round_up(uint64_t a, uint64_t b) {
 	return q * b == a ? q : q + 1;
 }
 
-static bool i2s_frame_phase_get(
+static bool i2s_frame_phase_calc(
 	const i2s_state_t *state,
 	bool transmit,
 	uint16_t configuration,
@@ -256,6 +273,31 @@ static bool i2s_frame_phase_get(
 	*cycle_phase = (uint64_t) reference_hz * numerator;
 	*frame_phase = (uint64_t) state->clock_hz * denominator * period_clocks * I2S_FRACTIONAL_DIVIDER_FACTOR;
 	return true;
+}
+
+static void i2s_phase_fill(const i2s_state_t *cstate, bool transmit, uint16_t configuration) {
+	i2s_state_t *state = (i2s_state_t *) cstate;	/* a cache: logically const */
+	state->phase_ok[transmit] = i2s_frame_phase_calc(state, transmit, configuration, &state->phase_cycle[transmit],
+		&state->phase_frame[transmit]);
+	state->rate_hz[transmit] = i2s_sample_rate_hz_calc(state, transmit, configuration);
+	state->phase_valid[transmit] = true;
+}
+
+/* configuration is always the direction's TXCONF / RXCONF register: covered by the register-write invalidation */
+static inline bool i2s_frame_phase_get(const i2s_state_t *state, bool transmit, uint16_t configuration,
+	uint64_t *cycle_phase, uint64_t *frame_phase
+) {
+	if (!state->phase_valid[transmit])
+		i2s_phase_fill(state, transmit, configuration);
+	*cycle_phase = state->phase_cycle[transmit];
+	*frame_phase = state->phase_frame[transmit];
+	return state->phase_ok[transmit];
+}
+
+static inline uint32_t i2s_sample_rate_hz(const i2s_state_t *state, bool transmit, uint16_t configuration) {
+	if (!state->phase_valid[transmit])
+		i2s_phase_fill(state, transmit, configuration);
+	return state->rate_hz[transmit];
 }
 
 static size_t i2s_advance_frames(
@@ -291,8 +333,10 @@ static void i2s_reset(dsp_device_t *device) {
 	uint16_t transmit_interrupt_flag = state->transmit_interrupt_flag;
 	uint32_t clock_hz = state->clock_hz;
 	uint32_t ms_clock_hz = state->ms_clock_hz;
+	uint16_t *ring = state->ring;
 
 	memset(state, 0, sizeof(*state));
+	state->ring = ring;
 	state->interrupt = interrupt;
 	state->host = host;
 	state->port = port;
@@ -355,6 +399,9 @@ static bool i2s_register_write(dsp_device_t *device, uint16_t offset, uint32_t p
 			break;
 	}
 	i2s_horizon_invalidate(state);
+	if (offset != TEAK_I2S_CTRL && offset != TEAK_I2S_RXINTADDR && offset != TEAK_I2S_TXINTADDR &&
+		offset != TEAK_I2S_RWADDR)	/* the phases depend on CSEL, NUMx/DENx, TXCONF/RXCONF and the clocks only */
+		i2s_phase_invalidate(state);
 	if (state->host.events_changed != NULL)
 		state->host.events_changed(state->host.opaque);
 
@@ -383,6 +430,8 @@ dsp_device_t *dsp_i2s_create(
 	state->host = *host;
 	state->port = *i2s_port;
 	state->transmit_interrupt_flag = interrupt_flag;
+	if (host->ram_ptr != NULL && config->ram_size >= 2 * I2S_RING_WORDS)	/* both rings, + 1 word for RX pairs */
+		state->ring = host->ram_ptr(host->opaque, config->ram_base, (uint16_t) (2 * I2S_RING_WORDS + 1));
 	return dsp_device_create(config, parent, &i2s_ops, state);
 }
 
@@ -395,6 +444,7 @@ void dsp_i2s_set_clock_hz(dsp_device_t *device, uint32_t frequency_hz) {
 	state->transmit_phase = 0;
 	state->receive_phase = 0;
 	i2s_horizon_invalidate(state);
+	i2s_phase_invalidate(state);
 }
 
 void dsp_i2s_set_ms_clock_hz(dsp_device_t *device, uint32_t frequency_hz) {
@@ -406,6 +456,7 @@ void dsp_i2s_set_ms_clock_hz(dsp_device_t *device, uint32_t frequency_hz) {
 	state->transmit_phase = 0;
 	state->receive_phase = 0;
 	i2s_horizon_invalidate(state);
+	i2s_phase_invalidate(state);
 }
 
 void dsp_i2s_advance(dsp_device_t *device, size_t cycles) {
@@ -473,7 +524,7 @@ void dsp_i2s_advance(dsp_device_t *device, size_t cycles) {
 		}
 
 		while (i2s_receive_active(state) && frames != 0) {
-			int16_t samples[I2S_OUTPUT_BATCH_FRAMES * I2S_FRAME_SLOTS] = {};
+			int16_t samples[I2S_OUTPUT_BATCH_FRAMES * I2S_FRAME_SLOTS];
 			size_t input_frames = MIN(frames, (size_t) I2S_OUTPUT_BATCH_FRAMES);
 			uint16_t position = state->receive_position;
 
@@ -485,15 +536,23 @@ void dsp_i2s_advance(dsp_device_t *device, size_t cycles) {
 					break;
 				}
 			}
+			memset(samples, 0, input_frames * I2S_FRAME_SLOTS * sizeof(*samples));	/* el71-native: only what is used */
 			i2s_rx_read(state->port.rx_bus, samples, input_frames);
 
 			for (size_t i = 0; i < input_frames; i++) {
 				uint16_t address = device->config->ram_base + I2S_RING_WORDS + state->receive_position;
 				const int16_t *frame = &samples[i * channels];
 
-				state->host.data_write(state->host.opaque, address, frame[0]);
-				if (!pcm)
-					state->host.data_write(state->host.opaque, address + 1, frame[1]);
+				if (state->ring != NULL) {
+					uint16_t *w = &state->ring[I2S_RING_WORDS + state->receive_position];
+					w[0] = frame[0];
+					if (!pcm)
+						w[1] = frame[1];
+				} else {
+					state->host.data_write(state->host.opaque, address, frame[0]);
+					if (!pcm)
+						state->host.data_write(state->host.opaque, address + 1, frame[1]);
+				}
 
 				frames--;
 				state->receive_position += i2s_positions_per_frame(pcm);
@@ -507,10 +566,13 @@ void dsp_i2s_advance(dsp_device_t *device, size_t cycles) {
 			}
 		}
 	}
-	if (moved)
+	/* el71-native: a horizon is the cycles until one fixed future frame (an event or, unbatched, the next frame):
+	 * moving frames before it only shortens it, like plain time; only a horizon reached by this advance (its
+	 * frame moved: an interrupt, a ring position the DSP can see) is computed again */
+	if (moved && !dsp_i2s_batch)
 		i2s_horizon_invalidate(state);
 	else
-		i2s_horizon_advance(state, cycles);
+		i2s_horizon_advance_reached(state, cycles);
 }
 
 static size_t i2s_cycles_until_receive_interrupt(const i2s_state_t *state);
@@ -550,7 +612,7 @@ static size_t i2s_cycles_until_receive_interrupt(const i2s_state_t *state) {
 }
 
 /* WASM PORT FAST PATH (removable): for dsp_bus_get_horizon() */
-static size_t i2s_cycles_until_frame(const i2s_state_t *state, bool transmit, uint16_t configuration, uint64_t phase) {
+static __attribute__((unused)) size_t i2s_cycles_until_frame(const i2s_state_t *state, bool transmit, uint16_t configuration, uint64_t phase) {
 	uint64_t cycle_phase;
 	uint64_t frame_phase;
 
@@ -561,6 +623,52 @@ static size_t i2s_cycles_until_frame(const i2s_state_t *state, bool transmit, ui
 	return MIN(i2s_div_round_up(frame_phase - phase, cycle_phase), (uint64_t) SIZE_MAX);
 }
 
+/* el71-native: frame batching.  The bus horizon of a direction is the frame at which the DSP can observe something
+ * (TX: the fetch that reaches TXINTADDR = interrupt / PCM stop; RX: the frame that reaches RXINTADDR), not every
+ * frame: the frames in between move in one advance.  Exact for everything the DSP can see: the RWADDR / control
+ * registers flush the bus first (timed device), the interrupt is raised at its own frame; only the ring words are
+ * read (TX) / written (RX) later within the batch, i.e. a TX word the DSP rewrites after the hardware fetched it
+ * but before the next interrupt (a ring region the hardware is consuming) would differ.  EL71_DSP_I2S_BATCH=0: off. */
+int dsp_i2s_batch = 1;
+static size_t i2s_cycles_until_frames(const i2s_state_t *state, bool transmit, uint16_t configuration, uint64_t phase,
+	uint32_t frames
+) {
+	uint64_t cycle_phase;
+	uint64_t frame_phase;
+
+	if (!i2s_frame_phase_get(state, transmit, configuration, &cycle_phase, &frame_phase))
+		return SIZE_MAX;
+	uint64_t target = (uint64_t) frames * frame_phase;
+	if (phase >= target)
+		return 0;
+	return MIN(i2s_div_round_up(target - phase, cycle_phase), (uint64_t) SIZE_MAX);
+}
+
+/* frames until (a lower bound of) the next DSP-visible TX / RX event, >= 1 */
+static uint32_t i2s_frames_until_event(const i2s_state_t *state, bool transmit) {
+	if (!dsp_i2s_batch)
+		return 1;
+	if (transmit) {
+		uint32_t w = (uint32_t) ((state->registers[TEAK_I2S_TXINTADDR] - state->transmit_position) &
+			TEAK_I2S_RWADDR_RDADDR);
+		if (w == 0)
+			w = I2S_RING_WORDS;
+		uint32_t cap = i2s_transmit_fifo_capacity(state);
+		uint32_t fw = i2s_transmit_frame_words(state);
+		if (fw == 0 || w <= cap + fw)
+			return 1;
+		return (w - cap) / fw;	/* fetched after k frames: (cap - fifo) + k * fw >= w */
+	}
+	uint32_t fp = i2s_positions_per_frame(i2s_receive_pcm(state));
+	uint32_t positions = (uint32_t) ((state->registers[TEAK_I2S_RXINTADDR] - state->receive_position) &
+		TEAK_I2S_RWADDR_RDADDR);
+	if (positions == 0)
+		positions = I2S_RING_WORDS;
+	if (positions % fp != 0)
+		return 1;
+	return positions / fp;
+}
+
 size_t dsp_i2s_get_cycles_until_frame(const dsp_device_t *device) {
 	i2s_state_t *state = device->state;
 
@@ -568,12 +676,12 @@ size_t dsp_i2s_get_cycles_until_frame(const dsp_device_t *device) {
 		if (!state->horizon_valid[i]) {
 			bool transmit = i == 0;
 			bool active = transmit ? i2s_transmit_active(state) : i2s_receive_active(state);
-			state->horizon[i] = !active ? SIZE_MAX : i2s_cycles_until_frame(state, transmit,
+			state->horizon[i] = !active ? SIZE_MAX : i2s_cycles_until_frames(state, transmit,
 				state->registers[transmit ? TEAK_I2S_TXCONF : TEAK_I2S_RXCONF],
-				transmit ? state->transmit_phase : state->receive_phase);
+				transmit ? state->transmit_phase : state->receive_phase, i2s_frames_until_event(state, transmit));
 			state->horizon_valid[i] = true;
 		}
-#ifdef EL71_I2S_HORIZON_CHECK
+#if defined(EL71_I2S_HORIZON_CHECK) && 0
 	for (int i = 0; i < 2; i++) {
 		bool transmit = i == 0;
 		bool active = transmit ? i2s_transmit_active(state) : i2s_receive_active(state);

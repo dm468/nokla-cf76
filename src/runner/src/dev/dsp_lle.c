@@ -22,6 +22,7 @@
  * in LLE mode dev/dsp_audio.c is not used, so the SPSC ring keeps a single producer). */
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,7 @@
 #include "dev.h"
 #include "log.h"
 #include "decode.h"
+#include "mem.h"
 #include "pmb_mod.h"
 #include "sysregs.h"
 #include "timers.h"
@@ -53,8 +55,12 @@ extern uint64_t teak_prof_blocks;
 extern int teak_jit_mode __attribute__((weak));
 extern uint64_t teak_jit_stats[12] __attribute__((weak));
 extern uint32_t teak_jit_fb_ops[128] __attribute__((weak));
+extern void teak_kernels_report(void (*out)(const char *line)) __attribute__((weak));
+static void kernel_line(const char *l) { LOGI("dsp-lle", "%s", l); }
 
-#define LLE_MAX_BACKLOG_NS (20 * 1000000ull)
+/* how far the DSP may fall behind wall time before DSP time is dropped (EL71_DSP_BACKLOG_MS, default 20) */
+static uint64_t lle_backlog_ns = 20 * 1000000ull;
+#define LLE_MAX_BACKLOG_NS lle_backlog_ns
 #define LLE_RUN_CYCLES 16384u
 #define LLE_COMM_WAIT_NS (20 * 1000000ull)
 
@@ -86,6 +92,8 @@ static struct {
     volatile uint64_t caught_up_ns;   /* wall time up to which the DSP has run (set after a sync with no backlog) */
     uint64_t catchup_waits, run_ns, idle_ns;
     uint64_t dropped_ns, drops;     /* wall time the DSP could not keep up with (backlog > 20 ms dropped) */
+    uint64_t adrop_ns, adrops;      /* the same while an audio stream is playing and >= 1 ms each: audible gaps */
+    uint64_t report_ns, thread_cpu_ns;   /* report interval (EL71_DSP_REPORT_MS); dsp thread CPU at the last report */
 } L;
 
 /* ================================================================ audio sinks */
@@ -98,6 +106,14 @@ static struct sink {
     uint64_t last_ns;       /* wall time of the last write: a gap > 0.3 s starts a new file */
     int16_t peak;
 } snk[SRC_N];
+
+/* a drop of d ns of DSP time: audible (the speaker sink underruns) when a stream wrote in the last 100 ms */
+static void note_drop(uint64_t now, uint64_t d)
+{
+    if (d < 1000000) return;
+    for (int i = 0; i < SRC_N; i++)
+        if (snk[i].last_ns && now - snk[i].last_ns < 100000000ull) { L.adrop_ns += d; L.adrops++; return; }
+}
 
 static void wav_header(FILE *f, unsigned rate, unsigned ch, uint64_t frames)
 {
@@ -214,14 +230,16 @@ static void lle_publish(void)
 }
 
 /* one dsp_sync() of pmb887x-emu dsp.c on wall-clock time; lock held */
-static void lle_sync(void)
+static void lle_sync_at(uint64_t now);
+
+static void lle_sync_at(uint64_t now)
 {
-    uint64_t now = host_now_ns();
     uint64_t el = now > L.sync_ns ? now - L.sync_ns : 0;
     L.sync_ns = now;
     if (!L.running_clock) return;
     if (el > LLE_MAX_BACKLOG_NS) {
         L.dropped_ns += el - LLE_MAX_BACKLOG_NS; L.drops++;
+        note_drop(now, el - LLE_MAX_BACKLOG_NS);
         if (L.drops < 200 && el > LLE_MAX_BACKLOG_NS + 5000000)
             LOGI("dsp-lle", "DSP thread away %.1f ms (DSP time dropped)", el / 1e6);
         el = LLE_MAX_BACKLOG_NS;
@@ -231,12 +249,13 @@ static void lle_sync(void)
     L.rem = scaled % 1000000000ull;
     if (L.cycle_debt >= c) L.cycle_debt -= c;
     else { L.pending_cycles += c - L.cycle_debt; L.cycle_debt = 0; }
-    uint64_t cap = (uint64_t)L.clock_hz / 50;   /* 20 ms */
+    uint64_t cap = (uint64_t)L.clock_hz / 1000u * (LLE_MAX_BACKLOG_NS / 1000000u);   /* 20 ms by default */
     if (L.pending_cycles > cap) {
         uint64_t d = (L.pending_cycles - cap) * 1000ull / (L.clock_hz / 1000000u);
         if (L.drops < 200 && d > 1000000)
             LOGI("dsp-lle", "DSP behind real time: %.1f ms dropped", d / 1e6);
         L.dropped_ns += d; L.drops++;
+        note_drop(now, d);
         L.pending_cycles = cap;
     }
     L.syncs++;
@@ -298,12 +317,31 @@ static void *dsp_thread(void *arg)
         int nice_level = n ? atoi(n) : 0;
         if (nice_level != 0 && setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), nice_level) != 0)
             LOGD("dsp-lle", "setpriority(%d) failed: %s", nice_level, strerror(errno));
+        /* el71-native round 8 experiments: EL71_DSP_CPU=N pins the thread to core N, EL71_DSP_FIFO=P gives it
+         * SCHED_FIFO priority P (both off by default) */
+        const char *cpu = getenv("EL71_DSP_CPU");
+        if (cpu && *cpu) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(atoi(cpu), &set);
+            int r = sched_setaffinity((pid_t)syscall(SYS_gettid), sizeof set, &set);
+            LOGI("dsp-lle", "dsp thread pinned to cpu %d: %s", atoi(cpu), r ? strerror(errno) : "ok");
+        }
+        const char *fifo = getenv("EL71_DSP_FIFO");
+        if (fifo && atoi(fifo) > 0) {
+            struct sched_param sp = { .sched_priority = atoi(fifo) };
+            int r = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+            LOGI("dsp-lle", "dsp thread SCHED_FIFO %d: %s", atoi(fifo), r ? strerror(r) : "ok");
+        }
+        const char *rep = getenv("EL71_DSP_REPORT_MS");
+        if (rep && atoi(rep) >= 100) L.report_ns = (uint64_t)atoi(rep) * 1000000ull;
     }
+    if (!L.report_ns) L.report_ns = 5000000000ull;
     pthread_mutex_lock(&L.lock);
     for (;;) {
         while (L.want) pthread_cond_wait(&L.fair, &L.lock);   /* let thread F in (it signals fair) */
         uint64_t t0 = host_now_ns();
-        if (t0 - L.last_report_ns > 5000000000ull) {     /* liveness report from the DSP thread (F may be stuck) */
+        if (t0 - L.last_report_ns > L.report_ns) {     /* liveness report from the DSP thread (F may be stuck) */
             static uint64_t th0, pr0;
             struct timespec a, b;
             clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
@@ -312,13 +350,16 @@ static void *dsp_thread(void *arg)
             long rss_pages = 0;
             FILE *sf = fopen("/proc/self/statm", "r");
             if (sf) { long v; if (fscanf(sf, "%ld %ld", &v, &rss_pages) != 2) rss_pages = 0; fclose(sf); }
+            L.thread_cpu_ns = th;
             if (L.last_report_ns) {
-                static uint64_t drop0, drops0;
+                static uint64_t drop0, drops0, adrop0, adrops0, run0;
                 LOGI("dsp-lle", "cpu: dsp thread %.0f %%, process %.0f %% (of one core), RSS %ld kB; DSP behind: %llu drops, "
-                     "%.0f ms dropped", (th - th0) * 100.0 / (t0 - L.last_report_ns),
+                     "%.0f ms dropped; audible: %llu gaps, %.0f ms; run %.1f M", (th - th0) * 100.0 / (t0 - L.last_report_ns),
                      (pr - pr0) * 100.0 / (t0 - L.last_report_ns), rss_pages * 4,
-                     (unsigned long long)(L.drops - drops0), (L.dropped_ns - drop0) / 1e6);
-                drop0 = L.dropped_ns; drops0 = L.drops;
+                     (unsigned long long)(L.drops - drops0), (L.dropped_ns - drop0) / 1e6,
+                     (unsigned long long)(L.adrops - adrops0), (L.adrop_ns - adrop0) / 1e6, (L.cycles_run - run0) / 1e6);
+                run0 = L.cycles_run;
+                drop0 = L.dropped_ns; drops0 = L.drops; adrop0 = L.adrop_ns; adrops0 = L.adrops;
             }
             th0 = th; pr0 = pr;
             L.last_report_ns = t0;
@@ -334,8 +375,13 @@ static void *dsp_thread(void *arg)
                 dsp_runtime_debug_trace(L.rt);
             }
         }
-        lle_sync();
-        L.busy_ns += host_now_ns() - t0;
+        /* el71-native: clock_gettime is a seccomp-filtered syscall here (no 32-bit vDSO): one per loop for the
+         * sync, the busy time (statistics) sampled every 8th loop */
+        lle_sync_at(t0);
+        {
+            static unsigned btick;
+            if ((btick++ & 7) == 0) L.busy_ns += (host_now_ns() - t0) * 8;
+        }
         if (L.want) continue;
         /* how long until there is something to do */
         uint64_t sleep_ns;
@@ -473,6 +519,19 @@ uint32_t dsp_lle_read(void *o, uint32_t off, unsigned size)
     return pmod_rd_sub(v, off, size);
 }
 
+static int cmdlog_stack(int pipe, uint16_t cmd)
+{
+    static int mode = -1, only = -1;
+    if (mode < 0) {
+        const char *e = getenv("EL71_DSP_CMDLOG");
+        mode = e ? atoi(e) : 0;
+        const char *c = e ? strchr(e, ',') : NULL;
+        only = c ? atoi(c + 1) : -1;
+    }
+    (void)pipe;
+    return mode >= 2 && (only < 0 || only == (int)cmd);
+}
+
 void dsp_lle_write(void *o, uint32_t off, uint32_t val, unsigned size)
 {
     uint32_t a = off & ~3u;
@@ -487,6 +546,28 @@ void dsp_lle_write(void *o, uint32_t off, uint32_t val, unsigned size)
     case DSP_COM_SET:
         LOGD("dsp-lle", "COM_SET %04x (status %04x) shm[2..5] %04x %04x %04x %04x pc=%08x", v, L.comm_status,
              L.shm[2], L.shm[3], L.shm[4], L.shm[5], bus_cur_pc);
+        {   /* debug (EL71_DSP_CMDLOG=1): pipe commands (word at F600100A / 1042 / 107A + 6 parameters) */
+            static int cmdlog = -1;
+            if (cmdlog < 0) cmdlog = getenv("EL71_DSP_CMDLOG") != NULL;
+            static const unsigned pw[3] = { 0x0A / 2, 0x42 / 2, 0x7A / 2 };
+            for (int p = 0; cmdlog && p < 3; p++)
+                if (v & (1u << p)) {
+                    const uint16_t *w = &L.shm[pw[p]];
+                    LOGI("dsp-lle", "cmd pipe %d: %d par %04x %04x %04x %04x %04x %04x dsp pc %05x pc=%08x", p, (int16_t)w[0],
+                         w[1], w[2], w[3], w[4], w[5], w[6], dsp_runtime_get_pc(L.rt), bus_cur_pc);
+                    if (cmdlog_stack(p, w[0])) {   /* EL71_DSP_CMDLOG=2[,cmd]: code addresses on the guest stack */
+                        extern uint32_t bus_cur_sp;
+                        char st[600]; int n = 0;
+                        st[0] = 0;
+                        for (uint32_t a = bus_cur_sp, k = 0; k < 160 && n < 560; k++, a += 4) {
+                            if (!mem_readable(a, 4)) break;
+                            uint32_t v = *(volatile uint32_t *)(uintptr_t)a;
+                            if (v >= 0xA0000000u && v < 0xA2000000u) n += snprintf(st + n, sizeof st - n, " %08x", v);
+                        }
+                        LOGI("dsp-lle", "  stack (sp %08x lr %08x):%s", bus_cur_sp, bus_cur_lr, st);
+                    }
+                }
+        }
         {   /* debug (EL71_DSP_DUMP=PREFIX): DSP data RAM at the first COM_SET of every command burst */
             static uint64_t last_set_ns;
             static int ndump;
@@ -511,6 +592,8 @@ void dsp_lle_write(void *o, uint32_t off, uint32_t val, unsigned size)
                 char path[512];
                 snprintf(path, sizeof path, "%s.%02d.%04x.bin", pre, ndump++, v);
                 dsp_runtime_debug_dump_data(L.rt, path, 0xD000);
+                snprintf(path, sizeof path, "%s.%02d.%04x.prog.bin", pre, ndump - 1, v);
+                dsp_runtime_debug_dump_program(L.rt, path);
                 LOGI("dsp-lle", "dumped DSP data to %s", path);
             }
             last_set_ns = now;
@@ -571,6 +654,28 @@ int dsp_lle_start(uint16_t *shm)
     L.ms_clock_hz = 104000000u;
     L.shm = shm;
     if (getenv("EL71_DSP_PROF")) teak_prof_cycles = calloc(0x40000, 4);
+    if (getenv("EL71_DSP_BACKLOG_MS") && atoi(getenv("EL71_DSP_BACKLOG_MS")) >= 5)
+        lle_backlog_ns = (uint64_t)atoi(getenv("EL71_DSP_BACKLOG_MS")) * 1000000ull;
+    if (getenv("EL71_DSP_SLICE") && atoi(getenv("EL71_DSP_SLICE")) >= 256) {
+        extern size_t dsp_slice_cap;
+        dsp_slice_cap = (size_t)atoi(getenv("EL71_DSP_SLICE"));
+    }
+    if (getenv("EL71_DSP_BANK_LAZY")) {
+        extern int dsp_bank_lazy;
+        dsp_bank_lazy = atoi(getenv("EL71_DSP_BANK_LAZY")) != 0;
+    }
+    if (getenv("EL71_DSP_EVENTS_LAZY")) {
+        extern int dsp_events_lazy;
+        dsp_events_lazy = atoi(getenv("EL71_DSP_EVENTS_LAZY")) != 0;
+    }
+    if (getenv("EL71_DSP_I2S_BATCH")) {
+        extern int dsp_i2s_batch;
+        dsp_i2s_batch = atoi(getenv("EL71_DSP_I2S_BATCH")) != 0;
+    }
+    if (getenv("EL71_DSP_WATCH")) {
+        extern uint32_t teak_watch_addr;
+        teak_watch_addr = (uint32_t)strtoul(getenv("EL71_DSP_WATCH"), NULL, 16);
+    }
     if (getenv("EL71_DSP_TRACE")) {
         extern uint32_t *teak_trace_ring, teak_trace_watch_pc;
         teak_trace_ring = calloc(64, 4);
@@ -637,9 +742,80 @@ static void lle_fini(void)
          (unsigned long long)L.irqs[0], (unsigned long long)L.irqs[1], (unsigned long long)L.irqs[2],
          (unsigned long long)L.irqs[3], (unsigned long long)L.comm_waits, (unsigned long long)L.comm_timeouts,
          (unsigned long long)L.raised, L.comm_status, L.comm_pending);
+    LOGI("dsp-lle", "dsp thread CPU %.2f s (at the last report)", L.thread_cpu_ns / 1e9);
     LOGI("dsp-lle", "COM_STATUS reads %llu, catch-up waits %llu; host time: core %.2f s (%.1f M cycles/s), idle advance %.2f s",
          (unsigned long long)L.status_reads, (unsigned long long)L.catchup_waits, L.run_ns / 1e9,
          L.run_ns ? L.cycles_run * 1e3 / L.run_ns : 0.0, L.idle_ns / 1e9);
+    if (teak_kernels_report) teak_kernels_report(kernel_line);
+    {
+        extern uint64_t teak_interrupts_taken[4] __attribute__((weak));
+        if (teak_interrupts_taken)
+            LOGI("dsp-lle", "DSP interrupts taken: int0 %llu int1 %llu int2 %llu", (unsigned long long)teak_interrupts_taken[0],
+                 (unsigned long long)teak_interrupts_taken[1], (unsigned long long)teak_interrupts_taken[2]);
+        extern uint64_t tj_entries_c __attribute__((weak));
+        extern uint64_t tj_stop_why[6] __attribute__((weak));
+        if (&tj_entries_c) LOGI("dsp-lle", "translated code entered from C: %llu; chains stopped by request %llu, interrupt %llu, "
+                                "budget %llu, static link miss %llu, dynamic link miss %llu, other %llu",
+                                (unsigned long long)tj_entries_c, (unsigned long long)tj_stop_why[0],
+                                (unsigned long long)tj_stop_why[1], (unsigned long long)tj_stop_why[2],
+                                (unsigned long long)tj_stop_why[3], (unsigned long long)tj_stop_why[4],
+                                (unsigned long long)tj_stop_why[5]);
+        extern uint64_t tj_stop_at[7] __attribute__((weak));
+        extern uint64_t tj_link_why[3] __attribute__((weak));
+        if (&tj_stop_at != NULL && &tj_link_why != NULL)
+            LOGI("dsp-lle", "chain stop sites: request %llu, interrupt %llu, budget %llu, key change %llu, dynamic link %llu, "
+                 "static link %llu, entry guard %llu; link requests: target not chainable %llu, context slot replaced %llu",
+                 (unsigned long long)tj_stop_at[0], (unsigned long long)tj_stop_at[1], (unsigned long long)tj_stop_at[2],
+                 (unsigned long long)tj_stop_at[3], (unsigned long long)tj_stop_at[4], (unsigned long long)tj_stop_at[5],
+                 (unsigned long long)tj_stop_at[6], (unsigned long long)tj_link_why[0], (unsigned long long)tj_link_why[1]);
+        extern uint32_t tj_stop_key[64] __attribute__((weak)), tj_stop_cnt[64] __attribute__((weak));
+        if (&tj_stop_key != NULL)
+            for (int k = 0; k < 12; k++) {
+                int bi = -1;
+                for (int i = 0; i < 64; i++)
+                    if (tj_stop_cnt[i] && (bi < 0 || tj_stop_cnt[i] > tj_stop_cnt[bi]))
+                        bi = i;
+                if (bi < 0)
+                    break;
+                LOGI("dsp-lle", "chain stop at pc %04x lp %u kind %u (%s): %u", tj_stop_key[bi] & 0xFFFF, tj_stop_key[bi] >> 16 & 1,
+                     (tj_stop_key[bi] >> 20) >= 8 ? (tj_stop_key[bi] >> 20) - 8 : 9,
+                     (tj_stop_key[bi] >> 20) == 3 ? "key" : (tj_stop_key[bi] >> 20) == 4 ? "dynamic" :
+                     (tj_stop_key[bi] >> 20) >= 8 ? "no tail (pc = block)" : "static", tj_stop_cnt[bi]);
+                tj_stop_cnt[bi] = 0;
+            }
+    }
+    {   /* slow-path data accesses of translated code: by page and by pc (statistics) */
+        extern uint32_t teak_jit_slow_pg[2][256] __attribute__((weak));
+        extern uint32_t teak_jit_slow_pc[2][1024] __attribute__((weak)), teak_jit_slow_pcv[2][1024] __attribute__((weak));
+        if (&teak_jit_slow_pg != NULL)
+            for (int w = 0; w < 2; w++) {
+                char line[400]; int n = 0; uint64_t tot = 0;
+                line[0] = 0;
+                for (int i = 0; i < 256; i++) tot += teak_jit_slow_pg[w][i];
+                for (int k = 0; k < 8 && n < 300; k++) {
+                    int bi = -1;
+                    for (int i = 0; i < 256; i++)
+                        if (teak_jit_slow_pg[w][i] && (bi < 0 || teak_jit_slow_pg[w][i] > teak_jit_slow_pg[w][bi])) bi = i;
+                    if (bi < 0) break;
+                    n += snprintf(line + n, sizeof line - n, " %02x00:%u", bi, teak_jit_slow_pg[w][bi]);
+                    teak_jit_slow_pg[w][bi] = 0;
+                }
+                LOGI("dsp-lle", "jit slow %s: %llu, pages%s", w ? "writes" : "reads", (unsigned long long)tot, line);
+                n = 0; line[0] = 0;
+                for (int k = 0; k < 12 && n < 330; k++) {
+                    int bi = -1;
+                    for (int i = 0; i < 1024; i++)
+                        if (teak_jit_slow_pc[w][i] && (bi < 0 || teak_jit_slow_pc[w][i] > teak_jit_slow_pc[w][bi])) bi = i;
+                    if (bi < 0) break;
+                    n += snprintf(line + n, sizeof line - n, " %04x[%04x]:%u", teak_jit_slow_pcv[w][bi] & 0xFFFF,
+                                  teak_jit_slow_pcv[w][bi] >> 16, teak_jit_slow_pc[w][bi]);
+                    teak_jit_slow_pc[w][bi] = 0;
+                }
+                LOGI("dsp-lle", "jit slow %s by pc[last address]:%s", w ? "writes" : "reads", line);
+            }
+    }
+    LOGI("dsp-lle", "behind real time: %llu drops %.0f ms; audible (stream playing, >= 1 ms): %llu gaps %.0f ms",
+         (unsigned long long)L.drops, L.dropped_ns / 1e6, (unsigned long long)L.adrops, L.adrop_ns / 1e6);
     if (&teak_jit_mode != NULL && teak_jit_stats != NULL)
         LOGI("dsp-lle", "jit mode %d: blocks run %llu, translated %llu (fallback insns %llu), flushes %llu, bails %llu, "
              "build failures %llu, diff checks %llu, DIFF MISMATCHES %llu", teak_jit_mode,
@@ -654,6 +830,19 @@ static void lle_fini(void)
              (unsigned long long)dsp_slice_stats[0], dsp_slice_stats[0] ? (double)dsp_slice_stats[1] / dsp_slice_stats[0] : 0.0,
              (unsigned long long)dsp_slice_stats[2], (unsigned long long)dsp_slice_stats[3],
              (unsigned long long)dsp_slice_stats[4]);
+    }
+    {
+        extern uint64_t teak_jit_rc_stats[8] __attribute__((weak));
+        extern uint64_t teak_ic_invalidations __attribute__((weak));
+        if (&teak_jit_rc_stats != NULL && &teak_ic_invalidations != NULL)
+            teak_jit_rc_stats[5] = teak_ic_invalidations;
+        if (&teak_jit_rc_stats != NULL)
+            LOGI("dsp-lle", "jit register cache (static): loads forwarded %llu, dead stores %llu, write-backs %llu, "
+                 "fails %llu; unlink passes %llu, program word invalidations %llu; products forwarded %llu (used %llu)",
+                 (unsigned long long)teak_jit_rc_stats[0], (unsigned long long)teak_jit_rc_stats[1],
+                 (unsigned long long)teak_jit_rc_stats[2], (unsigned long long)teak_jit_rc_stats[3],
+                 (unsigned long long)teak_jit_rc_stats[4], (unsigned long long)teak_jit_rc_stats[5],
+                 (unsigned long long)teak_jit_rc_stats[6], (unsigned long long)teak_jit_rc_stats[7]);
     }
     if (teak_jit_stats != NULL)
         LOGI("dsp-lle", "jit cache: stale drops %llu, hash conflicts %llu; blocks run inside bkrep %llu, rep %llu",
@@ -673,6 +862,18 @@ static void lle_fini(void)
                 teak_jit_interp_hist[bi] = 0;
             }
         }
+    }
+    {
+        extern uint32_t teak_jit_fb_regs[2][64] __attribute__((weak));
+        if (&teak_jit_fb_regs != NULL)
+            for (int t = 0; t < 2; t++)
+                for (int k = 0; k < 6; k++) {
+                    uint32_t best = 0; int bi = 0;
+                    for (int i = 0; i < 64; i++) if (teak_jit_fb_regs[t][i] > best) { best = teak_jit_fb_regs[t][i]; bi = i; }
+                    if (!best) break;
+                    LOGI("dsp-lle", "jit fallback %s register %d: %u", t ? "alb" : "mov #imm,", bi, best);
+                    teak_jit_fb_regs[t][bi] = 0;
+                }
     }
     if (teak_jit_fb_ops != NULL)
         for (int k = 0; k < 12; k++) {

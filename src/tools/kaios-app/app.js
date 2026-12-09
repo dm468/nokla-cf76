@@ -1,7 +1,8 @@
 // EL71 launcher: "Запустить EL71" = start(), "Режим прошивки" = startFlash(), "Карта памяти" = settings of the EL71
 // memory card 4:\ (card(args) -> el71.sh card ...: image file + size + on/off, folder browser over /data/local/el71n,
 // the Nokia's internal storage and a mounted microSD), "Кабель: авто/выкл" = the EL71 data cable (card('cable auto|off'),
-// flag NO_CABLE: авто = plugged only while a PC program is connected to it, выкл = never; a plugged cable locks the vibra).  All calls go to the api-daemon remote service "El71" (root,
+// flag NO_CABLE: авто = plugged only while a PC program is connected to it, выкл = never; a plugged cable locks the vibra),
+// "DSP: замена/настоящий" (card('dsp on|off'), flag DSP_LLE) and "Доп. ОЗУ: вкл/выкл" (card('mem on|off'), flag NO_EXTHEAP).  All calls go to the api-daemon remote service "El71" (root,
 // /data/local/service/api-daemon/remote/El71, installed by tools/el71-phone.sh install) — the way OStore calls
 // Sideload.  KaiOS stops while EL71 runs; exit = switch EL71 off (hold the red key), KaiOS comes back by itself.
 var msg = document.getElementById('msg');
@@ -79,14 +80,16 @@ function render() {
 function go(s) { scr = s; if (scr.sel >= scr.items.length) scr.sel = 0; render(); }
 
 // ---- main
-var mainSel = 0, cardLine = '', cableMode = '';   // sound always on, microphone on (no switches: user 2026-12-07)
+var mainSel = 0, cardLine = '', cableMode = '', dspMode = '', memMode = '';   // sound always on, microphone on (no switches: user 2026-12-07)
 function mainScreen() {
   var c = kv(cardLine);
   var ct = 'Карта памяти' + (c.on === '1' ? ': ' + (c.exists === '1' ? c.size_mb : c.mb) + ' МБ' : c.on === '0' ? ': выкл' : '');
   go({
     sel: mainSel, sk: ['', 'ВЫБОР', 'Выход'],
     items: [{ t: 'Запустить EL71', k: 'run' }, { t: 'Режим прошивки', k: 'flash' }, { t: ct, k: 'card' },
-            { t: 'Кабель: ' + (cableMode === 'off' ? 'выкл' : 'авто'), k: 'cable' }],
+            { t: 'Кабель: ' + (cableMode === 'off' ? 'выкл' : 'авто'), k: 'cable' },
+            { t: 'DSP: ' + (dspMode === 'on' ? 'настоящий' : 'замена'), k: 'dsp' },
+            { t: 'Доп. ОЗУ: ' + (memMode === 'off' ? 'выкл' : 'вкл'), k: 'mem' }],
     onSel: function (it) {
       mainSel = scr.sel;
       if (busy) return;
@@ -96,18 +99,24 @@ function mainScreen() {
       else if (it.k === 'cable') show('Дата-кабель EL71 (связь с ПК: OBEX, AT).\nавто — EL71 видит кабель только пока ' +
         'к нему подключена программа на ПК; выкл — никогда.\nПока кабель «вставлен», EL71 не вибрирует.\nOK — переключить ' +
         '(действует со следующего запуска EL71).');
+      else if (it.k === 'dsp') show('Звук EL71.\nзамена — свой синтезатор MIDI и генератор тонов, почти не грузит процессор.\n' +
+        'настоящий — эмуляция DSP EL71: родной звук MIDI, но ~75 % одного ядра.\nOK — переключить ' +
+        '(действует со следующего запуска EL71).');
+      else if (it.k === 'mem') show('Дополнительная оперативная память для эльфов (+87 МБ) и Java (+16 МБ).\nвыкл — только родные 16 МБ ОЗУ EL71.\n' +
+        'OK — переключить (действует со следующего запуска EL71).');
       else show('Карта памяти EL71 (диск 4:\\) — файл-образ в памяти Nokia или на её карте microSD.\nOK — настройки.');
     },
     onKey: function (key, it) {
       if (key === 'Enter') {
         if (it.k === 'card') cardScreen();
-        else if (it.k === 'cable') {
+        else if (it.k === 'cable' || it.k === 'dsp' || it.k === 'mem') {
           if (busy) return;
           busy = true;
-          card('cable ' + (cableMode === 'off' ? 'auto' : 'off')).then(function (out) {
+          var arg = it.k === 'cable' ? (cableMode === 'off' ? 'auto' : 'off') :
+                    it.k === 'dsp' ? (dspMode === 'on' ? 'off' : 'on') : (memMode === 'off' ? 'on' : 'off');
+          card(it.k + ' ' + arg).then(function (out) {
             busy = false;
-            var m = /cable (auto|off)/.exec(out || '');
-            if (m) cableMode = m[1];
+            parseModes(out);
             mainScreen();
           }, function (e) { busy = false; fail(e); });
         }
@@ -127,7 +136,17 @@ function cardNote() {
 function refreshCard() {
   return card('get').then(function (out) { cardLine = getLine(out, 'on='); }, function () { cardLine = ''; })
     .then(function () { return card('cable'); })
-    .then(function (out) { var m = /cable (auto|off)/.exec(out || ''); cableMode = m ? m[1] : ''; }, function () {});
+    .then(parseModes, function () {})
+    .then(function () { return card('dsp'); })
+    .then(parseModes, function () {})
+    .then(function () { return card('mem'); })
+    .then(parseModes, function () {});
+}
+function parseModes(out) {
+  var m;
+  if ((m = /cable (auto|off)/.exec(out || ''))) cableMode = m[1];
+  if ((m = /dsp (on|off)/.exec(out || ''))) dspMode = m[1];
+  if ((m = /mem (on|off)/.exec(out || ''))) memMode = m[1];
 }
 var startConfirmed = false;
 function start(flash) {

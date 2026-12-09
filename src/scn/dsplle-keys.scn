@@ -1,0 +1,26 @@
+# dsp-lle, user state (user.work): key tones on the idle screen (digits open the dialer, each press a tone), then
+# red key back to idle; WAV via --dsp-wav, no speaker (round 8)
+wait 90
+shot idle
+key 1
+wait 1
+key 2
+wait 1
+key 3
+wait 1
+key 5
+wait 1
+key 0
+wait 1
+shot dial
+key red
+wait 2
+key red
+wait 2
+key down
+wait 1
+key up
+wait 1
+shot back
+wait 3
+quit
