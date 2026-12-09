@@ -51,7 +51,7 @@ install)
     $A shell "command -v appscmd >/dev/null && [ -d $SVC ]" ||
         { echo "install.sh: appscmd or $SVC missing (KaiOS 3.1 jailbreak needed, see README.md)" >&2; exit 1; }
     if $A shell "pgrep -f [e]l71n/el71run >/dev/null"; then echo "install.sh: EL71 is running, stop it first" >&2; exit 1; fi
-    for f in el71run el71-native.bin el71-native.bin.esn patches.bin hle.tsv el71.sh runh.sh wd.sh snd.sh camgrab \
+    for f in el71run el71-native.bin el71-native.bin.esn patches.bin hle.tsv el71.sh runh.sh wd.sh snd.sh voice.sh camgrab \
              TimGM6mb.sf2 el71-svc-daemon el71-app.zip user.work; do
         [ -f "$PH/$f" ] || { echo "install.sh: $PH/$f missing" >&2; exit 1; }
     done
@@ -62,7 +62,7 @@ install)
     push_if_changed "$PH/el71run" $P/el71run &&
     push_if_changed "$PH/hle.tsv" $P/hle.tsv &&
     push_if_changed "$PH/TimGM6mb.sf2" $P/TimGM6mb.sf2 || exit 1
-    for f in el71.sh runh.sh wd.sh snd.sh camgrab; do $A push "$PH/$f" $P/$f >/dev/null || exit 1; done
+    for f in el71.sh runh.sh wd.sh snd.sh voice.sh camgrab; do $A push "$PH/$f" $P/$f >/dev/null || exit 1; done
     # EL71's flash working copy (settings, files): only if none yet, or FORCE_FLASH=1
     if [ "${FORCE_FLASH:-0}" = 1 ] || ! $A shell "[ -f $P/user.work ]"; then
         $A shell "[ -f $P/user.work ] && mv -f $P/user.work $P/user.work.bak && mv -f $P/user.work.meta $P/user.work.meta.bak 2>/dev/null; rm -f $P/user.work.flashlog $P/user.work.usersites $P/user.work.efa"
