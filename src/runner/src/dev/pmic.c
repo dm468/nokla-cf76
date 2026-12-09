@@ -100,6 +100,7 @@ static void pmic_reset(void)
 {
     memcpy(p.regs, regs_D1094ED, sizeof p.regs);
     p.regs[REG_OFF_REASON] = OFF_REASON_REGISTER;
+    if (getenv("EL71_PMIC_REG05")) p.regs[REG_OFF_REASON] = (uint8_t)strtoul(getenv("EL71_PMIC_REG05"), NULL, 0);   /* test knob */
     p.reg_id = 0;
     p.wcycle = 0;
 }

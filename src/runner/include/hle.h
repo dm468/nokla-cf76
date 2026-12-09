@@ -21,7 +21,8 @@
  * Calling an unbound slot logs the slot/name/lr and stops the guest.
  *
  * Slots 496..511 are reserved for the runner (511 = return-to-host used by hle_call_guest;
- * 498 = hle_periph.c: return from a dma_start (A0547824) guest callback; 502 = fsimport.c;
+ * 498 = hle_periph.c: return from a dma_start (A0547824) guest callback; 502 = fsimport.c; 496 = dev/simdd.c (SIM
+ * driver callback return);
  * 499..501 = dev/flash.c: HLE of the RAM flash driver loops (patched in RAM at run time, see flash.c);
  * 508..510 = nucleus.c: system context, protect retry, HISR return — see nucleus.h;
  * 503..507 = irqdeliver.c (M1-T5): NU_Sleep probe return, async IRQ entry, type-2/type-1 handler return, tick hook

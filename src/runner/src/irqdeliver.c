@@ -300,6 +300,7 @@ bool irq_take(cpu_regs_t *r, bool async)
         return false;
     }
     int n = vic_take();
+    if (n >= 0) { extern void tpu_irq_entry(int n); tpu_irq_entry(n); }
     if (n < 0) return false;
     if (nrec == (int)ARRAY_SIZE(recs)) { irq_fatal(r, "IRQ nesting deeper than %d", nrec); return false; }
     unsigned type = rd8(IRQ_TYPE_TAB + n);

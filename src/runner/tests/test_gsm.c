@@ -1,0 +1,232 @@
+/* tests/test_gsm.c — virtual SIM card (src/gsm/simcard.c, port of gsmnet/vsim host test) and the QMI message
+ * parsers of the modem bridge (src/gsm/modem.c), fed with responses captured from the Nokia 2780 modem
+ * (2026-12-09, identities replaced). */
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "test.h"
+#include "simcard.h"
+#include "modem.h"
+#include "../src/gsm/gsm-test-algorithm.h"
+
+static uint16_t cmd(uint8_t ins, uint8_t p1, uint8_t p2, uint8_t p3, const uint8_t *in, uint8_t *out, unsigned *n)
+{
+    uint8_t h[5] = { 0xA0, ins, p1, p2, p3 };
+    unsigned dummy;
+    return simcard_apdu(h, in, out, n ? n : &dummy);
+}
+static uint16_t sel(uint16_t id)
+{
+    uint8_t d[2] = { (uint8_t)(id >> 8), (uint8_t)id };
+    return cmd(0xA4, 0, 0, 2, d, NULL, NULL);
+}
+
+TEST(gsm_simcard)
+{
+    uint8_t atr[33], buf[256];
+    unsigned n;
+    char path[] = "/tmp/el71-simtest-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    close(fd);
+    unlink(path);
+    char spec[200];
+    snprintf(spec, sizeof spec, "imsi=001019876543210,iccid=8999000000000000001,msisdn=+380001112233,spn=Test,file=%s", path);
+    CHECK_EQ(simcard_configure(spec), 0);
+    CHECK(simcard_present());
+    n = simcard_reset(atr, sizeof atr);
+    CHECK(n == 3 && atr[0] == 0x3B && atr[1] == 0x10 && atr[2] == 0x95);
+
+    /* EL71 power-on sequence (pmb887x-emu trace, gsmnet vsim test) */
+    CHECK_EQ(sel(0x3F00), 0x9F17);
+    uint16_t sw = cmd(0xF2, 0, 0, 0x17, NULL, buf, &n);
+    CHECK(sw == 0x9000 && n == 0x17 && buf[4] == 0x3F && buf[5] == 0x00);
+    CHECK_EQ(sel(0x2FE2), 0x9F0F);
+    CHECK_EQ(cmd(0xB0, 0, 0, 10, NULL, buf, &n), 0x9000);
+    CHECK(buf[0] == 0x98 && buf[1] == 0x99 && buf[9] == 0xF1);          /* 89 99 00 .. 1 swapped + F pad */
+    CHECK_EQ(sel(0x6FB7), 0x9404);
+
+    CHECK_EQ(sel(0x7F20) & 0xFF00, 0x9F00);
+    CHECK_EQ(sel(0x6F07), 0x9F0F);
+    sw = cmd(0xB0, 0, 0, 9, NULL, buf, &n);
+    static const uint8_t imsi[9] = { 0x08, 0x09, 0x10, 0x10, 0x89, 0x67, 0x45, 0x23, 0x01 };
+    CHECK(sw == 0x9000 && n == 9 && !memcmp(buf, imsi, 9));
+    char digits[16];
+    modem_imsi_from_ef(buf, 9, digits);
+    CHECK(!strcmp(digits, "001019876543210"));
+    char m[32];
+    CHECK(!strcmp(simcard_mask(digits, m, sizeof m), "00101xxxxxx3210"));
+
+    CHECK_EQ(sel(0x6FAD), 0x9F0F);
+    sw = cmd(0xB0, 0, 0, 4, NULL, buf, &n);
+    CHECK(sw == 0x9000 && buf[3] == 2);
+    CHECK_EQ(sel(0x6F46), 0x9F0F);                                   /* EF SPN */
+    sw = cmd(0xB0, 0, 0, 17, NULL, buf, &n);
+    CHECK(sw == 0x9000 && buf[0] == 0 && !memcmp(buf + 1, "Test", 4) && buf[5] == 0xFF);
+
+    uint8_t rnd[16], sres[4], kc[8], ki[16];
+    for (int i = 0; i < 16; i++) { rnd[i] = (uint8_t)(0x11 * i); ki[i] = (uint8_t)i; }
+    CHECK_EQ(cmd(0x88, 0, 0, 16, rnd, NULL, NULL), 0x9F0C);
+    sw = cmd(0xC0, 0, 0, 12, NULL, buf, &n);
+    gsm_test_algorithm_run(ki, rnd, sres, kc);
+    CHECK(sw == 0x9000 && n == 12 && !memcmp(buf, sres, 4) && !memcmp(buf + 4, kc, 8));
+
+    /* LOCI written by a location update, read back */
+    sel(0x6F7E);
+    uint8_t loci[11] = { 1, 2, 3, 4, 0x52, 0xF5, 0x30, 0x00, 0x01, 0xFF, 0x00 };
+    CHECK_EQ(cmd(0xD6, 0, 0, 11, loci, NULL, NULL), 0x9000);
+    CHECK_EQ(cmd(0xB0, 0, 0, 11, NULL, buf, &n), 0x9000);
+    CHECK(!memcmp(buf, loci, 11));
+
+    /* MSISDN record: +380001112233 -> len 7, TON 91, BCD */
+    sel(0x7F10);
+    CHECK_EQ(sel(0x6F40), 0x9F0F);
+    sw = cmd(0xB2, 1, 4, 28, NULL, buf, &n);
+    CHECK(sw == 0x9000 && buf[14] == 7 && buf[15] == 0x91 && buf[16] == 0x83 && buf[17] == 0x00);
+
+    /* SMS: 20 records, free at start, write/read record 3 */
+    sel(0x6F3C);
+    CHECK_EQ(cmd(0xB2, 1, 4, 176, NULL, buf, &n), 0x9000);
+    CHECK_EQ(buf[0], 0x00);
+    memset(buf, 0xAB, 176); buf[0] = 1;
+    CHECK_EQ(cmd(0xDC, 3, 4, 176, buf, NULL, NULL), 0x9000);
+    uint8_t rec[176];
+    CHECK_EQ(cmd(0xB2, 3, 4, 176, NULL, rec, &n), 0x9000);
+    CHECK(n == 176 && rec[0] == 1 && rec[175] == 0xAB);
+    CHECK_EQ(cmd(0xB2, 21, 4, 176, NULL, rec, &n), 0x9402);
+
+    /* ADN import */
+    CHECK_EQ(simcard_set_adn(2, "Mama", "+380501234567"), 0);
+    sel(0x6F3A);
+    CHECK_EQ(cmd(0xB2, 2, 4, 28, NULL, buf, &n), 0x9000);
+    CHECK(!memcmp(buf, "Mama", 4) && buf[4] == 0xFF && buf[14] == 7 && buf[15] == 0x91 && buf[16] == 0x83);
+
+    CHECK_EQ(cmd(0x10, 0, 0, 0x11, buf, NULL, NULL), 0x9000);
+    uint8_t h[5] = { 0xA1, 0xA4, 0, 0, 2 };
+    CHECK_EQ(simcard_apdu(h, buf, NULL, &n), 0x6E00);
+
+    /* persistence: a new card from the same file keeps SMS + LOCI, identity comes from the spec */
+    simcard_save();
+    CHECK_EQ(simcard_configure(spec), 0);
+    simcard_reset(atr, sizeof atr);
+    sel(0x7F10); sel(0x6F3C);
+    CHECK_EQ(cmd(0xB2, 3, 4, 176, NULL, rec, &n), 0x9000);
+    CHECK(rec[0] == 1 && rec[175] == 0xAB);
+    sel(0x7F20); sel(0x6F7E);
+    CHECK_EQ(cmd(0xB0, 0, 0, 11, NULL, buf, &n), 0x9000);
+    CHECK(!memcmp(buf, loci, 11));
+    unlink(path);
+
+    /* PIN on: IMSI needs CHV1 */
+    CHECK_EQ(simcard_configure("pin=4321"), 0);
+    simcard_reset(atr, sizeof atr);
+    sel(0x7F20); sel(0x6F07);
+    CHECK_EQ(cmd(0xB0, 0, 0, 9, NULL, buf, &n), 0x9804);
+    uint8_t pin[8] = { '4', '3', '2', '1', 0xFF, 0xFF, 0xFF, 0xFF };
+    CHECK_EQ(cmd(0x20, 0, 1, 8, pin, NULL, NULL), 0x9000);
+    CHECK_EQ(cmd(0xB0, 0, 0, 9, NULL, buf, &n), 0x9000);
+
+    CHECK_EQ(simcard_configure("bogus=1"), -1);
+    CHECK_EQ(simcard_configure("off"), 0);
+    CHECK(!simcard_present());
+    CHECK_EQ(simcard_reset(atr, sizeof atr), 0);
+}
+
+TEST(gsm_qmi_parse)
+{
+    modem_status_t s;
+    memset(&s, 0, sizeof s);
+    /* NAS GET_SERVING_SYSTEM, Nokia 2780 2026-12-09 (searching, GSM, 255-03) */
+    static const uint8_t ss[] = {
+        0x02, 4, 0, 0, 0, 0, 0,
+        0x01, 6, 0, 0x02, 0x02, 0x02, 0x02, 0x01, 0x04,
+        0x10, 1, 0, 0x00,
+        0x11, 1, 0, 0x00,
+        0x12, 5, 0, 0xff, 0x00, 0x03, 0x00, 0x00,
+        0x15, 3, 0, 0x01, 0x04, 0x00,
+    };
+    CHECK_EQ(qmi_result(ss, sizeof ss), 0);
+    qmi_parse_serving_system(ss, sizeof ss, &s);
+    CHECK_EQ(s.reg, MODEM_REG_SEARCHING);
+    CHECK_EQ(s.rat, 4);
+    CHECK_EQ(s.mcc, 255);
+    CHECK_EQ(s.mnc, 3);
+    CHECK_EQ(s.mnc_len, 2);
+    static const uint8_t ss_home[] = { 0x02, 4, 0, 0, 0, 0, 0, 0x01, 6, 0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x04 };
+    qmi_parse_serving_system(ss_home, sizeof ss_home, &s);
+    CHECK_EQ(s.reg, MODEM_REG_HOME);
+
+    /* NAS GET_PLMN_NAME 255-03 */
+    static const uint8_t pn[] = {
+        0x02, 4, 0, 0, 0, 0, 0,
+        0x10, 32, 0, 0x00, 0x06, 'Y', 'e', 'z', 'z', 'z', '!', 0x00, 0x00, 0x00, 0x05, 'U', 'A', '-', 'K', 'S',
+        0x00, 0x00, 0x00, 0x0b, 'U', 'A', '-', 'K', 'Y', 'I', 'V', 'S', 'T', 'A', 'R',
+    };
+    qmi_parse_plmn_name(pn, sizeof pn, &s);
+    CHECK(!strcmp(s.spn, "Yezzz!"));
+    CHECK(!strcmp(s.short_name, "UA-KS"));
+    CHECK(!strcmp(s.long_name, "UA-KYIVSTAR"));
+
+    /* UIM GET_CARD_STATUS: USIM, PIN1 enabled not verified, 3 tries (AID bytes replaced) */
+    static const uint8_t cs[] = {
+        0x02, 4, 0, 0, 0, 0, 0,
+        0x10, 41, 0, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x02, 0x02, 0x00, 0x0b, 0x00, 0x00, 0x0c, 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02, 0xff, 0xff, 0xff, 0xff, 0x89,
+        0x00, 0x01, 0x03, 0x0a, 0x01, 0x03, 0x0a,
+    };
+    qmi_parse_card_status(cs, sizeof cs, &s);
+    CHECK_EQ(s.sim, MODEM_SIM_PIN);
+    CHECK_EQ(s.pin_retries, 3);
+    uint8_t cs2[sizeof cs];
+    memcpy(cs2, cs, sizeof cs);
+    cs2[26] = 0x07;                               /* app state ready */
+    qmi_parse_card_status(cs2, sizeof cs2, &s);
+    CHECK_EQ(s.sim, MODEM_SIM_READY);
+
+    /* VOICE ALL_CALL_STATUS_IND: one incoming call with a number */
+    static const uint8_t ind[] = {
+        0x01, 8, 0, 1, 0x01, MC_INCOMING, 0x00, 0x02, 0x03, 0x00, 0x00,
+        0x10, 17, 0, 1, 0x01, 0x00, 13, '+', '3', '8', '0', '0', '0', '1', '1', '1', '2', '2', '3', '3',
+    };
+    modem_call_t c[4];
+    CHECK_EQ(qmi_parse_calls(ind, sizeof ind, 0x01, 0x10, c, 4), 1);
+    CHECK_EQ(c[0].id, 1);
+    CHECK_EQ(c[0].state, MC_INCOMING);
+    CHECK_EQ(c[0].dir, 2);
+    CHECK(!strcmp(c[0].number, "+380001112233"));
+
+    /* WMS transfer-route MT message */
+    static const uint8_t mt[] = { 0x11, 12, 0, 0x00, 0x78, 0x56, 0x34, 0x12, 0x06, 0x04, 0x00, 0x00, 0x04, 0x81, 0x00 };
+    uint32_t tid; uint8_t ack, pdu[255]; unsigned pl;
+    CHECK_EQ(qmi_parse_mt_sms(mt, sizeof mt, &tid, &ack, pdu, &pl), 0);
+    CHECK_EQ(tid, 0x12345678);
+    CHECK_EQ(ack, 1);
+    CHECK_EQ(pl, 4);
+
+    /* malformed TLV length does not run past the buffer */
+    static const uint8_t bad[] = { 0x02, 40, 0, 0, 0 };
+    CHECK_EQ(qmi_result(bad, sizeof bad), -1);
+    CHECK_EQ(modem_bars(-65), 5);
+    CHECK_EQ(modem_bars(-100), 2);
+    CHECK_EQ(modem_bars(0), 0);
+    uint8_t t[8];
+    CHECK_EQ(qmi_put_tlv(t, 0x01, "\x05", 1), 4);
+    CHECK(t[0] == 1 && t[1] == 1 && t[2] == 0 && t[3] == 5);
+}
+
+TEST(gsm_sms_tpdu_shape)
+{
+    /* synthetic SMS-DELIVER, UCS2 "Привет" (6 chars) from an 11-digit international number */
+    static const uint8_t d[] = { 0x04, 11, 0x91, 0x21, 0x43, 0x65, 0x87, 0x09, 0xF1, 0x00, 0x08,
+        0x62, 0x21, 0x90, 0x12, 0x00, 0x00, 0x00, 12,
+        0x04, 0x1F, 0x04, 0x40, 0x04, 0x38, 0x04, 0x32, 0x04, 0x35, 0x04, 0x42 };
+    CHECK_EQ(sms_tpdu_is_deliver(d, sizeof d), 1);
+    CHECK_EQ(sms_tpdu_is_deliver(d, sizeof d - 1), 0);
+    uint8_t w[64] = { 0x05, 0x91, 0x21, 0x43, 0x65, 0xF7 };      /* SMSC + the same DELIVER */
+    memcpy(w + 6, d, sizeof d);
+    CHECK_EQ(sms_tpdu_is_deliver(w, 6 + sizeof d), 0);
+    CHECK_EQ(sms_tpdu_is_deliver(w + 6, sizeof d), 1);
+    /* GSM 7-bit "hi" */
+    static const uint8_t g[] = { 0x04, 4, 0x81, 0x21, 0x43, 0x00, 0x00, 0x62, 0x21, 0x90, 0x12, 0x00, 0x00, 0x00, 2, 0xE8, 0x34 };
+    CHECK_EQ(sms_tpdu_is_deliver(g, sizeof g), 1);
+}

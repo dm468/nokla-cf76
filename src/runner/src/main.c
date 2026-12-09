@@ -34,6 +34,9 @@
 #include "sublcd.h"
 #include "flashview.h"
 #include "mmc.h"
+#include "simcard.h"
+#include "modem.h"
+#include "vdsp.h"
 
 static void usage(void)
 {
@@ -64,6 +67,9 @@ static void usage(void)
             "  --dsp-wav PREFIX  --dsp=lle: write the DSP audio outputs to PREFIX.<i2s2|afe_eppa|..>.<n>.wav\n"
             "  --import H=0:\\D[,exit] copy host dir/file H into the EL71 FS as 0:\\D through the firmware (repeatable;\n"
             "                    ',exit': quit when done; see src/fsimport.c)\n"
+            "  --sim SPEC        virtual SIM card: off (default) | on | imsi=..,iccid=..,msisdn=..,spn=..,pin=..,file=PATH (simcard.h)\n"
+            "  --modem SPEC      Nokia modem bridge (QMI): off (default) | on[,log] (modem.h; read-only status/events)\n"
+            "  --cell SPEC       virtual GSM cell at the DSP stub: off (default) | on[,plmn=MCCMNC,lac=,ci=,name=] (vdsp.h)\n"
             "  --log FILE        log file (default stderr)\n"
             "  --sexit=warn      continue after SExit (udf) instead of stopping\n"
             "  --seccomp         trap svc executed outside the runner (phone)\n"
@@ -116,10 +122,11 @@ int main(int argc, char **argv)
         { "import", 1, 0, 0x1301 },
         { "bootmode", 2, 0, 0x1501 },
         { "mmc", 1, 0, 0x1601 }, { "mmc-format", 1, 0, 0x1602 },
+        { "sim", 1, 0, 0x1801 }, { "modem", 1, 0, 0x1802 }, { "cell", 1, 0, 0x1803 },
         { 0, 0, 0, 0 },
     };
     int verbose = 0, list = 0, c, prof_hz = 0, prof_start_s = 0;
-    const char *sites_path = NULL, *mmc_fmt = NULL;
+    const char *sites_path = NULL, *mmc_fmt = NULL, *sim_opt = NULL;
     while ((c = getopt_long(argc, argv, "v", lo, NULL)) != -1) {
         switch (c) {
         case 'i': g_opts.image = optarg; break;
@@ -163,12 +170,16 @@ int main(int argc, char **argv)
         case 0x1501: bootmode_opt = optarg ? optarg : ""; break;
         case 0x1601: mmc_opt_path = optarg; break;
         case 0x1602: mmc_fmt = optarg; break;
+        case 0x1801: sim_opt = optarg; break;
+        case 0x1802: modem_opt = optarg; break;
+        case 0x1803: cell_opt = optarg; break;
         default: usage();
         }
     }
     g_opts.ptimer = 1;
     log_level = LOG_INFO + verbose;
     log_init(g_opts.log_path);
+    if (simcard_configure(sim_opt) < 0) usage();
     if (mmc_fmt) {                                   /* card image tool mode: no firmware */
         if (!mmc_opt_path) usage();
         int rc = mmc_format(mmc_opt_path, (unsigned)atoi(mmc_fmt), strstr(mmc_fmt, "force") != NULL);

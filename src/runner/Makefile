@@ -15,7 +15,7 @@ QEMU    ?= qemu-arm
 LIMIT   := systemd-run --user --scope -q -p MemoryMax=1500M
 TIMEOUT ?= 60
 
-SRC      := $(wildcard src/*.c src/*.S src/dev/*.c src/dev/*.S src/dsplle/*.c src/dsplle/*.S)
+SRC      := $(wildcard src/*.c src/*.S src/dev/*.c src/dev/*.S src/dsplle/*.c src/dsplle/*.S src/gsm/*.c)
 OBJ      := $(patsubst src/%,build/%.o,$(SRC))
 CORE_OBJ := $(filter-out build/main.c.o,$(OBJ))
 TSRC     := $(wildcard tests/*.c tests/*.S)
@@ -36,6 +36,8 @@ build/%.c.o: src/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # --dsp=lle Teak interpreter: Thumb-2 + O3 is ~20 % faster on the A53 (bench, 2026-12-07)
+# GSM side (SIM card core from qemu pmb887x-emu hw/smartcard, via gsmnet/vsim; modem bridge): qemu-style headers
+build/gsm/%.c.o: CFLAGS += -Isrc/gsm/compat -Isrc/gsm
 build/dsplle/teak_interp.c.o: CFLAGS += -O3 -mthumb -fno-stack-protector
 # DSP peripherals (--dsp=lle): hardware udiv (ARMv7VE: Cortex-A53 / qemu-arm) for the I2S/AFE clock arithmetic
 build/dsplle/p_i2s.c.o build/dsplle/p_afe.c.o build/dsplle/peripheral.c.o build/dsplle/runtime.c.o: CFLAGS += -march=armv7ve -O3

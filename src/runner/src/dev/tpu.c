@@ -16,6 +16,7 @@
  * Thread F only. */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "dev.h"
 #include "irq.h"
 #include "log.h"
@@ -81,11 +82,28 @@ static void tpu_alias_sync(void)
 static uint64_t ticks_to_ps(uint64_t ticks) { return tpu.freq ? ticks * 1000000000000ull / tpu.freq : 0; }
 
 static uint64_t last_raise[2];
+/* COUNTER while an INT1 is being served (GSM L1, 2026-12-09): the INT1 handler A0984E2E SExits unless the counter reads
+ * between INT1 and INT1 + 900 ticks, and >= 2000 after its slot work (it runs the L1's next-frame actions there) */
+static int last_int;
+static uint32_t int1_reads;
+/* The L1 reads COUNTER mostly from the alias page (no trap), so the value is fixed between syncs.  After an INT1
+ * (until the next INT0) it is INT1 + 150: the INT1 handler A0984E2E wants INT1 <= c <= INT1 + 900 on entry and
+ * c >= 2000 after its slot work, the frame code A0984836 (SExit 3) wants the position seen there >= INT1 + 100.
+ * Otherwise the "small number" of tpu_qbit() (INT0 frame handler guard: <= 0x876). */
+static uint32_t tpu_counter_now(void)
+{
+    /* an INT0 already requested means the frame handler (A0984836: counter + 100 <= next INT1, SExit 3) runs next */
+    if (last_int == 1 && tpu.intr[1] + 150 < tpu.overflow) return tpu.intr[1] + 150;
+    return tpu_qbit();
+}
 
+static uint32_t tpu_counter_now(void);
 static void raise_int(int i)
 {
     if (tpu.src[i].value & MOD_SRC_SRR) return;
     if (!tpu.backlog[i]) return;
+    /* (INT0/INT1 alternation and slot-state gating were tried for the TCH "slot set twice" SExit and removed: they
+     * broke the idle L1 on the phone; the L1 slot setter itself is now tolerant, hle.tsv slot 286 l1_slot_set) */
     uint64_t now = host_now_ns();
     if (last_raise[i] && now - last_raise[i] < TPU_CATCHUP_NS) {   /* too close to the previous tick */
         if (!htimer_active(tpu.t_catchup[i])) htimer_mod(tpu.t_catchup[i], last_raise[i] + TPU_CATCHUP_NS);
@@ -93,6 +111,7 @@ static void raise_int(int i)
     }
     last_raise[i] = now;
     tpu.backlog[i]--;
+    if (getenv("EL71_TPU_TRACE")) LOGI("tpu", "raise INT%d (backlog %u)", i, tpu.backlog[i]);
     pmod_src_update(&tpu.src[i], 0, MOD_SRC_SETR);
 }
 
@@ -124,7 +143,11 @@ static void tpu_update(bool force)
     bool en = pmod_clc_enabled(&tpu.clc) && f && (tpu.param & TPU_PARAM_TINI) && tpu.overflow >= 2;
     uint64_t frame_ps = 0;
     if (en) { tpu.freq = f; frame_ps = ticks_to_ps((uint64_t)tpu.overflow + 1); }
-    if (!force && en == tpu.enabled && f == tpu.freq && frame_ps == tpu.frame_ns_x1000) return;
+    static uint32_t armed_intr[2];
+    if (!force && en == tpu.enabled && f == tpu.freq && frame_ps == tpu.frame_ns_x1000 && armed_intr[0] == tpu.intr[0] &&
+        armed_intr[1] == tpu.intr[1]) return;
+    armed_intr[0] = tpu.intr[0];
+    armed_intr[1] = tpu.intr[1];
     bool was = tpu.enabled;
     tpu.enabled = en;
     tpu.freq = f;
@@ -153,7 +176,9 @@ static uint32_t tpu_read(void *o, uint32_t off, unsigned size)
     case TPU_INT1: v = tpu.intr[1]; break;
     case TPU_PARAM: v = tpu.param; break;
     case TPU_GSMCLK1: case TPU_GSMCLK2: case TPU_GSMCLK3: v = tpu.gsmclk[(a - TPU_GSMCLK1) / 4]; break;
-    case TPU_COUNTER: v = tpu_qbit(); break;
+    case TPU_COUNTER:
+        v = tpu_counter_now();
+        break;
     case TPU_SRC0: case TPU_SRC1: v = pmod_src_get(&tpu.src[(a - TPU_SRC0) / 4]); break;
     case TPU_GP_SRC0: case TPU_GP_SRC1: case TPU_GP_SRC2: case TPU_GP_SRC3: case TPU_GP_SRC4:
         v = pmod_src_get(&tpu.gp_src[(a - TPU_GP_SRC0) / 4]);
@@ -179,6 +204,11 @@ static void tpu_write(void *o, uint32_t off, uint32_t val, unsigned size)
     case TPU_GSMCLK1: case TPU_GSMCLK2: case TPU_GSMCLK3: tpu.gsmclk[(a - TPU_GSMCLK1) / 4] = v; break;
     case TPU_SRC0: case TPU_SRC1: {
         int i = (a - TPU_SRC0) / 4;
+        if ((v & MOD_SRC_CLRR) && last_int) {   /* INT0 ack: the frame handler runs next; INT1 ack: its handler is done */
+            if (i == 1) LOGT("tpu", "INT1 ack pc=%08x", bus_cur_pc);
+            last_int = 0;
+            if (alias) alias[TPU_COUNTER / 4] = alias_mirror[TPU_COUNTER / 4] = tpu_counter_now();
+        }
         pmod_src_set(&tpu.src[i], v);
         raise_int(i);                    /* next queued frame (spaced, see header) */
         return;
@@ -212,6 +242,19 @@ static void tpu_write_trap(void *o, uint32_t off, uint32_t val, unsigned size)
     if (alias && off < TPU_ALIAS_REGS) alias[off / 4] = alias_mirror[off / 4] = tpu_read(o, off & ~3u, 4);
 }
 static const mmio_ops_t tpu_ops = { tpu_read_trap, tpu_write_trap };
+
+/* irqdeliver.c: the guest is entering IRQ n.  The INT1-phase counter starts only when the INT1 handler really runs:
+ * at raise time the guest may still be inside the INT0 frame handler (IRQs off; the phone's thread F can be
+ * descheduled for ms), whose end guard A0984EEA SExits when the counter reads past 0x876 (phone 2026-12-09). */
+void tpu_irq_entry(int n)
+{
+    int i = n == PMB8876_TPU_INT1_IRQ ? 1 : n == PMB8876_TPU_INT0_IRQ ? 0 : -1;
+    if (i >= 0 && getenv("EL71_TPU_TRACE")) LOGI("tpu", "IRQ entry INT%d (backlog %u/%u)", i, tpu.backlog[0], tpu.backlog[1]);
+    if (i < 0 || last_int == i) return;
+    last_int = i;
+    int1_reads = 0;
+    if (alias) alias[TPU_COUNTER / 4] = alias_mirror[TPU_COUNTER / 4] = tpu_counter_now();
+}
 
 /* host-side read-modify-write of SRC0/SRC1 (irqdeliver.c tick hook prologue, M2-T2) */
 void tpu_src_or(int i, uint32_t bits)

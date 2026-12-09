@@ -1,0 +1,267 @@
+# GSM-PORTING.md — EL71 GSM on a Nokia KaiOS host: architecture, porting and bring-up
+
+Scope: the GSM part of el71-native — the virtual SIM card, the virtual GSM cell the EL71 firmware camps on, the
+bridge to the host phone's own modem (QMI), call audio and SMS — and how to bring it to another host phone (another
+Nokia KaiOS model such as a 6300 4G, another Nokia 2780 firmware) or to another Siemens firmware.
+It assumes you know the runner (DESIGN.md, README-phone.md). Dates refer to the 2026-12-09 bring-up on a Nokia 2780
+(KaiOS 3.1, QM215/SDM439 modem) with EL71 sw45. History and measurements: STATUS.md (entries "GSM, этап 1..3").
+
+## 0. TL;DR
+
+* EL71's own GSM stack (L1 on the ARM, RR/MM/CC/SMS) runs unchanged. It talks to a **fake DSP** inside the runner's
+  DSP stub, which serves a **virtual cell** at block level (23-byte L2 blocks, no radio samples, no channel coding).
+* The cell's network side (LAPDm, location update, call control, SMS relay, USSD) is gsmnet's `vnet.c`; its "far
+  end" is the **modem bridge**: EL71 dials → the host modem dials; host modem rings → EL71 is paged and rings.
+* The bridge speaks **QMI over the Qualcomm IPC router** (`AF_MSM_IPC` = 27), the same transport the vendor RIL
+  daemon uses. No AT port, no rild socket is needed.
+* **Speech never passes through EL71**: the host's voice path (modem vocoder ↔ ADSP ↔ codec) is switched on with the
+  audio HAL's own mixer settings and the "hostless" voice PCMs; EL71 only carries signalling.
+* The virtual SIM answers the firmware's SIM driver API (HLE hooks); its home network is copied from the host modem,
+  so EL71 is "at home" on a cell named after the real operator.
+
+Switches: `--sim`, `--cell`, `--modem` (§6). All off by default.
+
+## 1. Data flow and file map
+
+```
+ EL71 firmware (sw45)                       runner (host process on the phone)                  host phone
+ ┌──────────────┐  shared RAM F6001000      ┌───────────────────────┐   VnBox mailbox   ┌──────────────┐  QMI   ┌───────┐
+ │ MMI / CC / MM│  + COM_STATUS F6000024    │ src/gsm/vdsp.c        │ ◄──────────────► │ src/gsm/     │ ◄────► │ modem │
+ │ RR / L2      │ ◄──────────────────────► │  fake DSP + cell       │  (CC events,     │  modem.c     │ IPC    │(MPSS) │
+ │ L1 (ARM)     │  pipe-0 commands,         │ src/gsm/vnet.inc      │   SMS TPDUs)     │  voicepath.c │ router └───────┘
+ │ SIM driver   │  TPU INT0/INT1 (tpu.c)    │  LAPDm/LU/CC/SMS/USSD │                  │ tools/phone/ │
+ └──────┬───────┘                           └───────────────────────┘                  │  voice.sh    │──► ALSA mixer +
+        │ HLE slots 284/285                  src/dev/simdd.c → src/gsm/simcard.c        └──────────────┘    PCM 34 (voice)
+        └──────────────────────────────────► (GSM 11.11 card core: gsm-sim-fs.c from pmb887x-emu)
+```
+
+| file | role |
+|---|---|
+| `runner/src/gsm/vdsp.c`, `include/vdsp.h` | fake DSP (FC_INIT, CCH_RX/TX, RACH, TCH/F FACCH/SACCH), BCCH/CCCH content, bridge glue (calls, SMS), L1 slot-setter HLE stub |
+| `runner/src/gsm/vnet.inc`, `vnbox.h` | network side of the cell (from gsmnet `dspfake/src/vnet.c`, GPL-2.0+) |
+| `runner/src/gsm/modem.c`, `include/modem.h` | QMI client: status polling, call control, SMS send/ack, event queue |
+| `runner/src/gsm/voicepath.c`, `tools/phone/voice.sh` | host call audio on/off |
+| `runner/src/gsm/simcard.c`, `include/simcard.h`, `gsm-sim-fs.c`, `gsm-test-algorithm.c`, `compat/` | virtual GSM 11.11 card |
+| `runner/src/dev/simdd.c` | HLE of the firmware's SIM driver API |
+| `runner/src/dev/baseband.c` | DSP stub: passes pipe-0 commands and COM_STATUS to vdsp |
+| `runner/src/dev/tpu.c` | TPU frame model incl. INT1 and the in-frame counter the L1 checks |
+| `runner/tests/test_gsm.c` | card + QMI parser tests |
+| `patches/hle.tsv` rows 284–286 | SIM driver hooks, tolerant L1 slot setter |
+| `research/B-insn-sites.tsv` rows flagged `gsm-assert-scan` | assert sites of the L1/RR code (svc 2/3) |
+
+## 2. The firmware side (Siemens EL71 sw45)
+
+Everything below is EL71v45-specific; for another Siemens firmware find the equivalents (ghidra + a reference trace,
+§2.4) before touching the host side.
+
+### 2.1 SIM driver hooks (hle.tsv)
+* `A057966C` SIMDD_PowerOnCard (slot 284), `A0579944` SIMDD_PerformCommand (slot 285), driver state block
+  `A8E35D00`, end-of-command routine `A057A230`. Same contract as gsmnet/vsim (it ran on a real EL71). Without
+  `--sim` the stubs replay the two replaced instructions and the stock driver runs (empty slot).
+* A card without PIN makes the firmware ask "Please confirm switch on" at every start (normal Siemens behaviour;
+  OK continues, no answer = switch-off after ~45 s).
+
+### 2.2 DSP interface used by the fake DSP (EL71 L1, mask ROM 0801)
+* pipe-0 command word `F600100A` (+ args `100C..1018`), the stub acks with `-cmd`.
+* measurements `F6001180..118E`: bit 15 = consumed (the L1 ORs it in). **The L1 accepts a sample only near its AGC
+  target** (word >> 2 ≈ 237 ± 48, RF conversion `A0B227D6`); a constant level elsewhere makes RR lose the cell
+  (repeated FC_INIT). Keep the word at the target (`0x3B4`).
+* FC_INIT (1): busy bits `0x18` in COM_STATUS → FCCH result `10B2..10BA` → SCH result `10C6..10E6`
+  (`10E4/10E6` = BSIC/T1/T2/T3' octets; the FN is taken from the L1's own counters `A8EA29D0`).
+* CCH_RX (7): busy `0x20` → block `11B6..11CC`, status `11B4`. Idle: channel type in args `1016/1018`; dedicated:
+  FN mod 51 in `1006`. CCH_TX (8): uplink block `119A..11B0`. RACH: `1196` = RA, `1190` = 1 (polled per frame).
+* TCH/F (9): uplink block `123A..1250` with `1238` = 1 for FACCH; downlink FACCH `1288..129E` + `1286`/`1282`;
+  SACCH/T `12A4..12BA` + `12A2`. Serving-cell level `1114` drives the EL71 signal bars (`0x41D` = full).
+* Reference for all of it: the real DSP code in pmb887x-emu on qemu's own cell, `-debug-channels log=dsp,io=dsp`
+  (one boot + one call; the qemu cell in relay mode without a relay answers calls itself).
+
+### 2.3 Frame timing (TPU) — the fragile part
+* INT0 = frame start (also the OS tick), INT1 = in-frame interrupt whose handler `A0984E2E` runs the L1's
+  "next-frame actions" (slot `A8EF3F94`, setter `A0A6FD22`).
+* The handler checks the TPU counter (INT1 ≤ c ≤ INT1+900, ≥ 2000 afterwards); the frame code wants
+  `counter + 100 ≤ next INT1`; the frame-handler end guard (`A0984EEA`) wants the counter ≤ `0x876`. The model
+  returns INT1+150 from the INT1 IRQ entry until the next INT0 acknowledge, else a small number.
+* When the host delays the runner's main thread (CPU load, ELF autostart, ringtone, memory trim), frame HISRs can run
+  back to back and the setter would SExit ("slot set twice"). hle.tsv slot 286 makes the setter keep going (newer
+  action replaces the pending one). Long stalls (≥ ~60 ms) during a call still make the L1 leave the TCH ~5 s later.
+
+### 2.4 Instruction census
+L1/RR code that never ran before (no radio) contains ~1400 Thumb asserts (`svc 2/3` before `blx A0C18BC8/C50/C48`)
+missing from the census; on the phone they hit seccomp ("missed svc"). Scan your firmware for the pattern and add the
+rows (`tools/mkimage.py` reads `research/B-insn-sites.tsv`).
+
+### 2.5 Another Siemens firmware
+Find: SIMDD entry points + state block, the DSP pipe protocol (same family = same layout, verify with a reference
+trace), the L1 frame counter struct, the slot setter/INT1 handler, the AGC conversion (target window), the assert
+pattern. Then adapt the addresses in `simdd.c`, `vdsp.c` (`L1FN`, slot hook), `tpu.c` comments, hle.tsv.
+
+## 3. The host side — what is phone-specific and how to find it
+
+### 3.1 QMI transport
+* Check: `/proc/net/protocols` lists `MSM_IPC` → Qualcomm IPC router socket family 27 (kernels 3.x/4.x msm). Newer
+  kernels use `AF_QIPCRTR` (42, qrtr) instead: then port the transport in `modem.c` (lookup via the qrtr control
+  service, same QMI messages).
+* Service lookup: `ioctl(IPC_ROUTER_IOCTL_LOOKUP_SERVER)` with the service id; **the ioctl number encodes the size of
+  the args struct without the result array** (a struct with an embedded array gives "not found").
+* Message = QMI SDU without QMUX header: `u8 flags (0 req/2 resp/4 ind), u16 txn, u16 msg id, u16 len, TLVs`.
+* Services used: DMS 0x02, NAS 0x03 (0x24 serving system, 0x20 signal, 0x44 PLMN name), WMS 0x05 (0x01 event report,
+  0x20 raw send, 0x22 raw read, 0x37 ack), VOICE 0x09 (0x03 ind register, 0x20 dial, 0x21 end, 0x22 answer,
+  0x2E call status ind, 0x2F call info), UIM 0x0B (0x2F card status, 0x20 read transparent).
+* The vendor RIL (qcrild) is just another client; it keeps running while KaiOS's b2g is stopped.
+* Probe first, read-only (a ~300-line static C tool is enough: lookup all services, card status, serving system,
+  signal, PLMN name, call list, then 10 s of indications). Mask identities in every log.
+* rild sockets: KaiOS 3.x on the 2780 has none (qcrild + HIDL); Android-based KaiOS 2.5 phones (6300 4G) may have
+  `/dev/socket/rild*` — QMI still works there and is preferred (no RIL framing, events without b2g).
+* AT ports (`/dev/smd*`, `/dev/at_mdm0`) did not answer on the 2780 even with DTR; don't rely on them.
+
+### 3.2 Call audio
+* Find the voice use case in `/vendor/etc/audio_platform_info.xml` (`USECASE_VOICEMMODE1_CALL` → PCM device id;
+  34 on the 2780) and the mixer paths in the `mixer_paths*.xml` matching the card name in `/proc/asound/cards`:
+  `voicemmode1-call` (RX/TX voice mixers), `handset` (earpiece), `handset-mic` (adc1).
+* `voicepath.c` opens the playback and capture PCM of that device (hostless: 8 kHz mono S16, period left to the
+  driver — fixed small periods fail with EINVAL) and starts them; `voice.sh on|off|status` sets/restores the mixer.
+  Adapt the control names to the new codec; restore exactly the defaults of the XML on `off`.
+* Launch helpers with posix_spawn, never fork() (a fork of the runner stalls the guest).
+* No ACDB calibration is sent (the HAL would): volume/echo may differ from the stock phone.
+
+### 3.3 KaiOS stopped
+* `stop b2g` resets the USB gadget: adb over USB drops for 5–30 s — run phone scripts detached (nohup/setsid),
+  keep Wi-Fi adb as a fallback, never start an adb server inside a file lock.
+* The modem stays online and registered without b2g (checked ≥ 1 min on the 2780); no radio-power request needed.
+* With b2g stopped nobody else acks MT SMS or answers calls: the bridge must (SMS acks are sent only after EL71
+  took the message).
+
+## 4. Bring-up order (each step with its check)
+
+1. **Probe** (read-only tool): services found; card status (PIN state — never send a PIN), serving system, PLMN name.
+2. **Bridge status** (`--modem on,log`): log shows `QMI bridge up`, SIM state, PLMN, dBm, masked IMSI/ICCID.
+3. **SIM** (`--sim on,imsi=modem`): EL71 boots without "Insert SIM"; runner log `PowerOnCard … virtual card`,
+   APDUs, `home network = the Nokia's`.
+4. **Cell camping** (`--cell on`): `FC_INIT #1` ~6 s after boot, CCH_RX blocks, RACH + LU after the switch-on OK, idle
+   shows the operator name; stays camped > 2 min (check on the PC first, §7).
+5. **MO call** (test number only, `--modem on,calls,allow=<test number>,voice=<path>`): `EL71 dials`, modem states
+   4 → 1 → 5 (alerting) → 3 (conversation), `TCH/F on`, `call audio on`, EL71 shows connected, hang-up both ways.
+6. **MT call** (the tester calls the host phone; answering needs `,answer`): modem state 2 → paging → SETUP with the
+   caller id → EL71 rings → answer/reject mapped back.
+7. **SMS** (`,sms`) — first send one SMS from the stock UI (credit, SMSC, operator barring): MO — `EL71 sends an SMS`, `SMS sent (message id …)` → EL71 "sent"; MT — `MT SMS … ack needed`,
+   paging, `incoming SMS delivered to EL71`, `acknowledged to the network: delivered`.
+
+## 5. SMS details
+* MO: EL71's SMS-SUBMIT (TPDU) goes out through WMS RAW_SEND in a worker thread, as SMSC address (read from the
+  modem with WMS GET_SMSC_ADDRESS 0x34) + TPDU; a bare TPDU is refused by the modem (QMI error 48). RP-ACK/RP-ERROR to
+  EL71 follows the network's answer (cause from the GW cause TLV, else 41). Status: see §10.6. Concatenated and UCS2
+  messages pass through unchanged, segment by segment.
+* MT: transfer-route events carry a **bare TPDU** (no SMSC in front; RAW_READ data does have it); the network ack (WMS SEND_ACK) is sent after EL71's RP-ACK (delivered) or
+  RP-ERROR / no paging answer (not delivered, cause 111 → the SMSC retries). Messages the modem stored (route
+  "store and notify") are read with RAW_READ, never deleted. Routes are not changed.
+* Status reports are passed to EL71 as they are.
+
+## 6. Runner flags and test knobs
+* `--sim off|on[,imsi=modem|15 digits][,iccid=][,msisdn=][,spn=][,pin=][,file=PATH]` — `file=` keeps contacts/SMS/LOCI.
+* `--cell off|on[,plmn=MCCMNC][,lac=][,ci=][,name=][,loop]` — without `plmn=` the cell follows the modem's network;
+  `loop` = no modem, the cell answers every call itself and echoes SMS (PC tests).
+* `--modem off|on[,calls][,answer][,sms][,allow=NUMBER][,voice=PATH][,log][,poll=S]` — `allow=` restricts calls and
+  SMS to one test number.
+* Env knobs (tests only): `EL71_CELL_LEVEL` (measurement word), `EL71_CELL_RX114` (serving level / bars),
+  `EL71_CELL_MT=S` (loop: the cell calls EL71 after S s), `EL71_CELL_STALL_MS` (stall the main thread at CONNECT),
+  `EL71_DSP_CMDLOG=N` (log DSP commands), `EL71_TPU_TRACE=1`, `EL71_PMIC_REG05`.
+
+## 7. PC testing (qemu-arm)
+`tools/run-pc.sh SCENARIO OUT -- --sim on --cell on,plmn=99999,loop` with an image built from the current
+`patches/hle.tsv` (`tools/mkimage.py --out-dir DIR`, run with `IMAGE=DIR/el71-native.bin HLE=<that hle.tsv>`).
+Scenario keys: `lsoft` (confirm switch on, New SMS, Options), digits, `green`, `red`. Expect: FC_INIT #1 ~6 s, LU at
+~25 s (after the OK), loop call connects 4 s after dialling, SMS echo arrives ~4 s after sending. Without a modem the
+bridge's QMI socket fails cleanly ("no MSM IPC router").
+
+## 8. Known issues
+* Long main-thread stalls during a call (≥ ~60 ms) → the L1 leaves the TCH ~5 s later (call drops). Cause: TPU
+  frame/INT1 ordering after catch-up; the setter hook only prevents the stop.
+* Signal bars are fixed (full); the real RSSI is only logged (the bars word is part of an AGC loop).
+* "Please confirm switch on" with a PIN-less card (firmware behaviour).
+* Manual network search lists the cell as "cc… nc…" when the firmware has no name for that PLMN (the idle name comes
+  from MM INFORMATION / EF SPN).
+* No ACDB calibration for call audio.
+
+## 9. Safety rules for live tests
+* Real calls and SMS cost money and reach real people: only a test number agreed with the phone owner, enforce it
+  with `allow=`; hang up yourself; keep calls and messages short.
+* Never send PIN/PUK verify/change to the real SIM (wrong attempts lock it), never write NV, network selection, APN,
+  WMS routes, or SIM files; never delete messages from modem/SIM storage.
+* Read-only QMI queries are fine. Mask IMSI/ICCID/phone numbers in logs; keep them out of committed files.
+* Don't stop a running user session; restore KaiOS after any `stop b2g`; test from a temp dir and remove it.
+
+## 10. Debugging journey — how each problem was found
+
+Each entry: symptom → log lines → hypotheses dropped → tools → root cause and fix. Log lines are runner log lines
+(`run.log`); `<test number>` stands for the agreed test number.
+
+### 10.1 L1 never searches / camps, then loses the cell
+* Symptom: no `vdsp FC_INIT #1` at all; later FC_INIT came but RR repeated it every few seconds (`FC_INIT #2..#n`),
+  the idle screen never showed the operator.
+* Logs: `EL71_DSP_CMDLOG=200` shows pipe-0 commands; with no measurement words only "idle" commands appear. After the
+  first fix: `FC_INIT #n` repeating, CCH_RX counters growing, but no RACH.
+* Dropped hypotheses: missing TPU INT1 (needed later, not the cause), SIM/IMSI (LU never started), wrong SCH timing.
+* Tools: qemu pmb887x-emu reference trace with `-debug-channels log=dsp,io=dsp` (which DSP words the real DSP
+  writes and when), ghidra headless decompile of the measurement consumer (RF conversion `A0B227D6`).
+* Root cause: (1) the L1 starts a search only after it has consumed power measurements (`1180..118E`, bit 15 = taken);
+  (2) it accepts a level only close to its AGC target (word >> 2 ≈ 237 ± 48); a level from the real network RSSI
+  (−125 dBm) was outside and made RR drop the cell.
+* Fix: measurement words constant at `0x3B4`; bars via `1114` only (`EL71_CELL_LEVEL`, `EL71_CELL_RX114`).
+
+### 10.2 "slot set twice" SExit at a0a6fd32 (TPU frame interrupts)
+* Symptom: EL71 stops with a firmware exit at boot under load, on TCH setup, on incoming ring.
+* Logs: `STOP: ... a0a6fd32`, before it `irq` lines with several INT0 in a row; `EL71_TPU_TRACE=1` showed two frame
+  HISRs without the INT1 handler between them.
+* Dropped hypotheses: INT1 never re-armed (true, fixed, but not the whole story); alternating/gating INT0 vs INT1 in
+  the TPU model (broke idle camping, reverted); counter window only (needed: INT1 ≤ c ≤ INT1+900 in the handler,
+  `counter + 100 ≤ next INT1` in frame code, small counter at the end guard `A0984EEA`).
+* Tools: PC runs with `EL71_CELL_STALL_MS` (forces a main-thread stall at CONNECT), ghidra on `A0984E2E`/`A0A6FD22`.
+* Root cause: after a host stall the frame HISRs catch up back to back; the L1's next-frame slot setter asserts when
+  the slot is set twice.
+* Fix: hle.tsv slot 286 replaces the setter by a tolerant one (newer action wins, logs `L1 slot set twice (#n) ...
+  kept going`). Long stalls (≥ ~60 ms) in a call still drop the TCH (§8).
+
+### 10.3 fork() stalls the guest
+* Symptom: dialling froze EL71 for ~1 s, then the call dropped; same at `call audio on`.
+* Logs: `irq` tick statistics show a gap; `voice` line time vs the previous frame.
+* Root cause: `fork()` of a large process copies page tables while the runner's threads wait.
+* Fix: `posix_spawn` for `voice.sh` and every helper.
+
+### 10.4 Call sounds like speakerphone, very loud
+* Symptom: the call worked but came out of the loudspeaker as well.
+* Tools: `tinymix -D 0 SPK`, `tinymix -D 0 'RX3 MIX1 INP1'` during an EL71 session: `Switch` / `RX1`.
+* Root cause: the runner's own speaker route (`snd.sh`: RX3 ← RX1, SPK on) stays on; voice RX goes to RX1, so
+  earpiece and speaker both play it.
+* Fix: `voice.sh on` saves SPK/RX3 state, switches them off; `off` restores. Earpiece at the HAL's handset values.
+
+### 10.5 MT SMS rejected at once ("NOT delivered 0.0 s")
+* Logs: `modem MT SMS: 37 bytes, ack needed (tid N)` then `incoming SMS NOT delivered to EL71 (0.0 s)` and
+  `sms ack: QMI error 84`.
+* Hypothesis dropped: `allow=` filtering the sender (it only applies to outgoing calls/SMS).
+* Root cause: transfer-route MT data is a bare TPDU (the SMSC comes separately in TLV 0x15); the bridge stripped
+  "SMSC" bytes it took from the first octet, so the DELIVER was cut and vnet refused it.
+* Fix: shape check (`sms_tpdu_is_deliver`: OA, DCS, UDL vs length) decides; log `MT SMS: first octet 04, starts like
+  a bare DELIVER, via CS/SGs`. Then: `incoming SMS delivered to EL71 (2.1 s)`, `acknowledged to the network:
+  delivered`, EL71 "New message received". Messages the network kept from the failed try arrive afterwards.
+
+### 10.6 MO SMS: RP cause 69 (solved: no credit)
+* **First check the SIM can send an SMS from the stock UI / has credit.** On 2026-12-09 KaiOS itself could not send
+  either: the prepaid balance was empty, and the operator refused with RP cause 69. Checking that first would have
+  saved four test runs.
+* Symptom: EL71 "Sending failed! Retry?", nothing arrives.
+* Logs, per layout tried (all before the top-up):
+  * `00` (default SMSC) + TPDU: `SMS not sent: QMI error 54, ... RP cause 69`. The network rejected it.
+  * SIM SMSC + TPDU (`SIM SMSC: 12 digits, type 145`): the same, RP cause 69.
+  * the same + SMS-on-IMS TLV 0x13 = 1: `QMI error 70`.
+  * bare TPDU: `QMI error 48`. The modem refuses it, so SMSC + TPDU is the right layout.
+* Hypotheses dropped: SMSC handling, TPDU layout, IMS domain. None were the cause.
+* Tool: a passive sniff of qcrild while KaiOS sent one SMS. It used a small static ptrace tool that seizes all
+  qcrild/imsqmidaemon threads and logs the QMI SDUs at sendto/sendmsg entry and recvfrom/recvmsg/read exit, with
+  SDU shape `len == 7 + u16 at [5]`. No strace was on the phone. The tool is read-only, and exiting detaches it.
+  Before you trust an empty capture, check that the tool sees traffic at all, for example NAS 0x43/0x44 polls.
+* What qcrild does: RAW_SEND TLV 0x01 `{06, len, 00 + TPDU}` plus TLV 0x13 = 0, with response message id. For MT,
+  its transfer-route ind carries data as a bare TPDU and TLV 0x15 = SMSC; SEND_ACK is `01 {tid, 01, 01}` plus
+  `12 {00}` (the IMS flag is always present).
+* Fix: SMSC + TPDU first, as qcrild sends it, with the bare TPDU as a fallback; the ack always carries TLV 0x12.
+  After the top-up: `SMS sent (message id 6, SMSC + TPDU)` and `SMS from EL71: sent (cause 0) -> RP-ACK`, and the
+  message arrived.

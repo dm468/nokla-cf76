@@ -19,6 +19,7 @@
 #include "log.h"
 #include "pmb_mod.h"
 #include "baseband.h"
+#include "vdsp.h"
 
 /* ================================================================ DSP */
 #define DSP_SHM_BYTES (DSP_IO_SIZE - DSP_RAM_BASE)      /* 0x1800, ARM window documented as 0xC00 (E §1.1) */
@@ -66,8 +67,16 @@ static void dsp_boot_record(void)
     }
 }
 
+/* EL71_DSP_CMDLOG=N: log the first N COM_SET writes after boot (value, pipe 0 word, caller) */
+static int cmdlog_left = -1;
 static void dsp_com_set(uint32_t v)
 {
+    if (cmdlog_left < 0) { const char *e = getenv("EL71_DSP_CMDLOG"); cmdlog_left = e ? atoi(e) : 0; }
+    if (dsp.st.booted && cmdlog_left > 0) {
+        cmdlog_left--;
+        LOGI("dsp", "COM_SET %04x pipe0 %d %04x %04x %04x %04x pc=%08x lr=%08x", v, (int16_t)SHM[5], SHM[2], SHM[3], SHM[4],
+             SHM[6], bus_cur_pc, bus_cur_lr);
+    }
     if (!dsp.st.booted) {
         if (v & 1) dsp_boot_record();
         return;
@@ -79,6 +88,7 @@ static void dsp_com_set(uint32_t v)
         int16_t c = (int16_t)*w;
         dsp.st.last_cmd[p] = (uint16_t)c;
         if (dsp_cmd_ok(c)) {
+            if (p == 0) vdsp_cmd(c, w);                 /* --cell: the virtual cell (src/gsm/vdsp.c) */
             dsp_audio_cmd(p, c, w + 1);
             *w = (uint16_t)-c;
             dsp.st.cmds[p]++;
@@ -115,7 +125,7 @@ static uint32_t dsp_read(void *o, uint32_t off, unsigned size)
     case DSP_ID: v = 0xF022C031; break;
     case DSP_SEM_SET: case DSP_SEM_CLEAR: case DSP_COM_SET: case DSP_COM_CLEAR: v = 0; break;  /* write-only */
     case DSP_SEM_STATUS: v = 0; break;       /* every semaphore owned by the MCU */
-    case DSP_COM_STATUS: v = dsp_audio_status(); break;   /* never busy; bits 3..15: PCM buffer flags only */
+    case DSP_COM_STATUS: v = dsp_audio_status() | vdsp_status(); break;   /* never busy; PCM buffer flags + --cell bits */
     default:
         v = dsp.regs[a / 4];
         if (log_once(0xD5800000000ull | a)) LOGI("dsp", "read of unmodelled DSP reg +%03x pc=%08x", a, bus_cur_pc);
@@ -298,6 +308,7 @@ static int bb_init(void)
         if (dsp_lle_start(dsp_shm) == 0) dsp_lle_active = true;
         else LOGW("bb", "--dsp=lle: the DSP emulation did not start: falling back to the DSP stub");
     }
+    if (!dsp_lle_active) vdsp_start(dsp_shm);   /* --cell */
     LOGD("bb", "DSP stub (mask %04x), GPRSCU, AFC%s%s", DSP_ROM_MASK_ID, tpu.regs_mapped ? ", TPU fallback regs" : "",
          tpu.ram_mapped ? ", TPU RAM" : "");
     return 0;
@@ -305,6 +316,7 @@ static int bb_init(void)
 
 static void bb_fini(void)
 {
+    vdsp_report();
     const dsp_stats_t *s = &dsp.st;
     if (s->boot_records || s->cmds[0] || s->cmds[1] || s->cmds[2] || s->rejected)
         LOGI("dsp", "boot records %u (words %u, streams %u), commands pipe0 %u pipe1 %u pipe2 %u, rejected %u",

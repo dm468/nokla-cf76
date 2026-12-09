@@ -7,6 +7,9 @@
  * character timer running out (CHTIMEOUT -> ERR), as with a card pulled out.  RXB is always 0.
  * Events -> SRB (RIS/IMSC/MIS/ICR/ISR) -> VIC 22 ERR / 23 IN / 24 OK.  DMA requests are not modelled.
  *
+ * With --sim the SIM driver API never reaches these registers: dev/simdd.c answers SIMDD_PowerOnCard/PerformCommand
+ * from the virtual card (simcard.h).
+ *
  * MMCI F7300000 / MCI F7301000 (memory card slot): moved to dev/mmc.c (mmc.h). */
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +20,7 @@
 #include "pmb_mod.h"
 #include "timers.h"
 #include "baseband.h"
+#include "simcard.h"
 
 /* ================================================================ SIM */
 #define SIM_IRQ_MASK (SIM_IMSC_ERR | SIM_IMSC_IN | SIM_IMSC_OK)
@@ -211,6 +215,7 @@ static int cards_init(void)
 
 static void cards_fini(void)
 {
+    simdd_report();
     if (sim.tx_bytes)
         LOGI("cards", "SIM: %llu bytes sent to the empty slot", (unsigned long long)sim.tx_bytes);
 }
