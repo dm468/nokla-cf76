@@ -38,6 +38,9 @@ extern void (*gpio_output_hook)(unsigned pin, int level);
 #define GPIO_PIN_HW_DET_BAND    72   /* TRACEPKT3 */
 #define GPIO_PIN_MMC_CD         77   /* FCDP_RB, 0 = no card (as in pmb887x-emu) */
 #define GPIO_PIN_OPEN_CLOSE_SW1 99   /* MMCI_DAT1: slider hall sensor 1, 0 = closed end; EXTI7 (IS = ALT2) */
+#define GPIO_PIN_LED_FL_OFF     43   /* T_OUT0: flash LED cut-off (firmware: ALT output, unused by torch/flash) */
+#define GPIO_PIN_LED_FL_EN      63   /* DSPIN1: camera flash / torch LED on (manual out, 1 = lit), dev/flashled.c */
+#define GPIO_PIN_LED_FL_TRIG   112   /* I2S1_CLK1: flash LED strobe (firmware: ALT output, stays low) */
 
 /* ---- SCU ---- */
 void scu_exti_input(unsigned n, int level);       /* EXTI0..7 pin level (edge per SCU_EXTI_EDGE -> SRC) */
@@ -46,6 +49,10 @@ void scu_dsp_irq(unsigned n);                     /* DSP -> ARM request n=0..3: 
 uint32_t scu_get_dmars(void);                     /* DMA request select (for the DMAC model) */
 extern void (*scu_dsp_int_hook)(uint32_t dsp_int);  /* ARM -> DSP request bits written to SCU_DSP_INT */
 extern void (*scu_rst_req_hook)(uint32_t rst_req);  /* SCU_RST_REQ writes (DSP/USB/DMA/I2C resets) */
+
+/* ---- GPTU (dev/gptu.c) ---- */
+void gptu0_camera_vsync(void);                    /* CIF frame start = GPTU0 T2A/T2B external start (flash sync) */
+uint64_t gptu0_split_starts(int k);               /* T2A (0) / T2B (1) starts in split mode (tests) */
 
 /* ---- CGU (Hz) ---- */
 uint32_t cgu_fosc(void);    /* 26 MHz crystal */

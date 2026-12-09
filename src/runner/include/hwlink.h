@@ -8,6 +8,9 @@
  *                           root=DIR   power_supply dir instead of /sys/class/power_supply (PC tests: fake files)
  *                           dump       log the firmware battery state every 10 s
  *                           sweep      debug: pct 100..0 in 40 s steps, then charger on/off (with dump)
+ *                           flash=PATH EL71 flash/torch LED -> PATH instead of the Nokia flashlight (flashled.h;
+ *                                      with sys the default is /sys/class/leds/flashlight/brightness)
+ *                           noflash    EL71 flash/torch LED: model only, the Nokia LED is never written
  *              Vibrator: never written while /data/local/el71n/NO_VIBRA (or /data/local/tmp/el71n/NO_VIBRA) exists.
  *              Without --hw the board defaults stay (3.7 V, 25 C, no charger) — PC tests are unchanged. */
 #pragma once

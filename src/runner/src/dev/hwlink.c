@@ -509,7 +509,9 @@ static void parse(const char *s)
             hw.root = r;
         }
         else if (!strncmp(t, "period=", 7)) hw.period_s = atoi(t + 7) > 0 ? atoi(t + 7) : 30;
-        else die("--hw: unknown item '%s' (sys, root=DIR, pct=N, mv=N, chg=0|1, temp=C, period=S, dump, sweep)", t);
+        else if (!strncmp(t, "flash=", 6) || !strcmp(t, "noflash")) { }   /* dev/flashled.c */
+        else die("--hw: unknown item '%s' (sys, root=DIR, pct=N, mv=N, chg=0|1, temp=C, period=S, dump, sweep, "
+                 "flash=PATH, noflash)", t);
     }
     free(dup);
 }

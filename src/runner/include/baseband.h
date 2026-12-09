@@ -47,6 +47,16 @@ void dsp_audio_fatal_dump(int lvl);   /* at a guest STOP: AuMa handle lists + MI
 void dsp_audio_com_clear(uint32_t bits);   /* COM_CLEAR from the ARM (DSP->ARM buffer flags, AMR recorder) */
 void dsp_audio_cmd(int pipe, int16_t cmd, const uint16_t *par);
 void dsp_audio_click(void);   /* PASIC key-click generator triggered (dev/pmic.c: reg 0x42 bit 3 written) */
+/* volume model (dev/dsp_audio.c): PASIC loudspeaker amp regs 0x50/0x53 -> gain Q15 (0 = muted, -1 = the amp is not
+ * at a loudspeaker level, e.g. 0x99 / 0x39 / bit 7 clear); OBS volume step 0..15 (DSP cmd 40 level - 1) -> gain Q15 */
+int dsp_audio_amp_gain(uint8_t r50, uint8_t r53);
+unsigned dsp_audio_step_gain(int step);
+/* Java volume on the Nokia volume keys (dev/dsp_audio.c): the top CSM is the Java application; a firmware gain (Q15)
+ * with the trim applied while Java is in front (any thread); the trim in dB (-99 = muted); the input filter */
+bool dsp_audio_java_front(void);
+unsigned dsp_audio_java_trim(unsigned gain);
+int dsp_audio_java_trim_db(void);
+int dsp_audio_volkey(int code, int down);
 
 /* dev/dsp_lle.c: optional DSP low-level emulation (--dsp=lle, --dsp-wav PREFIX); baseband.c delegates the DSP
  * register page to it and shares its RAM alias */

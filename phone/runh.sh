@@ -97,6 +97,8 @@ restore() {
         echo "runh: another el71run session is running (pid $OTHER): KaiOS and backlight left alone"
     else
         [ "$(cat $BL)" = "$BL0" ] || echo $BL0 > $BL
+        # EL71 torch/flash LED (dev/flashled.c switches it off itself; this covers a runner killed with -9)
+        echo 0 > /sys/class/leds/flashlight/brightness 2>/dev/null
         [ "$(getprop init.svc.vendor.hwcomposer-2-1)" = running ] || { start vendor.hwcomposer-2-1; sleep 1; }
         [ "$(getprop init.svc.b2g)" = running ] || start b2g
         svc_wait running || echo "runh: services not running yet"

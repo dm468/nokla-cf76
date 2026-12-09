@@ -187,8 +187,22 @@ static void sink_write(int src, const int16_t *pcm, size_t frames)
     if (snd_opt && s->rate && (src == SRC_I2S2 || src == SRC_AFE_EPPA)) {
         static int started;
         if (!started) { started = 1; snd_start(); }
-        /* own mixer source per output (snd.h): i2s2 and the AFE line can run at once */
-        snd_push_ch(src == SRC_I2S2 ? SND_CH_MAIN : SND_CH_LLE2, pcm, (unsigned)frames, s->ch, s->rate, 32768);
+        /* own mixer source per output (snd.h): i2s2 and the AFE line can run at once.  i2s2 goes to the PASIC DAC
+         * and its loudspeaker amp: the firmware sets the amp per sound (reg 0x50/0x53, the Ringtones / Java / media
+         * player volume, dev/dsp_audio.c dsp_audio_amp_gain); the DSP itself plays at full scale.  When the amp is
+         * not at a loudspeaker level (mute 0x39 / voiceband 0x99: key tones, AMR) i2s2 stays at unity as before;
+         * the last level is held 0.2 s after the amp leaves it: this thread's output lags the ARM by a few ms to
+         * tens of ms (bursts), and the tail of a quiet sound must not come out at unity.  Both outputs: x the Java trim. */
+        unsigned gain = 32768;
+        if (src == SRC_I2S2) {
+            static unsigned held = 32768;
+            static uint64_t held_ns;
+            int g = dsp_audio_amp_gain(pmic_reg(0x50), pmic_reg(0x53));
+            if (g >= 0) gain = held = (unsigned)g, held_ns = now;
+            else if (held_ns && now - held_ns < 200000000ull) gain = held;
+        }
+        gain = dsp_audio_java_trim(gain);   /* Nokia volume keys while a Java application is in front */
+        snd_push_ch(src == SRC_I2S2 ? SND_CH_MAIN : SND_CH_LLE2, pcm, (unsigned)frames, s->ch, s->rate, gain);
     }
 }
 

@@ -51,6 +51,7 @@
 #include "cpu_regs.h"
 #include "sysregs.h"
 #include "ipc.h"
+#include "flashled.h"
 
 #define OV_ADDR 0x30
 #define CIF_IRQ 138
@@ -282,6 +283,7 @@ static void *src_thread(void *arg)
                 }
                 pthread_mutex_unlock(&src.mu);
                 LOGI("cam", "Nokia still %ux%u received", hd[1], hd[2]);
+                flashled_hold_for_still(0);
                 continue;
             }
             if (n != fsz) { LOGW("cam", "camgrab frame %ux%u, expected %dx%d", hd[1], hd[2], src.fw, src.fh); break; }
@@ -523,6 +525,7 @@ static void eof_cb(void *o)
         cif.w[0x20 / 4] &= ~6u;
         cif.running = false;
         LOGI("cam", "CIF still frame done (%dx%d), back to idle", cif.last_w, cif.last_h);
+        flashled_hold_for_still(0);
     }
     cif.ris |= 2;
     cif_update_irq();
@@ -543,6 +546,9 @@ static void tick_cb(void *o)
     cif.in_frame = true;
     cif.ris |= 1;
     cif_update_irq();
+    /* frame start = the flash sync input of GPTU0 T2 (photo with flash: the firmware takes the still only after
+     * its GPTU0 SRC7 "start" interrupt, see dev/gptu.c) */
+    gptu0_camera_vsync();
     htimer_mod_in(cif.eof, 4000000ull);
 }
 
@@ -605,11 +611,20 @@ static void cif_write(void *o, uint32_t off, uint32_t val, unsigned size)
     }
     uint32_t old = cif.w[a / 4];
     cif.w[a / 4] = val;
+    if (a == 0x20 && ((val >> 1) & 3) == 1 && ((old >> 1) & 3) != 1 && cif.in_frame) {
+        /* single mode set while a continuous frame is being captured (photo with flash: the firmware writes the still
+         * buffers + 0x542 from its GPTU0 "flash frame started" interrupt, dev/gptu.c): that frame was latched with
+         * the viewfinder buffers; the CIF takes the still from the next frame start with the new registers */
+        cif.in_frame = false;
+        htimer_stop(cif.eof);
+        LOGI("cam", "single mode during a frame: still from the next frame");
+    }
     if (a == 0x20 && ((val >> 1) & 3) == 1 && ((old >> 1) & 3) != 1 && src.grab) {
         /* single-frame mode (photo: 0x544 -> 0x542): ask camgrab for a full-resolution Nokia frame */
         cif.still_seq0 = src.still_seq;
         cif.still_req_ns = host_now_ns();
         grab_still();
+        if (!src.legacy && src.still_w) flashled_hold_for_still(1);   /* flash photo: Nokia LED on for the still */
     }
     if (a == 0x20) cif_ctrl(val);
     if (a == 0xA4) cif_update_irq();

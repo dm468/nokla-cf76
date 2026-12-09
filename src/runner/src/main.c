@@ -57,7 +57,7 @@ static void usage(void)
             "  --evdev-emergency also exit on red END held 3 s or '*'+'#' held 1 s (debug; normal exit = EL71 switch-off)\n"
             "  --evdev-nograb    read the input devices without EVIOCGRAB (tests with sendevent)\n"
             "  --evdev-dir DIR   input device directory (default /dev/input)\n"
-            "  --hw LIST         Nokia battery/charger/vibrator -> EL71 (sys,pct=N,chg=0|1,dump; see hwlink.h)\n"
+            "  --hw LIST         Nokia battery/charger/vibrator/flashlight <-> EL71 (sys,pct=N,chg=0|1,flash=PATH,noflash,dump; hwlink.h)\n"
             "  --snd SPEC        EL71 sound sink: alsa[:/dev/snd/pcmC0D0p] | wav:PATH | file:PATH (s16le 48k stereo) | null (default)\n"
             "  --dsp=stub|lle    DSP model: stub (default) or low-level Teak emulation on its own thread (dev/dsp_lle.c)\n"
             "  --mic SPEC        EL71 microphone (--dsp=lle): alsa[:/dev/snd/pcmC0D0c] | file:PATH (s16le 8 kHz) | none\n"

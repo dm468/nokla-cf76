@@ -10,7 +10,14 @@
  * Model: T0 / T1 = 32-bit up counters, overflow -> service request, reload from T0RDCBA / T1RDCBA;
  *        T2 (32-bit, T2A run bit) counts down (T2CON bit 2) to 0 or up to overflow; one-shot (bit 8) stops it.
  *        Service requests: T0 -> SRC7, T1 -> SRC6, T2 -> SRC5 (the SRSEL routing the firmware programs; other
- *        SRSEL values are logged once).  Split 8/16-bit modes, capture, external inputs: not modelled (logged). */
+ *        SRSEL values are logged once).  Split 8/16-bit T0/T1 modes, capture: not modelled (logged).
+ * T2 split mode (T2CON.T2SPLIT; GPTU0, the camera flash sync, A04D7B00): T2A / T2B = 16-bit one-shot down counters,
+ *   started by T012RUN set bits or by their external start input (T2ES edge configured) = gptu0_camera_vsync(), the
+ *   CIF frame start (dev/camera.c).  Boot A04D77BC: T2CON 0x01048104, T2AIS 0x60, SRSEL 0x70 (SRC7 = START_A,
+ *   SRC6 = OUV_T2B); flash photo A04D7B00: T2 = 0xFA00:0190 at 200 kHz (T2A 2 ms, T2B 320 ms), T2ES 0x00040004,
+ *   SRC7/SRC6 enabled.  ISR A04D769C: IRQ 92 (SRC7, the frame with the flash started) -> camera callback, which
+ *   takes the still (CIF 020 -> 0x542); IRQ 93 (SRC6) -> flash done.  Without these events the firmware never takes
+ *   the photo ("Cannot take the picture").  Service requests follow SRSEL for the split events. */
 #include <stdio.h>
 #include <string.h>
 #include "dev.h"
@@ -42,6 +49,12 @@ typedef struct gptu {
     uint32_t w[0x40];
     uint32_t run_reg;
     gtimer_t t[3];               /* T0, T1, T2 */
+    struct {                     /* T2 split mode: [0] = T2A, [1] = T2B */
+        bool run;
+        uint16_t count;          /* at 'since' */
+        uint64_t since, events, starts;
+        htimer_t *ht;
+    } h[2];
     pmod_src_t src[8];
 } gptu_t;
 
@@ -140,13 +153,81 @@ static void expire_cb(void *o)
     schedule(g, i);
 }
 
+/* ---- T2 split mode ---- */
+enum { EV_START_A = 0, EV_OUV_T2A = 6, EV_OUV_T2B = 7, EV_START_B = 8 };
+static bool t2_split(gptu_t *g) { return g->w[GPTU_T2CON / 4] & GPTU_T2CON_T2SPLIT; }
+
+static void split_event(gptu_t *g, unsigned ev)   /* SRSEL: SRC n takes event SSRn (4 bits at (7 - n) * 4) */
+{
+    uint32_t srsel = g->w[GPTU_SRSEL / 4];
+    for (int n = 0; n < 8; n++)
+        if (((srsel >> ((7 - n) * 4)) & 0xF) == ev) pmod_src_update(&g->src[n], 0, MOD_SRC_SETR);
+}
+
+static uint16_t half_count(gptu_t *g, int k)
+{
+    uint64_t d = g->h[k].run ? ticks_since(g, &(gtimer_t){ .run = true, .since = g->h[k].since }) : 0;
+    return d >= g->h[k].count ? 0 : (uint16_t)(g->h[k].count - d);
+}
+
+static void half_schedule(gptu_t *g, int k)
+{
+    uint32_t f = freq(g);
+    if (!g->h[k].run || !f) { htimer_stop(g->h[k].ht); return; }
+    uint64_t ticks = g->h[k].count ? g->h[k].count : 0x10000;
+    htimer_mod(g->h[k].ht, g->h[k].since + ticks * 1000000000ull / f + 1);
+}
+
+static void half_set_run(gptu_t *g, int k, bool run)
+{
+    if (run == g->h[k].run) return;
+    g->h[k].count = half_count(g, k);
+    g->h[k].run = run;
+    g->h[k].since = host_now_ns();
+    uint32_t bit = k ? GPTU_T012RUN_T2BRUN : GPTU_T012RUN_T2ARUN;
+    g->run_reg = run ? g->run_reg | bit : g->run_reg & ~bit;
+    if (run) { g->h[k].starts++; split_event(g, k ? EV_START_B : EV_START_A); }
+    half_schedule(g, k);
+}
+
+static void half_expire_cb(void *o)
+{
+    gptu_t *g = NULL;
+    int k = 0;
+    for (int u = 0; u < 2 && !g; u++)
+        for (int j = 0; j < 2; j++) if (&gptu[u].h[j] == o) { g = &gptu[u]; k = j; break; }
+    if (!g || !g->h[k].run) return;
+    g->h[k].events++;
+    LOGD(g->name, "T2%c underflow #%llu", 'A' + k, (unsigned long long)g->h[k].events);
+    bool os = g->w[GPTU_T2CON / 4] & (k ? GPTU_T2CON_T2BCOS : GPTU_T2CON_T2ACOS);
+    g->h[k].since = host_now_ns();
+    g->h[k].count = os ? 0 : (uint16_t)(g->w[GPTU_T2RC0 / 4] >> (16 * k));
+    if (os) { g->h[k].run = false; g->run_reg &= ~(k ? GPTU_T012RUN_T2BRUN : GPTU_T012RUN_T2ARUN); }
+    split_event(g, k ? EV_OUV_T2B : EV_OUV_T2A);
+    half_schedule(g, k);
+}
+
+/* the camera frame start (CIF, dev/camera.c, thread F): external start input of GPTU0 T2A / T2B in split mode */
+void gptu0_camera_vsync(void)
+{
+    gptu_t *g = &gptu[0];
+    if (!t2_split(g) || !freq(g)) return;
+    uint32_t es = g->w[GPTU_T2ES / 4];
+    for (int k = 0; k < 2; k++)
+        if ((es & (k ? GPTU_T2ES_T2BESTR : GPTU_T2ES_T2AESTR)) && !g->h[k].run && g->h[k].count) {
+            LOGD(g->name, "T2%c external start (camera frame), %u ticks", 'A' + k, g->h[k].count);
+            half_set_run(g, k, true);
+        }
+}
+uint64_t gptu0_split_starts(int k) { return gptu[0].h[k & 1].starts; }
+
 static void check_modes(gptu_t *g)
 {
     uint32_t irs = g->w[GPTU_T01IRS / 4], srsel = g->w[GPTU_SRSEL / 4];
     if (((irs & 0xFF) != T0_CONCAT_MASK || ((irs >> 8) & 0xFF) != T0_CONCAT_MASK) && (irs & 0xFFFF) &&
         log_once(0x4750000000000000ull | (uint64_t)g->base << 8 | 1))
         LOGW(g->name, "T01IRS %08x: only 32-bit concatenated T0/T1 are modelled (pc=%08x)", irs, bus_cur_pc);
-    if (srsel && srsel != 0x7EC && log_once(0x4750000000000000ull | (uint64_t)g->base << 8 | 2))
+    if (srsel && srsel != 0x7EC && !t2_split(g) && log_once(0x4750000000000000ull | (uint64_t)g->base << 8 | 2))
         LOGW(g->name, "SRSEL %08x: routing modelled as T0->SRC7, T1->SRC6, T2->SRC5 (pc=%08x)", srsel, bus_cur_pc);
 }
 
@@ -161,7 +242,7 @@ static uint32_t gptu_read(void *o, uint32_t off, unsigned size)
     case GPTU_T1DCBA: v = cur_count(g, 1); break;
     case GPTU_T0RDCBA: v = g->t[0].reload; break;
     case GPTU_T1RDCBA: v = g->t[1].reload; break;
-    case GPTU_T2: v = cur_count(g, 2); break;
+    case GPTU_T2: v = t2_split(g) ? (uint32_t)half_count(g, 1) << 16 | half_count(g, 0) : cur_count(g, 2); break;
     case GPTU_T012RUN: v = g->run_reg; break;
     case GPTU_SRC0: case GPTU_SRC1: case GPTU_SRC2: case GPTU_SRC3:
     case GPTU_SRC4: case GPTU_SRC5: case GPTU_SRC6: case GPTU_SRC7:
@@ -182,10 +263,21 @@ static void gptu_write(void *o, uint32_t off, uint32_t val, unsigned size)
         for (int i = 0; i < 3; i++) sync_timer(g, i);
         pmod_clc_set(&g->clc, v);
         for (int i = 0; i < 3; i++) schedule(g, i);
+        for (int k = 0; k < 2; k++) half_schedule(g, k);
         return;
     }
     case GPTU_ID: return;
-    case GPTU_T0DCBA: case GPTU_T1DCBA: case GPTU_T2: {
+    case GPTU_T2:
+        if (t2_split(g)) {
+            for (int k = 0; k < 2; k++) {
+                g->h[k].count = (uint16_t)(v >> (16 * k));
+                g->h[k].since = host_now_ns();
+                half_schedule(g, k);
+            }
+            return;
+        }
+        /* fall through */
+    case GPTU_T0DCBA: case GPTU_T1DCBA: {
         int i = a == GPTU_T0DCBA ? 0 : a == GPTU_T1DCBA ? 1 : 2;
         g->t[i].count = v;
         g->t[i].since = host_now_ns();
@@ -206,7 +298,12 @@ static void gptu_write(void *o, uint32_t off, uint32_t val, unsigned size)
         check_modes(g);
         set_run(g, 0, r & GPTU_T012RUN_T0ARUN);
         set_run(g, 1, r & GPTU_T012RUN_T1ARUN);
-        set_run(g, 2, r & GPTU_T012RUN_T2ARUN);
+        if (t2_split(g)) {
+            g->run_reg = r & ~(GPTU_T012RUN_T2ARUN | GPTU_T012RUN_T2BRUN);
+            g->run_reg |= (g->h[0].run ? GPTU_T012RUN_T2ARUN : 0) | (g->h[1].run ? GPTU_T012RUN_T2BRUN : 0);
+            half_set_run(g, 0, r & GPTU_T012RUN_T2ARUN);
+            half_set_run(g, 1, r & GPTU_T012RUN_T2BRUN);
+        } else set_run(g, 2, r & GPTU_T012RUN_T2ARUN);
         LOGD(g->name, "RUN <- %04x -> %04x (CLC %x) pc=%08x", v, r, pmod_clc_get(&g->clc), bus_cur_pc);
         return;
     }
@@ -236,6 +333,7 @@ static void gptu_reset(void)
             g->t[i].count = g->t[i].reload = 0;
         }
         for (int i = 0; i < 8; i++) pmod_src_reset(&g->src[i]);
+        for (int k2 = 0; k2 < 2; k2++) { htimer_stop(g->h[k2].ht); g->h[k2].run = false; g->h[k2].count = 0; }
     }
 }
 
@@ -249,6 +347,7 @@ static int gptu_init(void)
             g->t[i].ht = htimer_new(tn[k][i], expire_cb, &g->t[i]);
             g->t[i].src = 7 - i;
         }
+        for (int j = 0; j < 2; j++) g->h[j].ht = htimer_new(j ? "gptu-t2b" : "gptu-t2a", half_expire_cb, &g->h[j]);
     }
     gptu_reset();
     for (int k = 0; k < 2; k++)
@@ -260,6 +359,9 @@ static void gptu_fini(void)
 {
     for (int k = 0; k < 2; k++) {
         gptu_t *g = &gptu[k];
+        if (g->h[0].starts || g->h[1].starts)
+            LOGI(g->name, "T2 split: T2A %llu starts / %llu underflows, T2B %llu / %llu", (unsigned long long)g->h[0].starts,
+                 (unsigned long long)g->h[0].events, (unsigned long long)g->h[1].starts, (unsigned long long)g->h[1].events);
         if (g->t[0].events || g->t[1].events || g->t[2].events)
             LOGI(g->name, "timer events: T0 %llu, T1 %llu, T2 %llu", (unsigned long long)g->t[0].events,
                  (unsigned long long)g->t[1].events, (unsigned long long)g->t[2].events);

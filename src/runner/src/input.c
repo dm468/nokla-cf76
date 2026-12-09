@@ -11,8 +11,10 @@ static volatile unsigned q_head, q_tail;   /* single consumer (F); producers ser
 static volatile int q_lock;
 static key_sink_fn key_sink;
 static switch_sink_fn sw_sink;
+static key_filter_fn key_filter;
 
 void input_set_sink(key_sink_fn fn) { key_sink = fn; }
+void input_set_key_filter(key_filter_fn fn) { key_filter = fn; }
 void input_set_switch_sink(switch_sink_fn fn) { sw_sink = fn; }
 
 static void push(int kind, int code, int val)
@@ -37,6 +39,7 @@ int input_poll(void)
         int kind = q[t % QLEN].kind, code = q[t % QLEN].code, val = q[t % QLEN].val;
         __atomic_store_n(&q_tail, t + 1, __ATOMIC_RELEASE);
         if (kind == 0) {
+            if (key_filter && key_filter(code, val)) { n++; continue; }   /* taken by the runner (thread F) */
             if (key_sink) key_sink(code, val);
             else LOGW("input", "key %03x %s dropped: no keypad model", code, val ? "down" : "up");
         } else {

@@ -23,6 +23,7 @@ for p in $(pgrep -x el71run); do
     [ "$(cat /proc/$(awk '{ print $4 }' /proc/$p/stat)/comm 2>/dev/null)" != el71run ] && OTHER="$OTHER $p"
 done
 if [ -n "$OTHER" ]; then echo "$(date) watchdog: other el71run session$OTHER running: KaiOS left alone ($1)" >> $D/watchdog.log; exit 0; fi
+echo 0 > /sys/class/leds/flashlight/brightness 2>/dev/null   # EL71 torch/flash LED of the killed runner
 pkill -9 -x evinj    # M2-T5 uinput test device: gone before KaiOS starts
 L=$D/out/$1/evinj.log
 if [ -f $L ] && grep 'nodekey /dev/input/event2' $L | tail -1 | grep -q ' 249 1 ('; then

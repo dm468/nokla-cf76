@@ -33,6 +33,10 @@ int  input_poll(void);                       /* thread F: deliver queued events 
 
 typedef void (*key_sink_fn)(int code, int down);
 void input_set_sink(key_sink_fn fn);         /* keypad model */
+/* runner-side key handling before the keypad model (thread F): return nonzero = the event is taken, the firmware
+ * does not see it (dev/dsp_audio.c: the Nokia volume keys while a Java application is in front) */
+typedef int (*key_filter_fn)(int code, int down);
+void input_set_key_filter(key_filter_fn fn);
 
 /* Separate non-key switches (flip/slider -> GPIO OPEN_CLOSE_SW2 + EXTI), routed the same way. */
 enum { SW_SLIDER = 1 };

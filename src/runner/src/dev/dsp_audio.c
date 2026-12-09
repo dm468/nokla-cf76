@@ -2,8 +2,8 @@
  *
  * One engine: all firmware sound requests come in here (DSP buffer flags COM_SET for the PcmPlayers / ADPCM / MIDI /
  * AMR players, DSP commands for the tone generator, the PASIC key click from dev/pmic.c), are turned into 16-bit PCM
- * and leave through ONE output function, out(): one volume model (src_gain: PASIC speaker amp step for media and
- * the click, DSP voiceband level for AMR and tones), one mixer (src/snd.c: a ring per source, summed at 48 kHz),
+ * and leave through ONE output function, out(): one volume model (src_gain: PASIC speaker amp code for media,
+ * ringtones and Java, DSP voiceband level for AMR and tones), one mixer (src/snd.c: a ring per source, summed at 48 kHz),
  * one clock (the mixer's, which runs just in time on the device clock; the players are paced against their own
  * source's fill, see pace()).  MIDI is one source: SMF rendered by the TinySoundFont synth (dev/midi_synth.c).
  *
@@ -32,6 +32,7 @@
 #include "snd.h"
 #include "decode.h"
 #include "midi_synth.h"
+#include "input.h"
 #include "../../third_party/opencore-amrnb/amrnb/interf_dec.h"
 #include "../../third_party/opencore-amrnb/amrnb/interf_enc.h"
 
@@ -174,54 +175,164 @@ static int find_cb(uint8_t grp, uint16_t *pid, int *line)
 }
 
 /* volume: the firmware sets the loudspeaker amplifier of the PASIC (PMIC D1094xx) per sound: reg 0x50 (0x53: second
- * loudspeaker path) = 0x80 | code, code 0x39 = mute, 0x18 (step 1) .. 0x02 (step 15) as in pmb887x-emu
- * bsp/unit/dsp/audio/board/siemens/el71.c SPEAKER_GAIN_CODES.  Step >= 4 -> full scale, -3 dB per step below
- * (+ EL71_SND_DB); mute (0x39 / bit 7 clear) -> silence (the switch-on melody is muted that way). */
-static int code_step(uint8_t reg)
-{
-    unsigned c = reg & 0x3F;
-    if (!(reg & 0x80) || c >= 0x19) return 0;
-    if (c <= 8) return c < 2 ? 15 : 17 - (int)c;
-    return 8 - (int)(c - 10) / 2;
-}
-static unsigned step_gain(int st)
+ * loudspeaker path) = 0x80 | code, code 0x39 = mute, else the code of OBS volume step 1..15 (pmb887x-emu
+ * bsp/unit/dsp/audio/board/siemens/el71.c SPEAKER_GAIN_CODES): 0x18 0x16 0x14 0x12 0x10 0x0E 0x0C 0x0A 0x08 0x07 .. 0x02.
+ * Which step a sound gets (2026-12-09, PC runs, EL71_PMIC_LOG + EL71_DSPA_CMDLOG):
+ *   ringtones, the switch-on melody, Java (MMAPI players: MIDI/WAV/...), the Volume preview: "Settings > Ringtones >
+ *   Volume" 0..5 -> SoundAE_VolumeTranslationToObs A0595CC4 -> OBS step 0/1/4/8/12/15 -> PASIC 0x50 = b9 (mute) / 98 /
+ *   92 / 8a / 85 / 82, DSP cmd 40 level = step + 1.  Java: jnf_mediaplayer -> Obs_Sound_SetVolumeEx(A0D68100 = that
+ *   step, 0 if "Ringtones > Games" is Off (AUDIO_GAMES_TONE_SETTING; the factory state) or in a silent profile);
+ *   VolumeControl.setLevel(0..100) -> convertVolume A0D681E4 -> step ceil(level x that step / 100);
+ *   the media player: its own step (default 4 = 0x12), side keys +-1 step.
+ * The model: the same number of dB per OBS step, SPEAKER_DB_PER_STEP, step 15 = full scale (the loudest the firmware
+ * asks for): Ringtones volume 1..5 = -16.8 / -13.2 / -8.4 / -3.6 / 0 dB, media player step 4 = -13.2 dB
+ * (EL71_SND_STEP_DB overrides the dB per step, EL71_SND_DB adds an offset to everything).  D1094 has no public
+ * datasheet; the firmware's own spacing of the five Volume levels (1/4/8/12/15 = 3-4 steps apart) suggests even
+ * steps.  Codes between the table entries are interpolated.  Until 2026-12-09 every step >= 4 was full scale (Java/
+ * ringtone Volume 2..5 sounded the same) and the DSP emulation ignored the amp.  mute (0x39 / bit 7 clear) -> silence
+ * (the switch-on melody is muted that way). */
+#define SPEAKER_DB_PER_STEP 1.2
+static double db_q15(double db)
 {
     static double extra_db = 1e9;
     if (extra_db > 1e8) { const char *e = getenv("EL71_SND_DB"); extra_db = e ? atof(e) : 0; }
-    unsigned g = 0;
-    if (st > 0) {
-        /* the media player at full volume uses step 4 (0x12): full scale there, 3 dB less per step below */
-        double db = (st >= 4 ? 0 : (st - 4) * 3.0) + extra_db;
-        double v = 32768.0;
-        for (double d = db; d < 0; d += 1.0) v *= 0.8912509;      /* -1 dB */
-        for (double d = db; d > 0; d -= 1.0) v *= 1.1220185;      /* +1 dB */
-        g = v > 131072 ? 131072 : (unsigned)v;
-    }
-    return g;
+    double v = 32768.0 * __builtin_pow(10.0, (db + extra_db) / 20.0);
+    return v > 131072 ? 131072 : v;
 }
+static double step_db(double step)
+{
+    static double u = -1;
+    if (u < 0) { const char *e = getenv("EL71_SND_STEP_DB"); u = e ? atof(e) : SPEAKER_DB_PER_STEP; if (u < 0) u = 0; }
+    return -(15.0 - (step > 15 ? 15 : step)) * u;
+}
+/* PASIC loudspeaker amp register value -> gain Q15; -1 if the amp is not set to a loudspeaker level */
+static int amp_gain(uint8_t reg)
+{
+    unsigned c = reg & 0x3F;
+    if (!(reg & 0x80) || c >= 0x19) return -1;
+    double st = c <= 2 ? 15 : c <= 8 ? 17.0 - c : 8.0 - (c - 10.0) / 2.0;   /* 0x08 = 9, 0x0A = 8, 0x18 = 1 */
+    return (int)db_q15(step_db(st));
+}
+int dsp_audio_amp_gain(uint8_t r50, uint8_t r53)
+{
+    int a = amp_gain(r50), b = amp_gain(r53);
+    return a > b ? a : b;
+}
+/* OBS volume step 0..15 (DSP cmd 40 level - 1) -> gain Q15 on the same curve as the loudspeaker amp */
+unsigned dsp_audio_step_gain(int st)
+{
+    if (st <= 0) return 0;
+    return (unsigned)db_q15(step_db(st));
+}
+/* the media/Java/ringtone sources: the loudspeaker amp (muted, 0x39 or bit 7 clear -> silence) */
 static unsigned speaker_gain(void)
 {
-    static int last = -1;
-    int a = code_step(pmic_reg(0x50)), b = code_step(pmic_reg(0x53)), st = a > b ? a : b;
-    unsigned g = step_gain(st);
-    if (st != last) {
-        LOGI("dspa", "volume: PASIC 50=%02x 53=%02x -> step %d/15, gain %u/32768", pmic_reg(0x50), pmic_reg(0x53), st, g);
-        last = st;
+    static int last = -2;
+    uint8_t r50 = pmic_reg(0x50), r53 = pmic_reg(0x53);
+    int g = dsp_audio_amp_gain(r50, r53);
+    if (g != last) {
+        LOGI("dspa", "volume: PASIC 50=%02x 53=%02x -> gain %d/32768 (%.1f dB)", r50, r53, g < 0 ? 0 : g,
+             g > 0 ? 20 * __builtin_log10(g / 32768.0) : -99.0);
+        last = g;
     }
-    return g;
+    return g < 0 ? 0 : (unsigned)g;
+}
+/* the old voiceband curve, kept for the tone generator (key tones/beeps, matched to the real DSP at level >= 5):
+ * level >= 5 full scale, -3 dB per level below */
+static unsigned tone_gain(int level)
+{
+    if (level <= 1) return 0;
+    return (unsigned)db_q15(level >= 5 ? 0 : (level - 5) * 3.0);
+}
+
+/* ---- Java volume on the Nokia volume keys (2026-12-09) ----
+ * The firmware gives a running Java application no volume keys: in a MIDlet VOL+/VOL- change neither the PASIC amp nor
+ * DSP cmd 40 and show nothing (PC runs, NY Nights).  The Java volume of the firmware is "Settings > Ringtones >
+ * Volume" (AUDIO_SYSTEMVOLUME, shared with the ringtones) with "Ringtones > Games" on/off (AUDIO_GAMES_TONE_SETTING,
+ * off in the factory state: Java silent), and the MIDlet's own VolumeControl.  So the runner takes the volume keys
+ * while the top CSM is the Java application (CSM_root A8E90098 -> csm_q +8 -> csm.last +12 -> constr +8 == A0C5DA40,
+ * builds/CSMlist.txt "Java application"; the EL71 main menu is a MIDlet with that descriptor too, so the CSM must also
+ * be the CSM of a MIDlet isolate other than the menu's in the midlet manager's table; PC runs 2026-12-09) and turns
+ * them into a trim on top of the firmware volume of every sound played while Java is in front: 3 dB per press,
+ * -30 .. +12 dB (never above full scale: up to the loudest step the firmware has), one press below -30 dB = mute.
+ * The firmware's own "off" stays off.  Kept for the whole session (the next Java start too).  EL71_JAVA_VOLKEYS=0:
+ * the keys go to the firmware as before. */
+#define CSM_ROOT 0xA8E90098u
+#define CSM_JAVA_DESC 0xA0C5DA40u
+#define MIDMGR 0xA8EBC4F8u            /* midlet manager (DAT_a0a11c80): +4 the menu's isolate, +0x14 -> CSM id[16] */
+#define JTRIM_STEP_DB 3
+#define JTRIM_MAX 4                  /* +12 dB */
+#define JTRIM_MUTE (-11)             /* below -30 dB */
+static volatile int jtrim;           /* 3-dB steps, JTRIM_MUTE..JTRIM_MAX */
+static volatile int java_front;      /* the top CSM is the Java application (thread F, polled) */
+static htimer_t *jfront_t;
+static inline uint32_t rdg32(uint32_t a) { return mem_readable(a, 4) ? *(volatile uint32_t *)(uintptr_t)a : 0; }
+bool dsp_audio_java_front(void)
+{
+    uint32_t q = rdg32(CSM_ROOT + 8), top = q ? rdg32(q + 12) : 0;
+    if (!top || rdg32(top + 8) != CSM_JAVA_DESC) return false;
+    /* the EL71 menu is a MIDlet too (MenuContainer, same CSM descriptor): the top CSM must be the CSM of a MIDlet
+     * isolate other than the menu's (MidletManager_storeCsmHandleForIsolateId A0B9CFAC) */
+    uint32_t id = rdg32(top + 12), tab = rdg32(MIDMGR + 0x14), menu = rdg32(MIDMGR + 4);
+    if (!id || !tab) return false;
+    for (uint32_t i = 0; i < 16; i++)
+        if (i != menu && rdg32(tab + i * 4) == id) return true;
+    return false;
+}
+static void jfront_tick(void *o)
+{
+    int f = dsp_audio_java_front();
+    if (f != java_front) {
+        LOGI("dspa", "Java application %s (Java volume trim %+d dB%s)", f ? "in front" : "left the front",
+             jtrim * JTRIM_STEP_DB, jtrim <= JTRIM_MUTE ? ", muted" : "");
+        java_front = f;
+    }
+    htimer_mod_in(jfront_t, 200000000ull);
+}
+/* a firmware gain (Q15) with the Java trim (while Java is in front); any thread */
+unsigned dsp_audio_java_trim(unsigned g)
+{
+    int t = jtrim;
+    if (!java_front || !t || !g) return g;
+    if (t <= JTRIM_MUTE) return 0;
+    double v = g * __builtin_pow(10.0, t * JTRIM_STEP_DB / 20.0), cap = g > 32768 ? g : 32768;
+    return (unsigned)(t > 0 && v > cap ? cap : v);
+}
+int dsp_audio_java_trim_db(void) { return jtrim <= JTRIM_MUTE ? -99 : jtrim * JTRIM_STEP_DB; }
+/* input filter (thread F): VOL+/VOL- while Java is in front -> trim; the release of a taken press is taken too */
+int dsp_audio_volkey(int code, int down)
+{
+    static bool taken[2];
+    static int enabled = -1;
+    if (code != EKEY_VOL_UP && code != EKEY_VOL_DOWN) return 0;
+    int i = code == EKEY_VOL_DOWN;
+    if (!down) { bool t = taken[i]; taken[i] = false; return t; }
+    if (enabled < 0) { const char *e = getenv("EL71_JAVA_VOLKEYS"); enabled = !e || atoi(e) != 0; }
+    if (!enabled || !dsp_audio_java_front()) return 0;
+    taken[i] = true;
+    java_front = 1;
+    int t = jtrim + (i ? -1 : 1);
+    jtrim = t < JTRIM_MUTE ? JTRIM_MUTE : t > JTRIM_MAX ? JTRIM_MAX : t;
+    if (jtrim <= JTRIM_MUTE) LOGI("dspa", "Java volume (Nokia volume keys): muted");
+    else LOGI("dspa", "Java volume (Nokia volume keys): %+d dB", jtrim * JTRIM_STEP_DB);
+    return 1;
 }
 
 /* ---- the engine's output: one volume model, one entry to the mixer ---- */
 /* gain of a source (Q15) by the firmware's level semantics:
- *   media (PcmPlayer, ADPCM, MIDI): PASIC loudspeaker amp reg 0x50/0x53 step (the firmware sets it per sound);
- *   voiceband (AMR, tone generator): DSP cmd 40 level (the PASIC amp is muted then, 0x99);
- *   key click: generated in the PASIC, its tone level is in the waveform (dsp_audio_click) -> unity */
+ *   media (PcmPlayer, ADPCM, MIDI: media player, ringtones, Java): PASIC loudspeaker amp reg 0x50/0x53 (set per sound);
+ *   AMR (voiceband player; the PASIC amp is muted then, 0x99): DSP cmd 40 level on the same curve (same media step ->
+ *   same loudness as an MP3);
+ *   tone generator: DSP cmd 40 level, old curve (tone_gain);
+ *   key click: generated in the PASIC, its tone level is in the waveform (dsp_audio_click) -> unity;
+ *   all but the click: x the Java trim of the Nokia volume keys while a Java application is in front */
 static unsigned src_gain(int sch)
 {
     switch (sch) {
-    case SND_CH_AMR: case SND_CH_TONE: return step_gain(da.vb_level - 1);
-    case SND_CH_CLICK: return step_gain(4);
-    default: return speaker_gain();
+    case SND_CH_AMR: return dsp_audio_java_trim(dsp_audio_step_gain(da.vb_level - 1));
+    case SND_CH_TONE: return dsp_audio_java_trim(tone_gain(da.vb_level));
+    case SND_CH_CLICK: return (unsigned)db_q15(0);
+    default: return dsp_audio_java_trim(speaker_gain());
     }
 }
 static void out(int sch, const int16_t *pcm, unsigned frames, unsigned ch, unsigned rate)
@@ -727,7 +838,8 @@ void dsp_audio_cmd(int pipe, int16_t cmd, const uint16_t *par)
     if (pipe == 2 && cmd == 25) rec_cmd(par);
     if (pipe == 1 && cmd == 40 && (par[0] & 0x4000) && par[3] != da.vb_level) {
         da.vb_level = par[3];
-        LOGI("dspa", "voiceband volume: level %d -> gain %u/32768", da.vb_level, step_gain(da.vb_level - 1));
+        LOGI("dspa", "voiceband volume: level %d -> AMR gain %u/32768, tones %u/32768", da.vb_level,
+             dsp_audio_step_gain(da.vb_level - 1), tone_gain(da.vb_level));
     }
     if (getenv("EL71_DSPA_CMDLOG") || cmd == 52 || cmd == 18)   /* AFE_REG_UPDATE (voiceband volume), VB_START_TONE */
         LOGI("dspa", "pipe %d cmd %d: %04x %04x %04x %04x %04x %04x pc=%08x", pipe, cmd, par[0], par[1], par[2], par[3],
@@ -740,6 +852,9 @@ static int da_init(void)
 {
     da.t = htimer_new("dsp-audio", consume, NULL);
     da.vb_level = 4;
+    jfront_t = htimer_new("java-front", jfront_tick, NULL);
+    htimer_mod_in(jfront_t, 200000000ull);
+    input_set_key_filter(dsp_audio_volkey);
     return 0;
 }
 static void da_fini(void)
