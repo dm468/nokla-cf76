@@ -9,10 +9,13 @@
 #include "decode.h"
 #include "log.h"
 #include "sysregs.h"
+#include "baseband.h"
 
 #define PMIC_ADDR       0x31
 #define REG_POWER       0x0E
 #define POWER_OFF_BIT   0x04
+#define REG_MONO_CONTROL 0x42
+#define MONO_KEY_CLICK_EN 0x08
 /* Register 0x05 = reason of the last power-down, read once at boot (0.9 s, A0561038 -> A04FD4E8 -> callback
  * A05610B8 via the decode at A057D104): 0x00 No_Reason_Stored, 0x01 Overvoltage_VBATT, 0x02 WatchDog_max_Time,
  * 0x04 WatchDog_min_Time, 0x08 Shutdown_By_Register, 0x10 Undervoltage_REG_1, 0x20 Undervoltage_REG_2a, 0x40
@@ -81,6 +84,9 @@ static int pmic_send(void *o, uint8_t b)
     if (old != b) { if (wlog) LOGI("pmic", "W %02x <- %02x (was %02x) pc=%08x", r, b, old, bus_cur_pc);
                     else LOGD("pmic", "W %02x <- %02x (was %02x) pc=%08x", r, b, old, bus_cur_pc); }
     if (pmic_write_hook) pmic_write_hook(r, b);
+    /* D1094XX_MONO_CONTROL_KEY_CLICK_EN: the firmware's key click (P_PlayClick A06E2886 writes it on every key press,
+     * the bit stays set in its shadow) -> one click per write (dev/dsp_audio.c) */
+    if (r == REG_MONO_CONTROL && (b & MONO_KEY_CLICK_EN)) dsp_audio_click();
     if (r == REG_POWER && (b & POWER_OFF_BIT) && !(old & POWER_OFF_BIT)) {
         LOGW("pmic", "PowerOff requested (reg %02x <- %02x) pc=%08x", r, b, bus_cur_pc);
         if (pmic_poweroff_exits) runner_exit(EXIT_GUEST_POWEROFF);

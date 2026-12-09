@@ -1,7 +1,18 @@
-/* snd.c — host sound sink (snd.h): SPSC ring of 48 kHz stereo S16 frames filled by thread F (snd_push, linear
- * resampling), drained by thread "snd" into a raw ALSA PCM device (no libtinyalsa: plain ioctls, static build),
- * a raw file, or nowhere (null sink, real-time paced).  The device is opened on the first sound and closed after
- * ~0.4 s of silence, so it is held only while EL71 plays something. */
+/* snd.c — host sound sink (snd.h): a mixer of SND_NCH sources.  Each source (DSP stub: every PcmPlayer, ADPCM, MIDI,
+ * AMR, tone generator, PASIC key click; DSP LLE: its i2s2 / AFE outputs) has its own SPSC ring of 48 kHz stereo S16
+ * frames, filled by its producer thread (snd_push_ch: linear resampling, the source's gain applied there), and the
+ * thread "snd" mixes all of them (sum with saturation) one 20 ms period at a time with one clock (the device, or real
+ * time for the null/file/wav sinks) into a raw ALSA PCM device, a raw file, a WAV file or nowhere.  Concurrent sounds
+ * overlap instead of queueing behind each other.  The device is opened on the first sound and closed after ~0.4 s of
+ * silence, so it is held only while EL71 plays something.
+ * A source starts contributing when its start threshold is buffered (one period; the DSP LLE outputs two: that
+ * thread runs in bursts) or its producer has paused for 25 ms (short sounds, e.g. an 8 ms click); a source that runs
+ * dry in a period is padded with silence and stops (counted per source).
+ * Clock: the mixer runs just in time, when the device holds at most LEAD frames (ALSA: SNDRV_PCM_IOCTL_DELAY; the
+ * file/wav/null sinks emulate a device at real time).  The old sink copied the ring into the device as fast as the
+ * 4-period ALSA buffer took it: at every device (re)open it wrote ~80 ms at once, before a real-time producer (the
+ * DSP LLE i2s2, a tone) had delivered them, so the start of a short sound came out chopped into pieces with silence
+ * between them (heard as a stuttering / repeated key tone, 2026-12-09). */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,13 +31,23 @@
 
 const char *snd_opt;
 
-#define RING_FRAMES (1u << 15)          /* 0.68 s */
+#define RING_FRAMES (1u << 15)          /* 0.68 s per source */
 #define PERIOD 960u                     /* 20 ms */
 #define PERIODS 4u
 #define IDLE_CLOSE_PERIODS 20u          /* 0.4 s of silence -> close the device */
 
-static int16_t ring[RING_FRAMES * 2];
-static volatile uint32_t ring_w, ring_r;   /* frame counters; F writes ring_w, snd writes ring_r */
+static const char *const ch_name[SND_NCH] = { "main", "lle2", "pcm0", "pcm1", "pcm2", "adpcm", "midi", "amr", "tone",
+                                              "click" };
+static struct chan {
+    int16_t ring[RING_FRAMES * 2];
+    volatile uint32_t w, r;             /* frame counters; the producer writes w, thread snd writes r */
+    struct { unsigned rate, ch; uint32_t pos; int32_t prev[2]; } rs;   /* resampler (producer thread) */
+    bool active;                        /* thread snd: contributing to the mix */
+    uint32_t seen_w;                    /* thread snd: w at the last look, and when it last changed */
+    uint64_t seen_ns;
+    uint64_t pushed, dropped, mixed, starts, underruns;
+} chs[SND_NCH];
+static volatile uint32_t push_seq;      /* futex word: bumped on every push */
 static snd_stats_t st;
 static volatile uint32_t sleeping;
 static int started;
@@ -35,44 +56,143 @@ static FILE *wav_f;                     /* SINK_WAV: header rewritten on idle an
 static uint64_t wav_frames;
 static const char *sink_path;
 
-/* resampler state (thread F) */
-static struct { unsigned rate, ch; uint32_t pos; int32_t prev[2]; } rs;
-
 const snd_stats_t *snd_get_stats(void) { return &st; }
-unsigned snd_fill_frames(void) { return ring_w - ring_r; }
-
-void snd_push(const int16_t *pcm, unsigned frames, unsigned ch, unsigned rate, unsigned gain_q15)
+unsigned snd_fill_ch(int c) { return (unsigned)c < SND_NCH ? chs[c].w - chs[c].r : 0; }
+unsigned snd_fill_frames(void)
 {
-    if (!started || !frames) return;
+    unsigned m = 0;
+    for (int c = 0; c < SND_NCH; c++) { unsigned f = chs[c].w - chs[c].r; if (f > m) m = f; }
+    return m;
+}
+
+void snd_push_ch(int c, const int16_t *pcm, unsigned frames, unsigned ch, unsigned rate, unsigned gain_q15)
+{
+    if (!__atomic_load_n(&started, __ATOMIC_ACQUIRE) || !frames || (unsigned)c >= SND_NCH) return;
+    struct chan *k = &chs[c];
     if (ch < 1 || ch > 2) ch = 1;
     if (rate < 4000 || rate > 96000) rate = 8000;
-    if (rate != rs.rate || ch != rs.ch) { rs.rate = rate; rs.ch = ch; rs.pos = 0; rs.prev[0] = rs.prev[1] = 0; }
-    uint32_t step = (uint32_t)(((uint64_t)rate << 16) / SND_RATE);
-    uint32_t w = ring_w, room = RING_FRAMES - (w - ring_r);
-    while ((rs.pos >> 16) < frames) {
-        unsigned i = rs.pos >> 16, f = rs.pos & 0xFFFF;
+    if (rate != k->rs.rate || ch != k->rs.ch) { k->rs.rate = rate; k->rs.ch = ch; k->rs.pos = 0; k->rs.prev[0] = k->rs.prev[1] = 0; }
+    uint32_t step = (uint32_t)(((uint64_t)rate << 16) / SND_RATE), np = 0, nd = 0;
+    uint32_t w = k->w, room = RING_FRAMES - (w - __atomic_load_n(&k->r, __ATOMIC_ACQUIRE));
+    while ((k->rs.pos >> 16) < frames) {
+        unsigned i = k->rs.pos >> 16, f = k->rs.pos & 0xFFFF;
         int32_t o[2];
-        for (unsigned c = 0; c < 2; c++) {
-            unsigned cc = c < ch ? c : 0;
-            int32_t a = i ? pcm[(i - 1) * ch + cc] : rs.prev[cc], b = pcm[i * ch + cc];
+        for (unsigned cc = 0; cc < 2; cc++) {
+            unsigned sc = cc < ch ? cc : 0;
+            int32_t a = i ? pcm[(i - 1) * ch + sc] : k->rs.prev[sc], b = pcm[i * ch + sc];
             int32_t v = a + (int32_t)(((int64_t)(b - a) * f) >> 16);
             v = (int32_t)(((int64_t)v * gain_q15) >> 15);
-            o[c] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+            o[cc] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
         }
         if (room) {
-            ring[(w & (RING_FRAMES - 1)) * 2] = (int16_t)o[0];
-            ring[(w & (RING_FRAMES - 1)) * 2 + 1] = (int16_t)o[1];
+            k->ring[(w & (RING_FRAMES - 1)) * 2] = (int16_t)o[0];
+            k->ring[(w & (RING_FRAMES - 1)) * 2 + 1] = (int16_t)o[1];
             w++, room--;
-            st.pushed++;
-        } else st.dropped++;
-        rs.pos += step;
+            k->pushed++, np++;
+        } else k->dropped++, nd++;
+        k->rs.pos += step;
     }
-    rs.pos -= frames << 16;
-    for (unsigned c = 0; c < ch; c++) rs.prev[c] = pcm[(frames - 1) * ch + c];
-    if (ch == 1) rs.prev[1] = rs.prev[0];
-    __atomic_store_n(&ring_w, w, __ATOMIC_RELEASE);
+    k->rs.pos -= frames << 16;
+    for (unsigned cc = 0; cc < ch; cc++) k->rs.prev[cc] = pcm[(frames - 1) * ch + cc];
+    if (ch == 1) k->rs.prev[1] = k->rs.prev[0];
+    __atomic_store_n(&k->w, w, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&st.pushed, np, __ATOMIC_RELAXED);
+    if (nd) __atomic_fetch_add(&st.dropped, nd, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&push_seq, 1, __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&sleeping, 0, __ATOMIC_ACQ_REL))   /* signal-handler safe wake-up (thread F traps) */
-        syscall(SYS_futex, &ring_w, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        syscall(SYS_futex, &push_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+void snd_push(const int16_t *pcm, unsigned frames, unsigned ch, unsigned rate, unsigned gain_q15)
+{
+    snd_push_ch(SND_CH_MAIN, pcm, frames, ch, rate, gain_q15);
+}
+
+/* thread snd: mix one period of every source into out; returns the frames of real (non-padded) sound */
+static uint64_t now_ns(void);
+/* test knob EL71_SND_TAP=PREFIX: every source's contribution to each mixed period -> PREFIX.<source>.raw (s16le
+ * stereo 48 kHz, zeros where it was silent; same timeline as the sink), to check the mix against its sources */
+static FILE *tap_f[SND_NCH];
+static int tap_on = -1;
+static void tap_write(int c, const int16_t *ring, uint32_t r, unsigned n)
+{
+    static int16_t t[PERIOD * 2];
+    if (!tap_f[c]) {
+        char path[512];
+        snprintf(path, sizeof path, "%s.%s.raw", getenv("EL71_SND_TAP"), ch_name[c]);
+        if (!(tap_f[c] = fopen(path, "wb"))) return;
+        static int16_t z[PERIOD * 2];       /* align the file to the sink timeline */
+        for (uint64_t i = 0; i < st.written / PERIOD; i++) fwrite(z, 4, PERIOD, tap_f[c]);
+    }
+    memset(t, 0, sizeof t);
+    for (unsigned i = 0; i < n; i++) {
+        unsigned j = ((r + i) & (RING_FRAMES - 1)) * 2;
+        t[i * 2] = ring[j], t[i * 2 + 1] = ring[j + 1];
+    }
+    fwrite(t, 4, PERIOD, tap_f[c]);
+}
+static unsigned mix_period(int16_t *out)
+{
+    static int32_t acc[PERIOD * 2];
+    unsigned most = 0;
+    uint64_t now = now_ns();
+    if (tap_on < 0) tap_on = getenv("EL71_SND_TAP") != NULL;
+    memset(acc, 0, sizeof acc);
+    for (int c = 0; c < SND_NCH; c++) {
+        struct chan *k = &chs[c];
+        uint32_t w = __atomic_load_n(&k->w, __ATOMIC_ACQUIRE), r = k->r, avail = w - r;
+        unsigned n = 0;
+        if (w != k->seen_w) k->seen_w = w, k->seen_ns = now;
+        if (!k->active && avail) {
+            unsigned start = (c == SND_CH_MAIN || c == SND_CH_LLE2) ? 2 * PERIOD : PERIOD;
+            /* a stream still coming in buffers its start threshold first; a paused producer plays what it has */
+            if (avail >= start || now - k->seen_ns >= 25000000ull) k->active = true, k->starts++;
+        }
+        if (k->active) {
+            n = avail < PERIOD ? avail : PERIOD;
+            for (unsigned i = 0; i < n; i++) {
+                unsigned j = ((r + i) & (RING_FRAMES - 1)) * 2;
+                acc[i * 2] += k->ring[j];
+                acc[i * 2 + 1] += k->ring[j + 1];
+            }
+            k->mixed += n;
+            if (n < PERIOD) {               /* ran dry: silence for the rest, wait for a new start */
+                k->active = false;
+                if (n && now - k->seen_ns < 25000000ull) k->underruns++;   /* still streaming: a real gap */
+            }
+            if (n > most) most = n;
+        }
+        if (tap_on && (n || tap_f[c])) tap_write(c, k->ring, r, n);
+        if (n) __atomic_store_n(&k->r, r + n, __ATOMIC_RELEASE);
+    }
+    for (unsigned i = 0; i < PERIOD * 2; i++)
+        out[i] = (int16_t)(acc[i] > 32767 ? 32767 : acc[i] < -32768 ? -32768 : acc[i]);
+    if (most < PERIOD) st.silence += PERIOD - most;
+    return most;
+}
+static unsigned lead_frames(void)
+{
+    static unsigned lead;
+    if (!lead) { const char *e = getenv("EL71_SND_LEAD_MS"); lead = e && atoi(e) > 0 ? (unsigned)atoi(e) * (SND_RATE / 1000) : 2 * PERIOD; }
+    return lead;
+}
+static bool any_pending(void)
+{
+    for (int c = 0; c < SND_NCH; c++)
+        if (__atomic_load_n(&chs[c].w, __ATOMIC_ACQUIRE) != chs[c].r) return true;
+    return false;
+}
+static void drop_all(void)
+{
+    for (int c = 0; c < SND_NCH; c++) { __atomic_store_n(&chs[c].r, __atomic_load_n(&chs[c].w, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE); chs[c].active = false; }
+}
+void snd_log_stats(void)
+{
+    for (int c = 0; c < SND_NCH; c++)
+        if (chs[c].pushed || chs[c].dropped)
+            LOGI("snd", "source %-5s: pushed %llu, mixed %llu, dropped %llu (ring full), starts %llu, ran dry %llu",
+                 ch_name[c], (unsigned long long)chs[c].pushed, (unsigned long long)chs[c].mixed,
+                 (unsigned long long)chs[c].dropped, (unsigned long long)chs[c].starts,
+                 (unsigned long long)chs[c].underruns);
 }
 
 void snd_flush_hint(void) {}
@@ -195,43 +315,63 @@ static void *snd_thread(void *arg)
     unsigned idle = 0;
     uint64_t next = 0;
     for (;;) {
-        uint32_t r = ring_r, avail = __atomic_load_n(&ring_w, __ATOMIC_ACQUIRE) - r;
         bool active = (sink == SINK_ALSA && fd >= 0) || (sink != SINK_ALSA && next);
-        if (!avail && !active) {            /* idle: sleep until a push */
-            uint32_t seen = r;
+        if (!active && !any_pending()) {    /* idle: sleep until a push */
+            uint32_t seen = __atomic_load_n(&push_seq, __ATOMIC_SEQ_CST);
             __atomic_store_n(&sleeping, 1, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&ring_w, __ATOMIC_SEQ_CST) == seen) {
+            if (!any_pending()) {
                 struct timespec ts = { 1, 0 };
-                syscall(SYS_futex, &ring_w, FUTEX_WAIT_PRIVATE, seen, &ts, NULL, 0);
+                syscall(SYS_futex, &push_seq, FUTEX_WAIT_PRIVATE, seen, &ts, NULL, 0);
             }
             idle = 0;
             continue;
         }
-        unsigned n = avail < PERIOD ? avail : PERIOD;
-        for (unsigned i = 0; i < n; i++) {
-            buf[i * 2] = ring[((r + i) & (RING_FRAMES - 1)) * 2];
-            buf[i * 2 + 1] = ring[((r + i) & (RING_FRAMES - 1)) * 2 + 1];
+        if (sink == SINK_ALSA && fd < 0) {
+            fd = alsa_open();
+            if (fd < 0) {
+                if (log_once(0x534E440000000000ull | (unsigned)st.open_err))
+                    LOGW("snd", "cannot open %s: %s (sound dropped)", sink_path, strerror(st.open_err));
+                drop_all();
+                struct timespec ts = { 0, 200000000 };
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            st.opens++;
+            LOGI("snd", "%s open: 48000 Hz, 2 ch, S16_LE, period %u x %u", sink_path, PERIOD, PERIODS);
+            memset(buf, 0, sizeof buf);     /* pre-roll: one period of silence, the device starts at 2 periods */
+            if (alsa_write(fd, buf, PERIOD) < 0) { close(fd); fd = -1; continue; }
+        } else if (sink != SINK_ALSA && !next) {
+            uint64_t t = now_ns();
+            static long open_ms = -1;       /* test knob EL71_SND_OPEN_MS: a device that needs time to open (ALSA) */
+            if (open_ms < 0) { const char *e = getenv("EL71_SND_OPEN_MS"); open_ms = e ? atol(e) : 0; }
+            if (open_ms > 0) {
+                struct timespec ts = { open_ms / 1000, (open_ms % 1000) * 1000000L };
+                nanosleep(&ts, NULL);
+                t = now_ns();
+            }
+            next = t + (uint64_t)PERIOD * 1000000000ull / SND_RATE;   /* emulated device: pre-roll period queued */
         }
-        if (n < PERIOD) {                   /* underflow of the ring: pad with silence */
-            memset(buf + n * 2, 0, (PERIOD - n) * 4);
-            st.silence += PERIOD - n;
+        /* just in time: mix the next period when the device holds at most lead_frames() */
+        for (;;) {
+            long d;
+            if (sink == SINK_ALSA) {
+                long dl = 0;
+                if (ioctl(fd, SNDRV_PCM_IOCTL_DELAY, &dl) < 0) break;   /* not started / xrun: write now */
+                d = dl;
+            } else {
+                uint64_t t = now_ns();
+                if (t > next + 100000000ull) next = t;                   /* way behind (host stall): restart */
+                d = next > t ? (long)((next - t) * SND_RATE / 1000000000ull) : 0;
+            }
+            if (d <= (long)lead_frames()) break;
+            uint64_t ns = (uint64_t)(d - (long)lead_frames()) * 1000000000ull / SND_RATE;
+            if (ns > 20000000ull) ns = 20000000ull;
+            struct timespec ts = { 0, (long)ns };
+            nanosleep(&ts, NULL);
         }
-        __atomic_store_n(&ring_r, r + n, __ATOMIC_RELEASE);
+        unsigned n = mix_period(buf);
         idle = n ? 0 : idle + 1;
         if (sink == SINK_ALSA) {
-            if (fd < 0) {
-                fd = alsa_open();
-                if (fd < 0) {
-                    if (log_once(0x534E440000000000ull | (unsigned)st.open_err))
-                        LOGW("snd", "cannot open %s: %s (sound dropped)", sink_path, strerror(st.open_err));
-                    __atomic_store_n(&ring_r, __atomic_load_n(&ring_w, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                    struct timespec ts = { 0, 200000000 };
-                    nanosleep(&ts, NULL);
-                    continue;
-                }
-                st.opens++;
-                LOGI("snd", "%s open: 48000 Hz, 2 ch, S16_LE, period %u x %u", sink_path, PERIOD, PERIODS);
-            }
             if (alsa_write(fd, buf, PERIOD) < 0) {
                 LOGW("snd", "write failed: %s; closing", strerror(errno));
                 close(fd);
@@ -252,25 +392,10 @@ static void *snd_thread(void *arg)
             } else if (sink == SINK_WAV && wav_f) {
                 fwrite(buf, 4, PERIOD, wav_f);
                 wav_frames += PERIOD;
+                if (wav_frames % (PERIOD * 50) == 0) wav_header();   /* keep the header current (exit mid-sound) */
             }
             st.written += PERIOD;
-            /* real-time pacing like a device */
-            uint64_t t = now_ns();
-            if (!next) {                    /* test knob EL71_SND_OPEN_MS: a device that needs time to open (ALSA) */
-                static long open_ms = -1;
-                if (open_ms < 0) { const char *e = getenv("EL71_SND_OPEN_MS"); open_ms = e ? atol(e) : 0; }
-                if (open_ms > 0) {
-                    struct timespec ts = { open_ms / 1000, (open_ms % 1000) * 1000000L };
-                    nanosleep(&ts, NULL);
-                    t = now_ns();
-                }
-            }
-            if (!next || t > next + 100000000ull) next = t;
             next += (uint64_t)PERIOD * 1000000000ull / SND_RATE;
-            if (next > t) {
-                struct timespec ts = { (time_t)((next - t) / 1000000000ull), (long)((next - t) % 1000000000ull) };
-                nanosleep(&ts, NULL);
-            }
             if (idle >= IDLE_CLOSE_PERIODS) {
                 next = 0;
                 if (f) fflush(f);
@@ -283,8 +408,8 @@ static void *snd_thread(void *arg)
 
 void snd_start(void)
 {
-    if (started) return;
-    started = 1;
+    static int once;
+    if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) return;   /* thread F (stub) and the DSP LLE thread */
     const char *o = snd_opt ? snd_opt : "null";
     if (!strncmp(o, "alsa", 4)) {
         sink = SINK_ALSA;
@@ -298,6 +423,7 @@ void snd_start(void)
         if (!(wav_f = fopen(sink_path, "wb+"))) LOGW("snd", "cannot create %s", sink_path), sink = SINK_NULL;
         else { wav_header(); atexit(wav_atexit); }
     } else sink = SINK_NULL;
+    __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
     if (ipc_spawn("snd", snd_thread, NULL)) LOGW("snd", "cannot start the sound thread");
     LOGI("snd", "sink %s%s%s", sink == SINK_ALSA ? "alsa " : sink == SINK_FILE ? "file " : sink == SINK_WAV ? "wav " : "null",
          sink_path ? sink_path : "", "");

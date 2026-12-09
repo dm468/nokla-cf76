@@ -25,11 +25,18 @@
 P=/data/local/el71n
 export EL71N_DIR=$P
 # extra ELF/Java heap outside the firmware's 16 MB (runner dev/exthp.c; the image must carry patches/exthp.tsv rows):
-# default 87 MB for ELF malloc + 16 MB Java heap; the file $P/NO_EXTHEAP (or EL71_EXTHEAP_MB=0) turns it off
+# one pool of at most 87 MB (two windows 47 + 40 MB); the Java heap is one block of it (<= 45 MB, window 1).
+# Split in $P/mem.conf (MEM_ELF, MEM_JAVA in MB; 'card mem set ELF JAVA', app «Доп. ОЗУ»), default 86 + 0 (Java keeps its own 3.5 MB heap);
+# the file $P/NO_EXTHEAP (or EL71_EXTHEAP_MB=0) turns it off
+MEM_ELF=86; MEM_JAVA=0
+[ -f $P/mem.conf ] && . $P/mem.conf
+if [ -z "${EL71_EXTHEAP_MB:-}" ]; then
+    T=$((MEM_ELF + MEM_JAVA)); [ $MEM_JAVA -gt 0 ] && T=$((T + 1)); [ $T -gt 87 ] && T=87
+    EL71_EXTHEAP_MB=$T; EL71_JAVAHEAP_MB=${EL71_JAVAHEAP_MB:-$MEM_JAVA}
+fi
 if [ -f $P/NO_EXTHEAP ]; then EL71_EXTHEAP_MB=0; EL71_JAVAHEAP_MB=0; fi
-export EL71_EXTHEAP_MB=${EL71_EXTHEAP_MB:-87}
 [ "$EL71_EXTHEAP_MB" = 0 ] && EL71_JAVAHEAP_MB=0
-export EL71_JAVAHEAP_MB=${EL71_JAVAHEAP_MB:-16}
+export EL71_EXTHEAP_MB EL71_JAVAHEAP_MB=${EL71_JAVAHEAP_MB:-0}
 NAME=el71
 OUT=$P/out/$NAME
 WL=/sys/power/wake_lock
@@ -317,14 +324,22 @@ card)
         esac
         if [ -f $P/DSP_LLE ]; then echo "dsp on"; else echo "dsp off"; fi
         ;;
-    mem)    # extra ELF/Java heap (87 + 16 MB; flag $P/NO_EXTHEAP = off; app item «Доп. ОЗУ»); next EL71 start
+    mem)    # extra ELF/Java RAM (flag $P/NO_EXTHEAP = off; split in $P/mem.conf; app «Доп. ОЗУ»); next EL71 start
         case "${3:-get}" in
         on) rm -f $P/NO_EXTHEAP ;;
         off) touch $P/NO_EXTHEAP ;;
+        set)
+            E=${4:-}; J=${5:-}
+            case "$E$J" in ''|*[!0-9]*) echo "error: card mem set ELF_MB JAVA_MB"; exit 1 ;; esac
+            [ $J -le 45 ] || { echo "error: Java at most 45 MB"; exit 1; }
+            [ $((E + J)) -le 86 ] || { echo "error: ELF + Java at most 86 MB"; exit 1; }
+            [ $((E + J)) -gt 0 ] || { echo "error: 0 + 0: use 'card mem off'"; exit 1; }
+            printf 'MEM_ELF=%s\nMEM_JAVA=%s\n' $E $J > $P/mem.conf.tmp && mv -f $P/mem.conf.tmp $P/mem.conf ;;
         get) ;;
-        *) echo "error: card mem [on|off]"; exit 1 ;;
+        *) echo "error: card mem [on|off|set ELF JAVA]"; exit 1 ;;
         esac
-        if [ -f $P/NO_EXTHEAP ]; then echo "mem off"; else echo "mem on"; fi
+        ME=86; MJ=0; [ -f $P/mem.conf ] && { . $P/mem.conf; ME=$MEM_ELF; MJ=$MEM_JAVA; }
+        if [ -f $P/NO_EXTHEAP ]; then echo "mem off elf=$ME java=$MJ"; else echo "mem on elf=$ME java=$MJ"; fi
         ;;
     cable)  # data cable detect: auto (plugged while a PC client is connected) | off (flag $P/NO_CABLE); next EL71 start
         case "${3:-get}" in
@@ -335,7 +350,7 @@ card)
         esac
         if [ -f $P/NO_CABLE ]; then echo "cable off"; else echo "cable auto"; fi
         ;;
-    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]|mem [on|off]|cable [auto|off]"; exit 1 ;;
+    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]|mem [on|off|set ELF JAVA]|cable [auto|off]"; exit 1 ;;
     esac
     ;;
 hook-on)

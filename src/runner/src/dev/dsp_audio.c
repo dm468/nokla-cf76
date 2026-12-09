@@ -1,4 +1,11 @@
-/* dev/dsp_audio.c — the DSP's PCM playback, played by the host (snd.h).
+/* dev/dsp_audio.c — the stub DSP's audio engine: every sound the firmware asks for, played by the host (2026-12-09).
+ *
+ * One engine: all firmware sound requests come in here (DSP buffer flags COM_SET for the PcmPlayers / ADPCM / MIDI /
+ * AMR players, DSP commands for the tone generator, the PASIC key click from dev/pmic.c), are turned into 16-bit PCM
+ * and leave through ONE output function, out(): one volume model (src_gain: PASIC speaker amp step for media and
+ * the click, DSP voiceband level for AMR and tones), one mixer (src/snd.c: a ring per source, summed at 48 kHz),
+ * one clock (the mixer's, which runs just in time on the device clock; the players are paced against their own
+ * source's fill, see pace()).  MIDI is one source: SMF rendered by the TinySoundFont synth (dev/midi_synth.c).
  *
  * Firmware side (fwsrc decomp, a2dp-fw/pcmtap research, ghidra-el71/a2dp.txt):
  *   PcmPlayer players A8F02554 + i*0xAB0 (pid 0x5000+i): +0 pid, +0x28 DSP buffer (ARM address in the DSP shared
@@ -41,7 +48,7 @@ static const unsigned cb_line[3] = { 1, 3, 0 };   /* SCU DSP_SRCn for each table
 
 static struct {
     uint16_t status;                 /* COM_STATUS bits 3..15 we own */
-    struct { bool busy, midi; uint64_t due; int line; uint32_t player; } flag[16];
+    struct { bool busy, midi; uint64_t due; int line, ch; uint32_t player; } flag[16];
     htimer_t *t;
     uint64_t blocks, frames_in, irqs, unknown_flags, late, amr_frames, amr_bad;
     int vb_level;                    /* voiceband volume (pipe 1 cmd 40: p0 0x4000 = on, p3 = level; media player 0..5, 5 = full scale, -3 dB a level) */
@@ -81,9 +88,9 @@ static void consume(void *opaque)
 {
     midi_trace("irq");
     uint64_t now = host_now_ns();
-    unsigned fill = snd_fill_frames();
     for (int n = 0; n < 16; n++) {
         if (!da.flag[n].busy || da.flag[n].due > now) continue;
+        unsigned fill = snd_fill_ch(da.flag[n].ch);      /* this player's own mixer source (see pace()) */
         /* MIDI: the DSP takes the next event block every 20 ms whatever the host sound device does.  The firmware's
          * MIDI hand-shakes run on these interrupts (synth program download of a second player, the end/stop tail
          * A06E3AE8 counts before it reports the end to AuMa); waiting for the host sink (ALSA open/drain) stretched
@@ -192,7 +199,7 @@ static unsigned step_gain(int st)
     }
     return g;
 }
-static unsigned snd_gain(void)
+static unsigned speaker_gain(void)
 {
     static int last = -1;
     int a = code_step(pmic_reg(0x50)), b = code_step(pmic_reg(0x53)), st = a > b ? a : b;
@@ -202,6 +209,34 @@ static unsigned snd_gain(void)
         last = st;
     }
     return g;
+}
+
+/* ---- the engine's output: one volume model, one entry to the mixer ---- */
+/* gain of a source (Q15) by the firmware's level semantics:
+ *   media (PcmPlayer, ADPCM, MIDI): PASIC loudspeaker amp reg 0x50/0x53 step (the firmware sets it per sound);
+ *   voiceband (AMR, tone generator): DSP cmd 40 level (the PASIC amp is muted then, 0x99);
+ *   key click: generated in the PASIC, its tone level is in the waveform (dsp_audio_click) -> unity */
+static unsigned src_gain(int sch)
+{
+    switch (sch) {
+    case SND_CH_AMR: case SND_CH_TONE: return step_gain(da.vb_level - 1);
+    case SND_CH_CLICK: return step_gain(4);
+    default: return speaker_gain();
+    }
+}
+static void out(int sch, const int16_t *pcm, unsigned frames, unsigned ch, unsigned rate)
+{
+    if (!frames) return;
+    snd_start();
+    snd_push_ch(sch, pcm, frames, ch, rate ? rate : 8000, src_gain(sch));
+}
+/* pacing of a block-fed player (one rule for all): ask for the next block in `dur` (the block's length), at once
+ * while its source has less than TARGET_FRAMES buffered (stream start), later when it holds more than that */
+static uint64_t pace(int sch, uint64_t now, uint64_t dur)
+{
+    unsigned fill = snd_fill_ch(sch);
+    if (fill > TARGET_FRAMES) return now + (uint64_t)(fill - TARGET_FRAMES) * 1000000000ull / SND_RATE + 1000000ull;
+    return now + (fill < TARGET_FRAMES ? 1000000ull : dur);
 }
 
 static uint32_t dsp_ptr(uint32_t a)   /* DSP shared RAM pointers: read through the plain-memory alias */
@@ -233,7 +268,7 @@ void dsp_audio_com_set(uint32_t bits)
         unsigned frames = 0, ch = 1, rate = 0;
         uint64_t dur = 0;
         int pi = -1;
-        bool amr_gain = false;
+        int sch = SND_CH_MAIN;           /* mixer source (snd.h) */
         bool midi = false;       /* MIDI: paced by the frames it rendered (none: real time) */   /* voiceband player: the PASIC amp is muted (0x99), volume = DSP cmd 40 level */
         for (int i = 0; i < NPLAYERS; i++) {
             uint32_t p = PLAYER_BASE + (uint32_t)i * PLAYER_SIZE;
@@ -252,6 +287,7 @@ void dsp_audio_com_set(uint32_t bits)
             if (words > 0x800) words = 0x800;
             rd_words(buf, (uint16_t *)pcm, words);
             frames = words / ch;
+            sch = SND_CH_PCM0 + pi;
             if (rate != da.last_rate || ch != da.last_ch)
                 LOGI("dspa", "PcmPlayer %04x flag %d: %u Hz, %u ch, %u words/block, DSP buffer %08x", pid, n, rate, ch,
                      words, buf);
@@ -269,6 +305,7 @@ void dsp_audio_com_set(uint32_t bits)
         } else if (midi_block(n, pcm, &frames, &rate, &ch, &pid, &line)) {
             dur = 20000000ull;
             midi = true;
+            sch = SND_CH_MIDI;
         } else if (n == 9 && !find_cb(0x51, &pid, &line)) {   /* ADPCM player (T_PlayAdpcm): IMA chunks, 20 ms */
             uint32_t st = 0xA8EFB9CCu + (uint32_t)(pid & 0xFF) * 0x21Cu;
             rd_words(rd32(st + 0x124), raw, 0x60);
@@ -278,6 +315,7 @@ void dsp_audio_com_set(uint32_t bits)
                 k = 0;
             }
             frames = (unsigned)k;
+            sch = SND_CH_ADPCM;
             rate = frames ? snap_rate(frames * 50) : 8000;
             dur = 20000000ull;
             if (rate != da.last_rate || ch != da.last_ch)
@@ -309,7 +347,7 @@ void dsp_audio_com_set(uint32_t bits)
             ch = 1;
             rate = 8000;
             dur = 20000000ull;
-            amr_gain = true;
+            sch = SND_CH_AMR;
         } else {
             da.unknown_flags++;
             if (log_once(0xDA50000000000ull | (unsigned)n)) {
@@ -319,8 +357,7 @@ void dsp_audio_com_set(uint32_t bits)
             continue;                    /* not ours: stays 0 in COM_STATUS as before */
         }
         da.last_rate = rate, da.last_ch = ch;
-        snd_start();
-        if (frames) snd_push(pcm, frames, ch, rate ? rate : 8000, amr_gain ? step_gain(da.vb_level - 1) : snd_gain());
+        out(sch, pcm, frames, ch, rate);
         da.blocks++;
         da.frames_in += frames;
         da.status |= (uint16_t)(1u << n);
@@ -328,10 +365,12 @@ void dsp_audio_com_set(uint32_t bits)
         da.flag[n].busy = true;
         da.flag[n].line = line;
         da.flag[n].midi = midi;
+        da.flag[n].ch = sch;
         if (line < 0 && log_once(0xDA51000000000ull | pid))
             LOGW("dspa", "player %04x: no DSP interrupt callback registered - the next block will not come", pid);
         /* ring low (stream start): ask for the next block almost at once */
-        da.flag[n].due = now + (snd_fill_frames() < TARGET_FRAMES && !(midi && !frames) ? 1000000ull : dur);
+        /* MIDI: the DSP takes an event block every 20 ms whatever the host sink does (see consume) */
+        da.flag[n].due = midi ? now + (frames && snd_fill_ch(sch) < TARGET_FRAMES ? 1000000ull : dur) : pace(sch, now, dur);
         arm_timer();
     }
 }
@@ -462,64 +501,113 @@ void dsp_audio_com_clear(uint32_t bits)
 
 /* Tone generator (key tones "Tone", network/alert beeps): pipe 1 cmd 43 with p0 = FFF7 starts two sines, p4/p5 =
  * cos(2 pi f / 8000) in Q15 (digit 5: 3FC4 = 1336 Hz, 694B = 770 Hz), p2 = level (0x0800 for key tones); the same
- * command with p4 = p5 = 0 stops it (key tone: after 0.3 s).  Synthesised here at 8 kHz, 20 ms blocks, volume =
- * voiceband level (cmd 40). */
-static struct { bool on; double c[2], y1[2], y2[2], amp; htimer_t *t; uint64_t n, until; unsigned total; } tg;
+ * command with p4 = p5 = 0 stops it (key tone: after 0.3 s).  Volume = voiceband level (cmd 40).
+ * Matched to the real DSP (2026-12-09, --dsp=lle on the PC, i2s2 at 32 kHz, digits 1/5/9/0 and the Settings preview):
+ * clean sines (images < -59 dB), each sine 2 x level (0x0800 -> ~4000, peak ~8000 for two), no attack ramp, cut at
+ * the stop command (300 ms on, ~1 ms tail of the interpolation filter).  So: synthesised directly at 48 kHz (no
+ * 8 kHz -> 48 kHz linear-interpolation images, which were at -26..-30 dB), 2 x level per sine (was 4 x: +6 dB too
+ * loud), generated against the clock only TONE_LEAD_NS ahead (the old 60 ms ring fill made every tone 360 ms long),
+ * 1 ms fade at the stop. */
+static struct { bool on; double ph[2], w[2], amp; htimer_t *t; uint64_t n, until, t0, done; unsigned total; } tg;
 /* safety (2026-12-07, user report: a shrill endless beep while a Java game hung the UI): a tone the firmware forgets
  * to stop ends by itself after TONE_MAX_NS; single high tones (cf05 = ~2.5 kHz "error" beep) are 12 dB quieter */
 #define TONE_MAX_NS 1500000000ull
+#define TONE_LEAD_NS 30000000ull     /* generated ahead of real time (thread F timer jitter margin) */
+#define TONE_BLK 240                 /* 5 ms at 48 kHz */
+static void tone_gen(int16_t *blk, unsigned n, bool fade)
+{
+    for (unsigned i = 0; i < n; i++) {
+        double v = 0;
+        for (int k = 0; k < 2; k++) {
+            if (tg.w[k] == 0) continue;
+            v += __builtin_sin(tg.ph[k]);
+            tg.ph[k] += tg.w[k];
+            if (tg.ph[k] > 6.283185307179586) tg.ph[k] -= 6.283185307179586;
+        }
+        v *= tg.amp * (fade ? (double)(n - i) / n : 1.0);
+        blk[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+    }
+}
 static void tone_tick(void *o)
 {
     if (!tg.on) return;
-    static int16_t blk[160];
+    static int16_t blk[TONE_BLK];
     uint64_t now = host_now_ns();
     if (now >= tg.until) {
         LOGI("dspa", "tone auto-off after %.1f s (no stop command)", TONE_MAX_NS / 1e9);
         tg.on = false;
         return;
     }
-    while (tg.on && snd_fill_frames() < TARGET_FRAMES) {
-        for (int i = 0; i < 160; i++) {
-            double v = 0;
-            for (int k = 0; k < 2; k++) {
-                if (tg.c[k] == 0) continue;
-                double y = 2 * tg.c[k] * tg.y1[k] - tg.y2[k];
-                tg.y2[k] = tg.y1[k], tg.y1[k] = y;
-                v += y;
-            }
-            v *= tg.amp;
-            blk[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
-        }
-        snd_start();
-        snd_push(blk, 160, 1, 8000, step_gain(da.vb_level - 1));
+    uint64_t due = (now - tg.t0 + TONE_LEAD_NS) * SND_RATE / 1000000000ull;
+    while (tg.done + TONE_BLK <= due && snd_fill_ch(SND_CH_TONE) < TARGET_FRAMES * 2) {
+        tone_gen(blk, TONE_BLK, false);
+        out(SND_CH_TONE, blk, TONE_BLK, 1, SND_RATE);
+        tg.done += TONE_BLK;
         tg.n++;
     }
-    htimer_mod(tg.t, now + 10000000ull);
+    htimer_mod(tg.t, now + 5000000ull);
 }
 static void tone_cmd(const uint16_t *par)
 {
     if (!tg.t) tg.t = htimer_new("dsp-tone", tone_tick, NULL);
     if (!par[4] && !par[5]) {
-        if (tg.on) LOGD("dspa", "tone off (%llu blocks)", (unsigned long long)tg.n);
+        if (tg.on) {
+            static int16_t tail[SND_RATE / 1000];        /* 1 ms fade instead of a hard cut */
+            tone_gen(tail, SND_RATE / 1000, true);
+            out(SND_CH_TONE, tail, SND_RATE / 1000, 1, SND_RATE);
+            LOGD("dspa", "tone off (%llu ms generated)", (unsigned long long)(tg.done * 1000 / SND_RATE));
+        }
         tg.on = false;
         htimer_stop(tg.t);
         return;
     }
+    double c[2];
     for (int k = 0; k < 2; k++) {
         uint16_t q = par[4 + k];
-        tg.c[k] = q ? (int16_t)q / 32768.0 : 0;
-        /* y[n] = sin(n w): start with y[0] = 0, y[-1] = -sin w = -sqrt(1 - c^2) */
-        double c = tg.c[k], sw = c * c < 1 ? __builtin_sqrt(1 - c * c) : 0;
-        tg.y1[k] = 0, tg.y2[k] = q ? -sw : 0;
+        c[k] = q ? (int16_t)q / 32768.0 : 0;
+        /* f = acos(c) * 8000 / 2 pi -> phase step at 48 kHz; sine phase 0 at the start (as the DSP) */
+        tg.w[k] = q ? __builtin_acos(c[k]) * 8000.0 / SND_RATE : 0;
+        if (!tg.on) tg.ph[k] = 0;
     }
-    tg.amp = (par[2] ? par[2] : 0x800) * 4.0;     /* 0x0800 -> 8192 per sine: -6 dBFS peak for two tones */
+    tg.amp = (par[2] ? par[2] : 0x800) * 2.0;     /* 0x0800 -> 4096 per sine, as the real DSP's i2s output */
     /* a single sine above 2 kHz (cos(2 pi f / 8000) < 0) -> quarter amplitude */
-    if ((!tg.c[0] || !tg.c[1]) && (tg.c[0] + tg.c[1]) < 0.0) tg.amp *= 0.25;
+    if ((!c[0] || !c[1]) && (c[0] + c[1]) < 0.0) tg.amp *= 0.25;
     tg.until = host_now_ns() + TONE_MAX_NS;
     if (!tg.on && tg.total++ < 20) LOGI("dspa", "tone on: %04x %04x level %04x", par[4], par[5], par[2]);
+    if (!tg.on) { tg.t0 = host_now_ns(); tg.done = 0; tg.n = 0; }
     tg.on = true;
-    tg.n = 0;
     tone_tick(NULL);
+}
+
+/* Key click (Phone settings > Key tones = "Click"; 2026-12-09).  Not a DSP sound: SoundAE_PlayKeySound A05A365C reads
+ * AUDIO_KEY_TONES (A05A5A78 -> A064174A: 0 off, 1 click, 2 tone/DTMF); click -> A062FBB0 "-> AuMa_KeyClick" ->
+ * A01A7DB6 sends message 9 to the audio driver task T_ADDTHR (A04B233E, queue A8E0A608), case 9 -> A01AF6E2: creates
+ * the player process P_PlayClick (pid 4F00, A06025BC format 0) once and sends it 0x1608 -> A06E2886: init PASIC
+ * registers once (A06E27AC -> A04FC42C: reg 0x44 bits 7..6 = tone level, reg 0x46 = click duration code 4..0 |
+ * modulation 6..5, EEPROM block 0x8C or defaults level 1, duration 7, modulation 3), then pasic_MonoControl A04FCBA8:
+ * reg 0x42 |= 0x08 = D1094XX_MONO_CONTROL_KEY_CLICK_EN, and reg 0x44 gain.  The click is generated by the PASIC itself
+ * (dev/pmic.c calls this on every write of 0x42 with bit 3), so neither the DSP stub nor the DSP emulation sees it:
+ * it is played here in both DSP modes, as its own mixer source (snd.h SND_CH_CLICK), on top of whatever plays.
+ * D1094 has no public datasheet: the sound is an approximation of a short PASIC tick (duration code + 1 ms of a
+ * 2 kHz square burst with a fast decay, amplitude by tone level).  Thread F. */
+void dsp_audio_click(void)
+{
+    static unsigned clicks;
+    uint8_t ctl = pmic_reg(0x46), g2 = pmic_reg(0x44);
+    unsigned dur_ms = (ctl & 0x1F) + 1, level = g2 >> 6;
+    static const double lv[4] = { 0.15, 0.25, 0.4, 0.6 };
+    static int16_t pcm[SND_RATE * 33 / 1000];
+    unsigned n = SND_RATE * dur_ms / 1000;
+    double a = lv[level] * 32767.0, tau = SND_RATE * 0.0025;
+    for (unsigned i = 0; i < n; i++) {
+        double sq = ((i * 2000u * 2u / SND_RATE) & 1) ? -1.0 : 1.0;      /* 2 kHz square */
+        double env = __builtin_exp(-(double)i / tau) * (i < 24 ? i / 24.0 : 1.0);
+        pcm[i] = (int16_t)(sq * env * a);
+    }
+    out(SND_CH_CLICK, pcm, n, 1, SND_RATE);
+    if (clicks++ < 10 || getenv("EL71_DSPA_CMDLOG"))
+        LOGI("dspa", "key click %u (PASIC 42=%02x 44=%02x 46=%02x): %u ms, level %u", clicks, pmic_reg(0x42), g2, ctl,
+             dur_ms, level);
 }
 
 /* MIDI (T_PlayMidi, processes P_PlayMidi0/1 = pid 0x5300/0x5301, group 0x53; RE 2026-12-07, decomp A06E3850 ..
@@ -627,7 +715,12 @@ static bool midi_block(int n, int16_t *pcm, unsigned *frames, unsigned *rate, un
 
 void dsp_audio_cmd(int pipe, int16_t cmd, const uint16_t *par)
 {
-    if (pipe == 0) return;
+    if (pipe == 0) {
+        if (getenv("EL71_DSPA_CMDLOG"))
+            LOGI("dspa", "pipe 0 cmd %d: %04x %04x %04x %04x %04x %04x pc=%08x", cmd, par[0], par[1], par[2], par[3],
+                 par[4], par[5], bus_cur_pc);
+        return;
+    }
     midi_trace("cmd");
     if ((pipe == 1 || pipe == 2) && cmd == 28) midi_chunk();
     if (pipe == 1 && cmd == 43 && par[0] == 0xFFF7) tone_cmd(par);
@@ -652,6 +745,7 @@ static int da_init(void)
 static void da_fini(void)
 {
     const snd_stats_t *s = snd_get_stats();
+    snd_log_stats();
     if (!da.blocks && !da.unknown_flags) return;
     LOGI("dspa", "blocks %llu (%llu frames in), DSP irqs %llu, waits for the sink %llu, unknown flags %llu, AMR frames %llu "
          "(bad %llu)", (unsigned long long)da.blocks, (unsigned long long)da.frames_in, (unsigned long long)da.irqs,

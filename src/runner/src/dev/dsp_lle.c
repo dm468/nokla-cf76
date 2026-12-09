@@ -19,7 +19,8 @@
  *
  * Audio: I2S1/I2S2 TX frames and the AFE EP/EPPA lines -> WAV files (EL71_DSP_WAV=prefix or --dsp-wav, one file
  * per source and format: PREFIX.i2s2.wav, ...) and, if --snd is given, the host sink (snd_push from this thread;
- * in LLE mode dev/dsp_audio.c is not used, so the SPSC ring keeps a single producer). */
+ * each output is its own mixer source with this thread as its single producer; the PASIC key click of
+ * dev/dsp_audio.c is another source, filled by thread F). */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
@@ -186,7 +187,8 @@ static void sink_write(int src, const int16_t *pcm, size_t frames)
     if (snd_opt && s->rate && (src == SRC_I2S2 || src == SRC_AFE_EPPA)) {
         static int started;
         if (!started) { started = 1; snd_start(); }
-        snd_push(pcm, (unsigned)frames, s->ch, s->rate, 32768);
+        /* own mixer source per output (snd.h): i2s2 and the AFE line can run at once */
+        snd_push_ch(src == SRC_I2S2 ? SND_CH_MAIN : SND_CH_LLE2, pcm, (unsigned)frames, s->ch, s->rate, 32768);
     }
 }
 

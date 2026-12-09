@@ -46,6 +46,7 @@ uint32_t dsp_audio_status(void);
 void dsp_audio_fatal_dump(int lvl);   /* at a guest STOP: AuMa handle lists + MIDI players (dev/dsp_audio.c) */
 void dsp_audio_com_clear(uint32_t bits);   /* COM_CLEAR from the ARM (DSP->ARM buffer flags, AMR recorder) */
 void dsp_audio_cmd(int pipe, int16_t cmd, const uint16_t *par);
+void dsp_audio_click(void);   /* PASIC key-click generator triggered (dev/pmic.c: reg 0x42 bit 3 written) */
 
 /* dev/dsp_lle.c: optional DSP low-level emulation (--dsp=lle, --dsp-wav PREFIX); baseband.c delegates the DSP
  * register page to it and shares its RAM alias */

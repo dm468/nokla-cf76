@@ -80,7 +80,7 @@ function render() {
 function go(s) { scr = s; if (scr.sel >= scr.items.length) scr.sel = 0; render(); }
 
 // ---- main
-var mainSel = 0, cardLine = '', cableMode = '', dspMode = '', memMode = '';   // sound always on, microphone on (no switches: user 2026-12-07)
+var mainSel = 0, cardLine = '', cableMode = '', dspMode = '', memMode = '', memElf = 86, memJava = 0;   // sound always on, microphone on (no switches: user 2026-12-07)
 function mainScreen() {
   var c = kv(cardLine);
   var ct = 'Карта памяти' + (c.on === '1' ? ': ' + (c.exists === '1' ? c.size_mb : c.mb) + ' МБ' : c.on === '0' ? ': выкл' : '');
@@ -89,7 +89,7 @@ function mainScreen() {
     items: [{ t: 'Запустить EL71', k: 'run' }, { t: 'Режим прошивки', k: 'flash' }, { t: ct, k: 'card' },
             { t: 'Кабель: ' + (cableMode === 'off' ? 'выкл' : 'авто'), k: 'cable' },
             { t: 'DSP: ' + (dspMode === 'on' ? 'настоящий' : 'замена'), k: 'dsp' },
-            { t: 'Доп. ОЗУ: ' + (memMode === 'off' ? 'выкл' : 'вкл'), k: 'mem' }],
+            { t: 'Доп. ОЗУ: ' + (memMode === 'off' ? 'выкл' : 'эльфам ' + memElf + ', Java ' + memJava + ' МБ'), k: 'mem' }],
     onSel: function (it) {
       mainSel = scr.sel;
       if (busy) return;
@@ -102,14 +102,15 @@ function mainScreen() {
       else if (it.k === 'dsp') show('Звук EL71.\nзамена — свой синтезатор MIDI и генератор тонов, почти не грузит процессор.\n' +
         'настоящий — эмуляция DSP EL71: родной звук MIDI, но ~75 % одного ядра.\nOK — переключить ' +
         '(действует со следующего запуска EL71).');
-      else if (it.k === 'mem') show('Дополнительная оперативная память для эльфов (+87 МБ) и Java (+16 МБ).\nвыкл — только родные 16 МБ ОЗУ EL71.\n' +
-        'OK — переключить (действует со следующего запуска EL71).');
+      else if (it.k === 'mem') show('Дополнительная оперативная память сверх родных 16 МБ EL71: сколько эльфам и сколько Java ' +
+        '(вместе до 86 МБ, Java до 45 МБ).\nOK — настроить (действует со следующего запуска EL71).');
       else show('Карта памяти EL71 (диск 4:\\) — файл-образ в памяти Nokia или на её карте microSD.\nOK — настройки.');
     },
     onKey: function (key, it) {
       if (key === 'Enter') {
         if (it.k === 'card') cardScreen();
-        else if (it.k === 'cable' || it.k === 'dsp' || it.k === 'mem') {
+        else if (it.k === 'mem') memScreen();
+        else if (it.k === 'cable' || it.k === 'dsp') {
           if (busy) return;
           busy = true;
           var arg = it.k === 'cable' ? (cableMode === 'off' ? 'auto' : 'off') :
@@ -146,7 +147,70 @@ function parseModes(out) {
   var m;
   if ((m = /cable (auto|off)/.exec(out || ''))) cableMode = m[1];
   if ((m = /dsp (on|off)/.exec(out || ''))) dspMode = m[1];
-  if ((m = /mem (on|off)/.exec(out || ''))) memMode = m[1];
+  if ((m = /mem (on|off) elf=(\d+) java=(\d+)/.exec(out || ''))) { memMode = m[1]; memElf = +m[2]; memJava = +m[3]; }
+}
+
+// ---- extra RAM: one pool of at most 86 MB, Java heap is one block of it (<= 45 MB)
+var MEM_STEPS = [0, 4, 8, 16, 24, 32, 40, 45, 50, 60, 70, 80, 86];
+var ms = null;
+function memStep(v, dir, max) {
+  var i, n = v;
+  if (dir > 0) { for (i = 0; i < MEM_STEPS.length; i++) if (MEM_STEPS[i] > v) { n = MEM_STEPS[i]; break; } }
+  else { for (i = MEM_STEPS.length - 1; i >= 0; i--) if (MEM_STEPS[i] < v) { n = MEM_STEPS[i]; break; } }
+  return Math.max(0, Math.min(n, max));
+}
+function memScreen() {
+  ms = { on: memMode !== 'off', elf: memElf, java: memJava, sel: 0 };
+  memDraw();
+}
+function memDraw() {
+  go({
+    sel: ms.sel, sk: ['Сохранить', 'ВЫБОР', 'Назад'],
+    items: [
+      { t: 'Доп. ОЗУ: ' + (ms.on ? 'ВКЛ' : 'выкл'), k: 'on' },
+      { t: 'Эльфам: ◀ ' + ms.elf + ' МБ ▶', k: 'elf' },
+      { t: 'Java: ◀ ' + ms.java + ' МБ ▶', k: 'java' },
+      { t: 'Сохранить', k: 'save' }
+    ],
+    onSel: function (it) {
+      ms.sel = scr.sel;
+      var t;
+      if (it.k === 'on') t = 'OK — включить / выключить доп. ОЗУ.\nвыкл — только родные 16 МБ EL71.';
+      else if (it.k === 'elf') t = '◀ ▶ — память для эльфов (malloc).\nСвободно в общем пуле: ' + (86 - ms.java) + ' МБ.';
+      else if (it.k === 'java') t = '◀ ▶ — размер кучи Java (0 = родные 3,5 МБ). До 45 МБ.\nБольше 16 МБ не проверялось: если Java ' +
+        'начнёт падать, верните 16.';
+      else t = 'Сохранить (действует со следующего запуска EL71).';
+      show(t + '\n\nИтого: эльфам ' + ms.elf + ' МБ + Java ' + ms.java + ' МБ = ' + (ms.elf + ms.java) + ' из 86 МБ.', false);
+    },
+    onKey: function (key, it) {
+      if (key === 'Back') { mainScreen(); return; }
+      if (key === 'SoftLeft') { memSave(); return; }
+      if (it.k === 'elf' && (key === 'ArrowRight' || key === 'ArrowLeft')) {
+        ms.elf = memStep(ms.elf, key === 'ArrowRight' ? 1 : -1, 86 - ms.java); memDraw(); return;
+      }
+      if (it.k === 'java' && (key === 'ArrowRight' || key === 'ArrowLeft')) {
+        ms.java = memStep(ms.java, key === 'ArrowRight' ? 1 : -1, Math.min(45, 86 - ms.elf)); memDraw(); return;
+      }
+      if (key !== 'Enter') return;
+      if (it.k === 'on') { ms.on = !ms.on; memDraw(); }
+      else if (it.k === 'save') memSave();
+    }
+  });
+}
+function memSave() {
+  if (busy) return;
+  if (ms.on && ms.elf + ms.java === 0) { show('Эльфам и Java по 0 МБ: выключите доп. ОЗУ.', true); return; }
+  busy = true;
+  show('Сохранение…');
+  var p = ms.on ? card('mem set ' + ms.elf + ' ' + ms.java).then(function () { return card('mem on'); }) : card('mem off');
+  p.then(function (out) {
+    busy = false;
+    if (out.indexOf('error') >= 0) { show(out.replace(/^error: /, 'Ошибка: '), true); return; }
+    parseModes(out);
+    mainScreen();
+    show('Сохранено: ' + (memMode === 'off' ? 'доп. ОЗУ выкл' : 'эльфам ' + memElf + ' МБ, Java ' + memJava + ' МБ') +
+      '.\nДействует со следующего запуска EL71.', false);
+  }, function (e) { busy = false; fail(e); });
 }
 var startConfirmed = false;
 function start(flash) {

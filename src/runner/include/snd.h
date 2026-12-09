@@ -10,7 +10,7 @@
  *   --snd SPEC   SPEC = alsa[:/dev/snd/pcmC0D0p] | file:PATH (raw s16le stereo 48 kHz) | wav:PATH (the same as
  *                a WAV file, real-time paced: underruns are silence as on a device) | null
  *                default: no --snd = null sink (paced in real time, tests/PC)
- * Thread F: snd_push(); thread "snd": device writes. */
+ * Producers: thread F (stub sources) and the DSP LLE thread (its outputs); thread "snd": mixer + device writes. */
 #pragma once
 #include "el71.h"
 
@@ -18,10 +18,17 @@
 
 extern const char *snd_opt;                 /* --snd */
 
-void snd_start(void);                       /* once, from the DSP model (lazy) */
-/* frames of interleaved S16 (ch 1 or 2) at rate -> ring (resampled to 48 kHz stereo), gain Q15 */
-void snd_push(const int16_t *pcm, unsigned frames, unsigned ch, unsigned rate, unsigned gain_q15);
-unsigned snd_fill_frames(void);             /* 48 kHz frames waiting in the ring (+ in the device) */
+/* mixer sources (snd.c): one SPSC ring each, one producer thread per source, mixed by thread "snd" */
+enum { SND_CH_MAIN, SND_CH_LLE2, SND_CH_PCM0, SND_CH_PCM1, SND_CH_PCM2, SND_CH_ADPCM, SND_CH_MIDI, SND_CH_AMR,
+       SND_CH_TONE, SND_CH_CLICK, SND_NCH };
+
+void snd_start(void);                       /* once, from the DSP model (lazy; any thread) */
+/* frames of interleaved S16 (ch 1 or 2) at rate -> source c's ring (resampled to 48 kHz stereo), gain Q15 */
+void snd_push_ch(int c, const int16_t *pcm, unsigned frames, unsigned ch, unsigned rate, unsigned gain_q15);
+void snd_push(const int16_t *pcm, unsigned frames, unsigned ch, unsigned rate, unsigned gain_q15);   /* SND_CH_MAIN */
+unsigned snd_fill_ch(int c);                /* 48 kHz frames waiting in source c's ring */
+unsigned snd_fill_frames(void);             /* the fullest source ring */
+void snd_log_stats(void);                   /* per-source counters (info log) */
 void snd_flush_hint(void);                  /* stream ended: let the sink go idle after draining */
 
 typedef struct snd_stats {
