@@ -145,31 +145,75 @@ pattern. Then adapt the addresses in `simdd.c`, `vdsp.c` (`L1FN`, slot hook), `t
    caller id → EL71 rings → answer/reject mapped back.
 7. **SMS** (`,sms`) — first send one SMS from the stock UI (credit, SMSC, operator barring): MO — `EL71 sends an SMS`, `SMS sent (message id …)` → EL71 "sent"; MT — `MT SMS … ack needed`,
    paging, `incoming SMS delivered to EL71`, `acknowledged to the network: delivered`.
+8. **USSD** (`,ussd=<safe code>`): `EL71 USSD request`, `USSD request response, TLVs ...`, `USSD to EL71: answer`;
+   EL71 shows the text. Use only a free, read-only code (balance).
 
-## 5. SMS details
-* MO: EL71's SMS-SUBMIT (TPDU) goes out through WMS RAW_SEND in a worker thread, as SMSC address (read from the
-  modem with WMS GET_SMSC_ADDRESS 0x34) + TPDU; a bare TPDU is refused by the modem (QMI error 48). RP-ACK/RP-ERROR to
-  EL71 follows the network's answer (cause from the GW cause TLV, else 41). Status: see §10.6. Concatenated and UCS2
-  messages pass through unchanged, segment by segment.
-* MT: transfer-route events carry a **bare TPDU** (no SMSC in front; RAW_READ data does have it); the network ack (WMS SEND_ACK) is sent after EL71's RP-ACK (delivered) or
-  RP-ERROR / no paging answer (not delivered, cause 111 → the SMSC retries). Messages the modem stored (route
-  "store and notify") are read with RAW_READ, never deleted. Routes are not changed.
-* Status reports are passed to EL71 as they are.
+## 5. SMS and USSD details
+
+### 5.1 SMS — bridge flow
+* **MO**: EL71 → CM SERVICE (SMS) → SAPI 3 CP-DATA/RP-DATA → `vnet.inc` holds the RP-ACK (`mo_wait`) and puts the
+  SMS-SUBMIT TPDU into the VnBox (`mo[]`). A worker thread (never thread F) sends it with WMS RAW_SEND 0x20:
+  TLV 0x01 `{format 6 (GW point-to-point), u16 len, SMSC address + TPDU}`. Response: TLV 0x01 u16 message id; on
+  failure 0x10 cause code, 0x11 error class, 0x12 GW cause `{u16 RP cause, u8 TP cause}`.
+  Success → RP-ACK, failure → RP-ERROR with the RP cause (else 41). EL71 shows "sent" / "Sending failed! Retry?".
+* **SMSC**: what qcrild sends (sniffed): `00` (default SMSC) + TPDU, plus TLV 0x13 = 0. The runner reads the SIM's
+  SMSC once (WMS GET_SMSC_ADDRESS 0x34, read-only) and puts it in front; a bare TPDU is refused by this modem
+  (QMI error 48) and is only kept as a fallback for other modems. The virtual SIM's own SMSC (EF SMSP) is ignored.
+* **MT**: WMS SET_EVENT_REPORT 0x01 (TLV 0x10 = 1) → EVENT_REPORT ind 0x01. Transfer route: TLV 0x11
+  `{u8 ack indicator (0 = ack needed), u32 transaction id, u8 format 6, u16 len, data}` where data is a **bare TPDU**;
+  TLV 0x15 = SMSC, TLV 0x16 = came over IMS. Stored by the modem ("store and notify"): TLV 0x10 `{storage, u32
+  index}` → RAW_READ 0x22 (data = SMSC + TPDU), never deleted. A shape check (`sms_tpdu_is_deliver`) decides
+  whether an SMSC is in front.
+* **Ack rule**: the network gets WMS SEND_ACK 0x37 — TLV 0x01 `{u32 tid, u8 1 = GW, u8 success}`, on failure
+  TLV 0x11 `{RP cause, TP cause}`, and always TLV 0x12 `{IMS flag}` (qcrild sends it) — **only after** EL71 answered:
+  RP-ACK → delivered; RP-ERROR or no paging response → not delivered (cause 111), so the SMSC keeps the message and
+  retries. Messages are queued (16) and handed to EL71 one at a time.
+* Long (concatenated) and UCS2 messages pass through unchanged, segment by segment; status reports as they are.
+* WMS routes are only read, never changed; with b2g stopped nobody else acks.
+
+### 5.2 USSD — bridge flow
+* **MO**: EL71 → CM SERVICE (SS) → REGISTER {invoke processUnstructuredSS-Request (59), DCS, string} →
+  `vnet.inc` decodes it (7-bit / 8-bit / UCS2 → ASCII) → VnBox `uq` (`VNB_UQ_REQ`) → bridge → QMI VOICE
+  ORIG_USSD 0x3A, TLV 0x01 `{dcs 1 = ASCII, len, text}`, sent **asynchronously** (the response is the end of the
+  session and can take minutes in a menu; a blocking request would hold the QMI request lock).
+* **Network's turns** (VOICE IND_REGISTER 0x03 with TLV 0x16 = 1):
+  * ORIG_USSD response = the session's final answer: TLV 0x12 USS info `{dcs, len, data}` and TLV 0x16 UTF-16
+    `{n, u16 LE[n]}` (seen on the 2780), 0x10 failure cause → `VNB_UA_FINAL` → RELEASE COMPLETE {returnResult 59}.
+  * USSD_IND 0x3E, TLV 0x01 = 2 (action required) → `VNB_UA_MENU` → FACILITY {invoke unstructuredSS-Request (60)};
+    = 1 (notification) during our request: kept as the answer if the response has none; with no session →
+    `VNB_UA_NOTIFY` → FACILITY / network-initiated REGISTER {invoke unstructuredSS-Notify (61)}.
+  * USSD_RELEASE_IND 0x3D → `VNB_UA_END` → RELEASE COMPLETE.
+* **Menus**: EL71 shows the menu text; the user answers with View → Options → Reply → digits → Send. EL71 sends
+  FACILITY {returnResult (string)} → `VNB_UQ_REPLY` → ANSWER_USSD 0x3B. EL71's RELEASE COMPLETE / returnError /
+  reject, or a timeout (30 s network, 180 s user) → `VNB_UQ_CANCEL` → CANCEL_USSD 0x3C.
+* **Network-initiated**: paging (~28 s), then REGISTER from the network side (TI flag 0); a final text in such a
+  session is sent as a notify, and EL71's ack ends it.
+* **Encoding to EL71**: GSM 7-bit (DCS 0x0F) when every character is in the default alphabet (up to 182), else
+  UCS2 (DCS 0x48, up to 80 characters).
+* **24.080 detail that cost a run**: in FACILITY the Facility IE is **mandatory LV (no 0x1C IEI)**; in REGISTER and
+  RELEASE COMPLETE it is TLV. With the IEI, EL71 answered with a reject component or cause 96.
+* **Safe codes**: live tests only with codes the SIM owner names as free and read-only (balance / info); in menus
+  pick only read-only items, else cancel. `--modem ...,ussd=CODE[:CODE]` enforces the list.
 
 ## 6. Runner flags and test knobs
 * `--sim off|on[,imsi=modem|15 digits][,iccid=][,msisdn=][,spn=][,pin=][,file=PATH]` — `file=` keeps contacts/SMS/LOCI.
 * `--cell off|on[,plmn=MCCMNC][,lac=][,ci=][,name=][,loop]` — without `plmn=` the cell follows the modem's network;
-  `loop` = no modem, the cell answers every call itself and echoes SMS (PC tests).
-* `--modem off|on[,calls][,answer][,sms][,allow=NUMBER][,voice=PATH][,log][,poll=S]` — `allow=` restricts calls and
-  SMS to one test number.
+  `loop` = no modem, the cell answers every call itself, echoes SMS and plays a pretend USSD network (`*121#` = a
+  menu: `1` balance, `2` a Cyrillic second menu, `0` back/exit; `*122#` = a one-frame menu; any other code = a final
+  answer) (PC tests).
+* `--modem off|on[,calls][,answer][,sms][,ussd|ussd=CODE[:CODE]][,allow=NUMBER][,voice=PATH][,log][,poll=S]` —
+  `allow=` restricts outgoing calls and SMS to one test number (never incoming ones), `ussd=` restricts USSD
+  requests to the listed codes (menu answers are not filtered).
 * Env knobs (tests only): `EL71_CELL_LEVEL` (measurement word), `EL71_CELL_RX114` (serving level / bars),
-  `EL71_CELL_MT=S` (loop: the cell calls EL71 after S s), `EL71_CELL_STALL_MS` (stall the main thread at CONNECT),
+  `EL71_CELL_MT=S` (loop: the cell calls EL71 after S s), `EL71_CELL_USSD_MT=S` (loop: a network-initiated
+  USSD menu after S s), `EL71_CELL_STALL_MS` (stall the main thread at CONNECT),
   `EL71_DSP_CMDLOG=N` (log DSP commands), `EL71_TPU_TRACE=1`, `EL71_PMIC_REG05`.
 
 ## 7. PC testing (qemu-arm)
 `tools/run-pc.sh SCENARIO OUT -- --sim on --cell on,plmn=99999,loop` with an image built from the current
 `patches/hle.tsv` (`tools/mkimage.py --out-dir DIR`, run with `IMAGE=DIR/el71-native.bin HLE=<that hle.tsv>`).
-Scenario keys: `lsoft` (confirm switch on, New SMS, Options), digits, `green`, `red`. Expect: FC_INIT #1 ~6 s, LU at
+Scenario keys: `lsoft` (confirm switch on, New SMS, Options), digits (`long 2` = the digit in a text editor),
+`star`, `hash`, `green`, `red`. Expect: FC_INIT #1 ~6 s, LU at
 ~25 s (after the OK), loop call connects 4 s after dialling, SMS echo arrives ~4 s after sending. Without a modem the
 bridge's QMI socket fails cleanly ("no MSM IPC router").
 
@@ -265,3 +309,19 @@ Each entry: symptom → log lines → hypotheses dropped → tools → root caus
 * Fix: SMSC + TPDU first, as qcrild sends it, with the bare TPDU as a fallback; the ack always carries TLV 0x12.
   After the top-up: `SMS sent (message id 6, SMSC + TPDU)` and `SMS from EL71: sent (cause 0) -> RP-ACK`, and the
   message arrived.
+
+### 10.7 USSD menus rejected by EL71
+* Symptom (PC loop): the final-answer path worked, but every menu made EL71 answer at once.
+* Logs (`cell U` / `cell +` lines print whole SS messages): with a long menu,
+  `cell U 0b aa 1c 08 a4 06 02 01 05 80 01 00` (RELEASE COMPLETE with a reject: general problem, unrecognized
+  component); with a one-frame menu, `cell U 0b aa 08 02 e0 e0` (cause 96, invalid mandatory information).
+* Dropped hypotheses: invoke id clash with EL71's own invoke (changed it, same reject), LAPDm segmentation (a
+  one-frame message failed too, only differently).
+* Root cause: in the FACILITY message the Facility IE is mandatory LV; the cell sent it as TLV (with the 0x1C IEI),
+  so EL71 read 0x1C as the length.
+* Fix: no IEI in FACILITY (both directions); menus, menu replies (including a Cyrillic second menu), cancel, and
+  network-initiated menus then worked on the PC.
+* Also found: on the SDCCH the L1 reads no CCCH blocks, so the cell's poll (USSD turns, timeouts) never ran during a
+  USSD session. `vdsp.c` now runs it from the SDCCH block when no CCCH block did.
+* Live (2026-12-09): two free balance/info codes gave final answers (150 and 32 characters); the modem answered
+  ORIG_USSD with TLV 0x12 (USS info) and 0x16 (UTF-16), then a USSD release indication.

@@ -45,7 +45,10 @@ typedef struct modem_call {
     uint8_t pi;                     /* presentation indicator: 0 allowed, 1 restricted, 2 unavailable */
 } modem_call_t;
 
-enum { ME_STATUS = 1, ME_CALLS, ME_SMS };
+enum { ME_STATUS = 1, ME_CALLS, ME_SMS, ME_USSD };
+/* ME_USSD kinds (same numbers as vnbox.h VNB_UA_*): the session's final answer, a menu (network waits for the
+ * user's answer: modem_ussd_answer), a notification, the end (network release / failure, no text) */
+enum { MU_FINAL, MU_MENU, MU_NOTIFY, MU_END };
 typedef struct modem_event {
     int kind;
     int ncalls;
@@ -55,7 +58,10 @@ typedef struct modem_event {
     uint32_t sms_tid;               /* ME_SMS: transfer-route transaction id for modem_sms_ack */
     bool sms_ack_needed;
     bool sms_ims;                   /* ME_SMS: came over IMS */
-    bool sms_smsc;                  /* ME_SMS: pdu starts with the SMSC address (RAW_READ); transfer route: TPDU only */            /* ME_SMS: the network waits for our ack (else it was stored by the modem) */
+    bool sms_smsc;                  /* ME_SMS: pdu starts with the SMSC address (RAW_READ); transfer route: TPDU only */
+    uint8_t ussd_kind;              /* ME_USSD: MU_* */
+    unsigned ussd_len;              /* ME_USSD: characters in ussd[] */
+    uint16_t ussd[182];             /* ME_USSD: text, UTF-16 */
 } modem_event_t;
 
 void modem_get_status(modem_status_t *out);
@@ -73,6 +79,14 @@ int modem_sms_send(const uint8_t *pdu, unsigned len);
  * failure; returns 0 ok, -1 refused locally, -2 rejected by the modem/network */
 int modem_sms_send_ex(const uint8_t *pdu, unsigned len, unsigned *mr, unsigned *rp_cause);
 /* MT SMS of a transfer-route event: acknowledge to the network (WMS SEND_ACK) once EL71 took it (ok) or not */
+/* USSD (QMI VOICE): -1 unless --modem ...,ussd (and the code in ussd=CODE[:CODE] when given).  Asynchronous: the
+ * network's turns come as ME_USSD events. */
+int modem_ussd_orig(const char *s, unsigned n);
+int modem_ussd_answer(const char *s, unsigned n);
+int modem_ussd_cancel(void);
+/* text of a USSD response/indication: UTF-16 TLV ({n, u16 LE[n]}) if any, else the USS info TLV uss_tlv
+ * ({dcs 1 ASCII / 2 8-bit / 3 UCS2, len, data}); returns characters, -1 = none */
+int qmi_ussd_text(const uint8_t *p, size_t n, uint8_t uss_tlv, uint16_t *out, unsigned max);
 int sms_tpdu_is_deliver(const uint8_t *t, unsigned len);
 int modem_sms_ack(uint32_t tid, bool ok, unsigned rp_cause);
 

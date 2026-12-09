@@ -80,11 +80,21 @@ typedef struct {
                                 * frames too (emulator: 2450 in a row), so silence = the phone has left the TCH */
     bool off;                  /* no bridge for VCELL_OFF_FRAMES: the cell is not on the air (phone: no network) */
     uint16_t off_cnt;          /* frames without a bridge */
-    bool ss_wait;              /* USSD request sent to the relay, answer pending */
-    uint8_t ss_ti, ss_inv;     /* its TI octet for our reply (flag flipped), invoke id */
-    uint32_t ss_t;             /* clk when it went out */
+    uint8_t ss_st;             /* (el71-native) USSD session: SS_NONE / SS_NET (network's turn) / SS_MS (EL71's) */
+    uint8_t ss_ti, ss_inv;     /* TI octet of our messages (flag set for an MO session), EL71's invoke id */
+    uint8_t ss_myinv, ss_op;   /* our last invoke id and its operation (60 USSR, 61 USSN) */
+    bool ss_mt, ss_page;       /* network-initiated session / its paging running */
+    bool ss_last;              /* our last invoke was the network's final text (session already over there) */
+    uint32_t ss_t;             /* clk of the last step (timeouts) */
+    uint8_t ss_pkind;          /* network-initiated: VNB_UA_MENU/NOTIFY waiting for the paging response */
+    uint16_t ss_plen;
+    uint8_t ss_ptext[VNB_USSD_A];
     VnBox box;
 } VNet;
+
+enum { SS_NONE, SS_NET, SS_MS };
+static void vn_uq(VNet *n, uint8_t kind, const char *s, size_t k);
+static void vn_ss_mt_start(VNet *n);
 
 static void vn_link_reset(VnLink *l, uint8_t sapi) {
     memset(l, 0, sizeof(*l));
@@ -117,6 +127,12 @@ static void vn_trace(VNet *n, uint8_t kind, const uint8_t *d, size_t len) {
     if (len)
         memcpy(b->tr[w % VNB_TR_N].d, d, len);
     b->tr_w = (uint8_t) (w + 1);
+}
+
+/* (el71-native) the rest of a long message as '+' trace lines (SS messages: the whole Facility in the log) */
+static void vn_trace_rest(VNet *n, const uint8_t *m, size_t len) {
+    for (size_t o = 14; o < len; o += 14)
+        vn_trace(n, '+', m + o, len - o < 14 ? len - o : 14);
 }
 
 static void vn_queue(VNet *n, int s, const uint8_t *m, size_t len) {
@@ -179,6 +195,13 @@ static void vn_channel_start(VNet *n) {
         vn_trace(n, 'E', &why, 1);
     }
     vn_cc_lost(n);              /* a new access: whatever call the old channel had is gone (MT paging stays) */
+    if (n->ss_st != SS_NONE) {  /* a USSD session of the old channel */
+        vn_uq(n, VNB_UQ_CANCEL, 0, 0);
+        n->ss_st = SS_NONE;
+        n->ss_mt = false;
+    }
+    if (n->mo_wait)             /* an SMS whose result never came back to that channel */
+        n->mo_wait = false;
     n->active = true;
     n->release = false;
     n->release_req = false;
@@ -349,6 +372,8 @@ static void vn_l3_mm_rr(VNet *n, const uint8_t *m, size_t len) {
             n->mode = VN_MT;
             n->l[1].send_sabm = true;
             n->l[1].retx = 0;
+        } else if (n->ss_page) {
+            vn_ss_mt_start(n);
         } else {
             vn_release(n);
         }
@@ -728,11 +753,21 @@ static void vn_cc_poll(VNet *n) {
 
 }
 
-/* USSD (CM service 8, SS REGISTER with processUnstructuredSS-Request): the request text goes to the relay through
- * the bridge mailbox (uq), the relay's answer (ua, UCS2) comes back as RELEASE COMPLETE + returnResult (DCS 0x48).
- * No bridge or no answer in VN_SS_WAIT: RELEASE COMPLETE without a result (the phone shows the request failed). */
-#define VN_SS_WAIT (20 * VN_HZ)   /* PHONE 30all: one answer took > 8 s over bt-pan */
-
+/* USSD (CM service 8, SS messages on SAPI 0, 3GPP 24.080/24.090), (el71-native) bridged to the modem:
+ *  MO: EL71's REGISTER {invoke processUnstructuredSS-Request (59)} -> uq (VNB_UQ_REQ) -> bridge -> network.
+ *  The network's turns come back in ua:
+ *    VNB_UA_FINAL  -> RELEASE COMPLETE {returnResult 59 (string)}, session over
+ *    VNB_UA_MENU   -> FACILITY {invoke unstructuredSS-Request (60)}: EL71 shows it, the user's answer comes as
+ *                     FACILITY {returnResult (string)} -> uq (VNB_UQ_REPLY)
+ *    VNB_UA_NOTIFY -> FACILITY {invoke unstructuredSS-Notify (61)}, EL71 acks it (empty returnResult)
+ *    VNB_UA_END    -> RELEASE COMPLETE without a component (network released / failed)
+ *  EL71 ends (RELEASE COMPLETE, returnError, reject) or a timeout -> uq (VNB_UQ_CANCEL).
+ *  Network-initiated MENU/NOTIFY with no session: paging, then REGISTER {invoke 60/61} from the network side.
+ *  Strings to EL71: GSM 7-bit (DCS 0x0F) when every character is in the default alphabet, else UCS2 (DCS 0x48,
+ *  <= 80 characters). From EL71: 7-bit / 8-bit / UCS2 decoded to ASCII (codes and menu digits). */
+#define VN_SS_WAIT (30 * VN_HZ)    /* network's answer */
+#define VN_SS_MENU (180 * VN_HZ)   /* the user reading / typing in a menu */
+#define VN_SS_PAGE 120             /* CCCH blocks of paging for a network-initiated USSD (~28 s) */
 static int vn_ber(const uint8_t *m, size_t len, size_t *i, uint8_t *tag, size_t *l) {
     if (*i + 2 > len)
         return 0;
@@ -757,119 +792,303 @@ static size_t vn_tl(uint8_t *o, uint8_t tag, size_t n) {
     return 3;
 }
 
-static void vn_ss_done(VNet *n, const uint8_t *ucs2, size_t nt) {
-    uint8_t rc[24 + VNB_USSD_A], body[16 + VNB_USSD_A];
-    size_t o = 0, k, inner, seq, rr;
-
-    n->ss_wait = false;
-    rc[o++] = (uint8_t) (n->ss_ti | 0x0B);
-    rc[o++] = 0x2A;                                         /* RELEASE COMPLETE */
-    if (ucs2 && nt) {
-        if (nt > VNB_USSD_A)
-            nt = VNB_USSD_A;
-        /* returnResult { invokeID, SEQUENCE { opcode 59, SEQUENCE { dcs 0x48, ussd-String } } } built inside out */
-        inner = 3 + (nt < 0x80 ? 2 : 3) + nt;               /* 04 01 48 + 04 L str */
-        seq = 3 + (inner < 0x80 ? 2 : 3) + inner;           /* 02 01 3B + 30 L inner */
-        rr = 3 + (seq < 0x80 ? 2 : 3) + seq;                /* 02 01 inv + 30 L seq */
-        k = 0;
-        k += vn_tl(&body[k], 0xA2, rr);
-        body[k++] = 0x02; body[k++] = 0x01; body[k++] = n->ss_inv;
-        k += vn_tl(&body[k], 0x30, seq);
-        body[k++] = 0x02; body[k++] = 0x01; body[k++] = 0x3B;
-        k += vn_tl(&body[k], 0x30, inner);
-        body[k++] = 0x04; body[k++] = 0x01; body[k++] = 0x48;
-        k += vn_tl(&body[k], 0x04, nt);
-        memcpy(&body[k], ucs2, nt);
-        k += nt;
-        rc[o++] = 0x1C;                                     /* Facility IE (length: one octet) */
-        rc[o++] = (uint8_t) k;
-        memcpy(&rc[o], body, k);
-        o += k;
-    }
-    vn_queue(n, 0, rc, o);
-    vn_release(n);
+/* GSM 03.38 default alphabet code of a UCS2 character, -1 = not in it (the plain ASCII subset only) */
+static int vn_gsm7(uint16_t c) {
+    if (c == '@') return 0x00;
+    if (c == '$') return 0x02;
+    if (c == '_') return 0x11;
+    if (c == '\n' || c == '\r' || c == ' ' || c == '!' || c == '"' || c == '#' || (c >= '%' && c <= '?') ||
+        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+        return c;
+    return -1;
 }
 
-static void vn_l3_ss(VNet *n, const uint8_t *m, size_t len) {
-    uint8_t mt = m[1] & 0x3F, tag, inv = 1, dcs = 0x0F;
-    const uint8_t *str = 0;
-    size_t i = 2, l, sl = 0, k = 0;
-    char req[VNB_USSD_Q];
-
-    if (mt != 0x3B) {                                       /* not REGISTER (RELEASE COMPLETE, FACILITY): done */
-        n->ss_wait = false;
-        vn_release(n);
-        return;
+/* USSD string for EL71 from UCS2 big-endian: 7-bit packed or UCS2; returns its length, *dcs */
+static size_t vn_ussd_enc(const uint8_t *u, size_t nb, uint8_t *out, uint8_t *dcs) {
+    size_t nc = nb / 2, i;
+    bool g = true;
+    for (i = 0; i < nc && g; i++)
+        g = vn_gsm7((uint16_t) (u[2 * i] << 8 | u[2 * i + 1])) >= 0;
+    if (g) {
+        if (nc > 182)
+            nc = 182;
+        size_t ob = (nc * 7 + 7) / 8;
+        memset(out, 0, ob);
+        for (i = 0; i < nc; i++) {
+            unsigned v = (unsigned) vn_gsm7((uint16_t) (u[2 * i] << 8 | u[2 * i + 1])), bit = (unsigned) i * 7;
+            out[bit / 8] |= (uint8_t) (v << (bit % 8));
+            if (bit % 8 > 1)
+                out[bit / 8 + 1] |= (uint8_t) (v >> (8 - bit % 8));
+        }
+        if (nc % 8 == 7)
+            out[ob - 1] |= 0x0D << 1;   /* 23.038: a CR in the spare 7 bits, not read as '@' */
+        *dcs = 0x0F;
+        return ob;
     }
-    while (i < len && m[i] != 0x1C)                         /* Facility IE */
-        i += (m[i] & 0x80) ? 1 : 2 + (i + 1 < len ? m[i + 1] : len);
-    if (i + 2 <= len) {
-        size_t fe = i + 2 + m[i + 1], j = i + 2;
-        if (fe <= len && vn_ber(m, fe, &j, &tag, &l) && tag == 0xA1) {    /* invoke */
-            size_t ce = j + l;
-            if (vn_ber(m, ce, &j, &tag, &l) && tag == 0x02 && l == 1)
-                inv = m[j];
-            j += l;
-            if (vn_ber(m, ce, &j, &tag, &l))                /* operation code */
-                j += l;
-            if (vn_ber(m, ce, &j, &tag, &l) && tag == 0x30) {
-                size_t pe = j + l;
-                if (vn_ber(m, pe, &j, &tag, &l) && tag == 0x04 && l == 1)
-                    dcs = m[j];
-                j += l;
-                if (vn_ber(m, pe, &j, &tag, &l) && tag == 0x04) {
-                    str = &m[j];
-                    sl = l;
-                }
+    if (nc > 80)
+        nc = 80;
+    memcpy(out, u, nc * 2);
+    *dcs = 0x48;
+    return nc * 2;
+}
+
+/* send an SS message: mt 0x2A RELEASE COMPLETE / 0x3A FACILITY / 0x3B REGISTER; comp 0 = no Facility IE,
+ * 0xA1 = invoke {our invoke id, op, string}, 0xA2 = returnResult {EL71's invoke id, op, string} */
+static void vn_ss_send(VNet *n, uint8_t mt, uint8_t comp, uint8_t op, const uint8_t *u, size_t nb) {
+    uint8_t msg[VN_L3_MAX], par[176], body[200], str[168], dcs = 0x0F;
+    size_t o = 0, k = 0, pl = 0;
+    msg[o++] = (uint8_t) (n->ss_ti | 0x0B);
+    msg[o++] = mt;
+    if (comp) {
+        if (u && nb) {
+            size_t sl = vn_ussd_enc(u, nb, str, &dcs);
+            size_t inner = 3 + (sl < 0x80 ? 2 : 3) + sl;
+            pl = vn_tl(par, 0x30, inner);
+            par[pl++] = 0x04; par[pl++] = 0x01; par[pl++] = dcs;
+            pl += vn_tl(&par[pl], 0x04, sl);
+            memcpy(&par[pl], str, sl);
+            pl += sl;
+        }
+        if (comp == 0xA2) {
+            size_t seq = 3 + pl, rr = 3 + (pl ? (seq < 0x80 ? 2 : 3) + seq : 0);
+            k += vn_tl(body, 0xA2, rr);
+            body[k++] = 0x02; body[k++] = 0x01; body[k++] = n->ss_inv;
+            if (pl) {
+                k += vn_tl(&body[k], 0x30, seq);
+                body[k++] = 0x02; body[k++] = 0x01; body[k++] = op;
             }
+        } else {
+            k += vn_tl(body, 0xA1, 6 + pl);
+            body[k++] = 0x02; body[k++] = 0x01; body[k++] = n->ss_myinv;
+            body[k++] = 0x02; body[k++] = 0x01; body[k++] = op;
+        }
+        memcpy(&body[k], par, pl);
+        k += pl;
+        if (mt != 0x3A)                                     /* FACILITY: Facility is mandatory LV (no IEI) */
+            msg[o++] = 0x1C;                                /* REGISTER / RELEASE COMPLETE: TLV */
+        msg[o++] = (uint8_t) k;
+        memcpy(&msg[o], body, k);
+        o += k;
+    }
+    vn_queue(n, 0, msg, o);
+    vn_trace_rest(n, msg, o);
+}
+
+/* the Facility IE's component: tag (0xA1 invoke, 0xA2 returnResult, 0xA3 returnError, 0xA4 reject, 0 none),
+ * invoke id, operation, the USSD string as ASCII (7-bit / 8-bit / UCS2 low bytes) */
+static uint8_t vn_ss_comp(const uint8_t *m, size_t len, uint8_t *inv, uint8_t *op, char *out, size_t *ko) {
+    size_t i = 2, j, l, ce, pe, sl = 0;
+    uint8_t tag, comp, dcs = 0x0F;
+    const uint8_t *str = 0;
+    *ko = 0;
+    *op = 0;
+    if ((m[1] & 0x3F) == 0x3A) {                            /* FACILITY: mandatory LV right after the type */
+        i = 1;
+    } else {
+        while (i < len && m[i] != 0x1C)                     /* REGISTER / RELEASE COMPLETE: Facility TLV */
+            i += (m[i] & 0x80) ? 1 : 2 + (i + 1 < len ? m[i + 1] : len);
+    }
+    if (i + 2 > len || i + 2 + m[i + 1] > len)
+        return 0;
+    ce = i + 2 + m[i + 1];
+    j = i + 2;
+    if (!vn_ber(m, ce, &j, &comp, &l))
+        return 0;
+    ce = j + l;
+    if (vn_ber(m, ce, &j, &tag, &l) && tag == 0x02 && l == 1)
+        *inv = m[j];
+    j += l;
+    if (comp == 0xA1) {
+        if (j < ce && m[j] == 0x80 && vn_ber(m, ce, &j, &tag, &l))   /* linkedID */
+            j += l;
+        if (vn_ber(m, ce, &j, &tag, &l) && tag == 0x02 && l == 1)
+            *op = m[j];
+        j += l;
+    } else if (comp == 0xA2) {
+        if (!vn_ber(m, ce, &j, &tag, &l) || tag != 0x30)
+            return comp;                                    /* empty result (ack of a notify) */
+        ce = j + l;
+        if (vn_ber(m, ce, &j, &tag, &l) && tag == 0x02 && l == 1)
+            *op = m[j];
+        j += l;
+    } else {
+        return comp;
+    }
+    if (vn_ber(m, ce, &j, &tag, &l) && tag == 0x30) {
+        pe = j + l;
+        if (vn_ber(m, pe, &j, &tag, &l) && tag == 0x04 && l == 1)
+            dcs = m[j];
+        j += l;
+        if (vn_ber(m, pe, &j, &tag, &l) && tag == 0x04) {
+            str = &m[j];
+            sl = l;
         }
     }
-    if (str && !((dcs & 0xC0) == 0x40 && (dcs & 0x0C) != 0)) {   /* GSM 7-bit packed (0x0F etc.) */
+    if (!str)
+        return comp;
+    if (((dcs & 0xF0) == 0x40 && (dcs & 0x0C) == 0x08) || dcs == 0x11) {          /* UCS2 (0x11: language first) */
+        for (size_t c = dcs == 0x11 ? 2 : 0; c + 1 < sl && *ko < VNB_USSD_Q; c += 2) {
+            uint16_t w = (uint16_t) (str[c] << 8 | str[c + 1]);
+            out[(*ko)++] = (char) (w < 0x80 ? w : '?');
+        }
+    } else if ((dcs & 0xF0) == 0x40 && (dcs & 0x0C) == 0x04) {                  /* 8-bit */
+        for (size_t c = 0; c < sl && *ko < VNB_USSD_Q; c++)
+            out[(*ko)++] = (char) str[c];
+    } else {                                                                     /* GSM 7-bit packed */
         size_t nc = sl * 8 / 7;
-        for (size_t c = 0; c < nc && k < sizeof(req); c++) {
+        for (size_t c = 0; c < nc && *ko < VNB_USSD_Q; c++) {
             size_t bit = c * 7;
             uint16_t w = (uint16_t) (str[bit / 8] | (bit / 8 + 1 < sl ? str[bit / 8 + 1] << 8 : 0));
             char ch = (char) ((w >> (bit % 8)) & 0x7F);
             if (ch == 0x0D || (c == nc - 1 && ch == 0))
                 break;
-            req[k++] = ch;
+            out[(*ko)++] = ch == 0x00 ? '@' : ch == 0x02 ? '$' : ch == 0x11 ? '_' : ch;
         }
     }
-    vn_trace(n, 'W', (const uint8_t *) req, k > 14 ? 14 : k);
-    n->ss_ti = (uint8_t) ((m[0] & 0xF0) ^ 0x80);
-    n->ss_inv = inv;
-    if (!n->box.bridge) {
-        vn_ss_done(n, 0, 0);
-        return;
-    }
-    n->box.ua_ack = n->box.ua_seq;                          /* drop a late answer to an older request */
-    memcpy(n->box.uq, req, k);
-    n->box.uq_len = (uint8_t) k;
-    n->box.uq_seq = (uint8_t) (n->box.uq_seq + 1);          /* last: the bridge takes it from here */
-    n->ss_wait = true;
-    n->ss_t = n->clk;
+    return comp;
 }
 
-/* vn_poll: the relay's USSD answer, or give up after VN_SS_WAIT */
+/* EL71 -> bridge */
+static void vn_uq(VNet *n, uint8_t kind, const char *s, size_t k) {
+    if (k > VNB_USSD_Q)
+        k = VNB_USSD_Q;
+    if (s && k)
+        memcpy(n->box.uq, s, k);
+    n->box.uq_len = (uint8_t) k;
+    n->box.uq_kind = kind;
+    n->box.uq_seq = (uint8_t) (n->box.uq_seq + 1);          /* last: the bridge takes it from here */
+}
+
+/* session over: tell the bridge (cancel) if it still had a turn coming, free the channel */
+static void vn_ss_end(VNet *n, bool cancel) {
+    if (cancel && n->ss_st != SS_NONE)
+        vn_uq(n, VNB_UQ_CANCEL, 0, 0);
+    n->ss_st = SS_NONE;
+    n->ss_mt = false;
+    n->ss_last = false;
+    if (n->active)
+        vn_release(n);
+}
+
+static void vn_l3_ss(VNet *n, const uint8_t *m, size_t len) {
+    uint8_t mt = m[1] & 0x3F, inv = 1, op = 0, comp;
+    char req[VNB_USSD_Q];
+    size_t k = 0;
+
+    comp = vn_ss_comp(m, len, &inv, &op, req, &k);
+    vn_trace_rest(n, m, len);
+    vn_trace(n, 'W', (const uint8_t *) req, k > 14 ? 14 : k);
+    if (mt == 0x3B && !(m[0] & 0x80)) {                     /* REGISTER from EL71: a new MO session */
+        if (n->ss_st != SS_NONE)
+            vn_uq(n, VNB_UQ_CANCEL, 0, 0);
+        n->ss_ti = (uint8_t) ((m[0] & 0xF0) ^ 0x80);
+        n->ss_inv = inv;
+        n->ss_myinv = (uint8_t) (inv + 0x40);               /* our invokes: ids apart from EL71's */
+        n->ss_mt = false;
+        n->ss_st = SS_NONE;
+        if (comp != 0xA1 || op != 59 || !n->box.bridge || !k) {
+            vn_ss_send(n, 0x2A, 0, 0, 0, 0);                 /* not USSD / no bridge: request fails */
+            vn_ss_end(n, false);
+            return;
+        }
+        vn_uq(n, VNB_UQ_REQ, req, k);
+        n->ss_st = SS_NET;
+        n->ss_t = n->clk;
+        return;
+    }
+    if (mt == 0x3A && n->ss_st == SS_MS && comp == 0xA2) {   /* FACILITY: EL71's answer to our invoke */
+        if (n->ss_op == 61) {                                /* notify acknowledged */
+            if (n->ss_mt) {
+                bool last = n->ss_last;
+                vn_ss_send(n, 0x2A, 0, 0, 0, 0);
+                vn_ss_end(n, false);
+                if (!last)
+                    vn_uq(n, VNB_UQ_CANCEL, 0, 0);           /* a lone notify: release the network side */
+            } else {
+                n->ss_st = SS_NET;
+                n->ss_t = n->clk;
+            }
+            return;
+        }
+        vn_uq(n, VNB_UQ_REPLY, req, k);                     /* the user's menu choice */
+        n->ss_st = SS_NET;
+        n->ss_t = n->clk;
+        return;
+    }
+    if (mt != 0x2A && n->ss_st != SS_NONE)                  /* returnError / reject / unexpected: end it */
+        vn_ss_send(n, 0x2A, 0, 0, 0, 0);
+    vn_ss_end(n, true);                                     /* RELEASE COMPLETE from EL71 (or the above) */
+}
+
+/* vn_poll: the network's USSD turns, timeouts, network-initiated sessions */
 static void vn_ss_poll(VNet *n) {
     VnBox *b = &n->box;
-    if (!n->ss_wait) {
-        b->ua_ack = b->ua_seq;
-        return;
-    }
-    if (!n->active) {
-        n->ss_wait = false;
-        return;
-    }
     if (b->ua_seq != b->ua_ack) {
-        uint8_t a[VNB_USSD_A];
+        uint8_t a[VNB_USSD_A], kind = b->ua_kind;
         size_t na = b->ua_len <= VNB_USSD_A ? b->ua_len : VNB_USSD_A;
         memcpy(a, b->ua, na);
         b->ua_ack = b->ua_seq;
-        vn_ss_done(n, a, na);
-    } else if ((int32_t) (n->clk - n->ss_t) > VN_SS_WAIT) {
-        vn_ss_done(n, 0, 0);
+        if (n->ss_st != SS_NONE && n->active) {
+            if (kind == VNB_UA_MENU || kind == VNB_UA_NOTIFY) {
+                n->ss_myinv++;
+                n->ss_op = kind == VNB_UA_MENU ? 60 : 61;
+                vn_ss_send(n, 0x3A, 0xA1, n->ss_op, a, na);
+                n->ss_st = SS_MS;
+                n->ss_t = n->clk;
+            } else if (kind == VNB_UA_FINAL && na && n->ss_mt) {
+                /* network-initiated session: the last text as a notify; EL71's ack ends the session */
+                n->ss_myinv++;
+                n->ss_op = 61;
+                vn_ss_send(n, 0x3A, 0xA1, 61, a, na);
+                n->ss_st = SS_MS;
+                n->ss_last = true;
+                n->ss_t = n->clk;
+            } else {
+                if (kind == VNB_UA_FINAL && na && !n->ss_mt)
+                    vn_ss_send(n, 0x2A, 0xA2, 59, a, na);
+                else
+                    vn_ss_send(n, 0x2A, 0, 0, 0, 0);
+                vn_ss_end(n, false);
+            }
+        } else if (n->ss_st == SS_NONE && (kind == VNB_UA_MENU || kind == VNB_UA_NOTIFY)) {
+            if (!n->active && !n->ss_page && !n->sms_pending && n->cc == CC_NULL && n->mi[0]) {
+                memcpy(n->ss_ptext, a, na);                 /* network-initiated: page EL71 first */
+                n->ss_plen = (uint16_t) na;
+                n->ss_pkind = kind;
+                n->ss_page = true;
+                n->page_left = VN_SS_PAGE;
+            } else {
+                vn_uq(n, VNB_UQ_CANCEL, 0, 0);              /* busy: the network gets a release */
+            }
+        }
+        return;
     }
+    if (n->ss_st != SS_NONE && !n->active) {
+        vn_ss_end(n, true);                                 /* channel lost */
+    } else if (n->ss_st == SS_NET && (int32_t) (n->clk - n->ss_t) > VN_SS_WAIT) {
+        vn_ss_send(n, 0x2A, 0, 0, 0, 0);
+        vn_ss_end(n, true);
+    } else if (n->ss_st == SS_MS && (int32_t) (n->clk - n->ss_t) > VN_SS_MENU) {
+        vn_ss_send(n, 0x2A, 0, 0, 0, 0);
+        vn_ss_end(n, true);
+    }
+    if (n->ss_page && n->page_left == 0 && !n->active) {   /* no paging response */
+        n->ss_page = false;
+        vn_uq(n, VNB_UQ_CANCEL, 0, 0);
+    }
+}
+
+/* PAGING RESPONSE for a network-initiated USSD: REGISTER {invoke USSR/USSN} */
+static void vn_ss_mt_start(VNet *n) {
+    n->ss_page = false;
+    n->mode = VN_SS;
+    n->ss_mt = true;
+    n->ss_ti = 0x00;                                        /* TI 0, flag 0: the network originates */
+    n->ss_myinv = 1;
+    n->ss_op = n->ss_pkind == VNB_UA_MENU ? 60 : 61;
+    vn_ss_send(n, 0x3B, 0xA1, n->ss_op, n->ss_ptext, n->ss_plen);
+    n->ss_st = SS_MS;
+    n->ss_t = n->clk;
 }
 
 static void vn_l3(VNet *n, int s, const uint8_t *m, size_t len) {
@@ -1091,7 +1310,7 @@ static void vn_poll(VNet *n) {
         n->sms_pending = false;
         n->paging = false;
     }
-    if (n->sms_pending || n->cc != CC_NULL || b->mt_seq == b->mt_ack || !n->mi[0])
+    if (n->sms_pending || n->ss_page || n->cc != CC_NULL || b->mt_seq == b->mt_ack || !n->mi[0])
         return;
     b->stats[2]++;
     if (b->mt_len > VN_SMS_MAX || !vn_submit_to_deliver(n, b->mt, b->mt_len, b->mt_oa)) {

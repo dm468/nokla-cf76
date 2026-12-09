@@ -165,9 +165,11 @@ static void bcch_block(uint8_t *b)
     if (b[2] == 0x1c) gsm_bts_encode_lai(&b[3]);
 }
 
+static unsigned ccch_polls;            /* vn_poll calls from CCCH blocks since the last SDCCH block */
 static void ccch_block(uint8_t *b)
 {
     vn_poll(&net);
+    ccch_polls++;
     if (V.ccch_n) {
         memcpy(b, V.ccch_q[0], 23);
         memmove(V.ccch_q[0], V.ccch_q[1], sizeof V.ccch_q[0] * (V.ccch_n - 1));
@@ -262,7 +264,12 @@ static void cch_rx(const uint16_t *a)
         unsigned t3 = W(0x06) % 51, mf102 = W(0x04);
         V.rx_status = 0;
         if (t3 >= 2 && t3 <= 5) bcch_block(b);
-        else if (t3 >= 22 && t3 <= 25) vn_sdcch_tx(&net, b);
+        else if (t3 >= 22 && t3 <= 25) {
+            /* on the SDCCH the L1 reads no CCCH: keep vn_poll (USSD turns, timeouts) at its 3 per 51-multiframe */
+            if (t3 == 22 && !ccch_polls) { vn_poll(&net); vn_poll(&net); vn_poll(&net); }
+            if (t3 == 22) ccch_polls = 0;
+            vn_sdcch_tx(&net, b);
+        }
         else if (t3 >= 42 && t3 <= 45 && mf102 < 51) sacch_block(b);
         else if ((t3 >= 6 && t3 <= 9) || (t3 >= 12 && t3 <= 19)) ccch_block(b);
         else { memset(b, 0x2b, 23); V.rx_status = 0x0002; }   /* nothing of ours there: CRC bad */
@@ -474,6 +481,114 @@ static void sms_poll(VnBox *b, bool modem_up)
     }
 }
 
+/* ---- USSD between EL71 and the modem ----
+ * vnet.inc puts EL71's request / menu answer / cancel into uq; the modem's turns (ME_USSD) go into ua (UCS2 BE),
+ * one at a time (a small queue while vnet has not taken the last one).
+ * loop mode (PC): a pretend network — "*121#" opens a menu ("1" balance -> final answer, "2" a Cyrillic info text
+ * as a second menu, "0" ends), any other code gets a final echo; EL71_CELL_USSD_MT=S: a network-initiated menu
+ * S seconds after start. */
+#define UAQ_N 4
+static struct { uint8_t kind; uint16_t len; uint8_t a[VNB_USSD_A]; } uaq[UAQ_N];
+static unsigned uaq_h, uaq_n;
+static struct { int step; uint64_t at; uint8_t kind; char text[200]; } uloop;
+
+static void ua_push_utf16(uint8_t kind, const uint16_t *t, unsigned nc)
+{
+    if (uaq_n == UAQ_N) { LOGW("vdsp", "USSD: queue full, dropped"); return; }
+    unsigned i = (uaq_h + uaq_n++) % UAQ_N;
+    if (nc > VNB_USSD_A / 2) nc = VNB_USSD_A / 2;
+    for (unsigned c = 0; c < nc; c++) { uaq[i].a[2 * c] = (uint8_t)(t[c] >> 8); uaq[i].a[2 * c + 1] = (uint8_t)t[c]; }
+    uaq[i].len = (uint16_t)(nc * 2);
+    uaq[i].kind = kind;
+}
+
+static void ua_push_utf8(uint8_t kind, const char *s)
+{
+    uint16_t t[182];
+    unsigned k = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p && k < 182;) {
+        if (*p < 0x80) t[k++] = *p++;
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { t[k++] = (uint16_t)((p[0] & 0x1F) << 6 | (p[1] & 0x3F)); p += 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { t[k++] = (uint16_t)((p[0] & 0x0F) << 12 | (p[1] & 0x3F) << 6 | (p[2] & 0x3F)); p += 3; }
+        else p++;
+    }
+    ua_push_utf16(kind, t, k);
+}
+
+/* the pretend network of loop mode */
+static void ussd_loop(uint8_t kind, const char *s)
+{
+    uint64_t now = host_now_ns();
+    uloop.at = now + 1500000000ull;
+    if (kind == VNB_UQ_CANCEL) { uloop.step = 0; uloop.at = 0; LOGI("vdsp", "loop USSD: cancelled by EL71"); return; }
+    if (kind == VNB_UQ_REQ && !strcmp(s, "*121#")) {
+        uloop.step = 1; uloop.kind = VNB_UA_MENU;
+        snprintf(uloop.text, sizeof uloop.text, "Test menu:\n1 Balance\n2 Info\n0 Exit");
+    } else if (kind == VNB_UQ_REQ && !strcmp(s, "*122#")) {    /* a one-frame menu (LAPDm test) */
+        uloop.step = 1; uloop.kind = VNB_UA_MENU;
+        snprintf(uloop.text, sizeof uloop.text, "M");
+    } else if (kind == VNB_UQ_REQ) {
+        uloop.step = 0; uloop.kind = VNB_UA_FINAL;
+        snprintf(uloop.text, sizeof uloop.text, "Request %.40s accepted. Test balance 12.34 UAH, valid to 31.12.2026", s);
+    } else if (!strcmp(s, "1")) {
+        uloop.step = 0; uloop.kind = VNB_UA_FINAL;
+        snprintf(uloop.text, sizeof uloop.text, "Balance: 12.34 UAH");
+    } else if (!strcmp(s, "2")) {
+        uloop.step = 2; uloop.kind = VNB_UA_MENU;
+        snprintf(uloop.text, sizeof uloop.text, "Тест: інформація про тариф.\n0 Назад");
+    } else if (!strcmp(s, "0") && uloop.step == 2) {
+        uloop.step = 1; uloop.kind = VNB_UA_MENU;
+        snprintf(uloop.text, sizeof uloop.text, "Test menu:\n1 Balance\n2 Info\n0 Exit");
+    } else {
+        uloop.step = 0; uloop.kind = VNB_UA_END; uloop.text[0] = 0;
+    }
+    LOGI("vdsp", "loop USSD: %s '%s' -> kind %u in 1.5 s", kind == VNB_UQ_REQ ? "request" : "answer", s, uloop.kind);
+}
+
+static void ussd_poll(VnBox *b, bool loop)
+{
+    if (b->uq_seq != b->uq_ack) {
+        char s[VNB_USSD_Q + 1];
+        unsigned n = b->uq_len <= VNB_USSD_Q ? b->uq_len : VNB_USSD_Q;
+        memcpy(s, b->uq, n);
+        s[n] = 0;
+        uint8_t kind = b->uq_kind;
+        b->uq_ack = b->uq_seq;
+        LOGI("vdsp", "EL71 USSD %s (%u characters)", kind == VNB_UQ_REQ ? "request" : kind == VNB_UQ_REPLY ? "menu answer" : "cancel", n);
+        if (loop) {
+            ussd_loop(kind, s);
+        } else {
+            int rc = kind == VNB_UQ_REQ ? modem_ussd_orig(s, n) : kind == VNB_UQ_REPLY ? modem_ussd_answer(s, n) : modem_ussd_cancel();
+            if (rc && kind != VNB_UQ_CANCEL) {
+                static const uint16_t none[1];
+                ua_push_utf16(VNB_UA_END, none, 0);        /* not sent: EL71 shows the request failed */
+            }
+        }
+    }
+    if (loop) {
+        uint64_t now = host_now_ns();
+        static uint64_t mt_at;
+        if (!mt_at && getenv("EL71_CELL_USSD_MT")) mt_at = now + (uint64_t)atoi(getenv("EL71_CELL_USSD_MT")) * 1000000000ull;
+        if (mt_at > 1 && now >= mt_at) {
+            mt_at = 1;
+            uloop.step = 1;
+            LOGI("vdsp", "loop USSD: network-initiated menu");
+            ua_push_utf8(VNB_UA_MENU, "Network message:\n1 Balance\n0 Exit");
+        }
+        if (uloop.at && now >= uloop.at) { uloop.at = 0; ua_push_utf8(uloop.kind, uloop.text); }
+    }
+    if (uaq_n && b->ua_seq == b->ua_ack) {
+        unsigned i = uaq_h;
+        uaq_h = (uaq_h + 1) % UAQ_N; uaq_n--;
+        memcpy(b->ua, uaq[i].a, uaq[i].len);
+        b->ua_len = uaq[i].len;
+        b->ua_kind = uaq[i].kind;
+        b->ua_seq = (uint8_t)(b->ua_seq + 1);
+        LOGI("vdsp", "USSD to EL71: %s, %u characters", uaq[i].kind == VNB_UA_FINAL ? "answer" : uaq[i].kind == VNB_UA_MENU ?
+             "menu" : uaq[i].kind == VNB_UA_NOTIFY ? "notification" : "end", uaq[i].len / 2u);
+    }
+}
+
 /* ---- the modem bridge: VnBox <-> modem.h ---- */
 static struct { int state; uint8_t id; bool active; bool alerted, connected; } call;
 
@@ -529,6 +644,7 @@ void vdsp_bridge_poll(void)
             nanosleep(&ts, NULL);
         }
         sms_poll(b, false);
+        ussd_poll(b, true);
         return;
     }
     if (st.up && !V.plmn_fixed && st.mcc && st.mcc < 1000 && (st.mcc != V.mcc || st.mnc != V.mnc)) {
@@ -600,9 +716,12 @@ void vdsp_bridge_poll(void)
             else if (sl && sms_tpdu_is_deliver(me.pdu + sl, me.pdu_len - sl)) ;
             else sl = me.sms_smsc ? sl : 0;
             mt_enqueue(me.pdu + sl, me.pdu_len - sl, me.sms_tid, me.sms_ack_needed);
+        } else if (me.kind == ME_USSD) {
+            ua_push_utf16(me.ussd_kind, me.ussd, me.ussd_len);
         }
     }
     sms_poll(b, st.up);
+    ussd_poll(b, false);
 }
 
 /* ---- device ---- */

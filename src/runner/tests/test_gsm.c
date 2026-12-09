@@ -230,3 +230,27 @@ TEST(gsm_sms_tpdu_shape)
     static const uint8_t g[] = { 0x04, 4, 0x81, 0x21, 0x43, 0x00, 0x00, 0x62, 0x21, 0x90, 0x12, 0x00, 0x00, 0x00, 2, 0xE8, 0x34 };
     CHECK_EQ(sms_tpdu_is_deliver(g, sizeof g), 1);
 }
+
+TEST(gsm_qmi_ussd_text)
+{
+    uint16_t t[40];
+    /* USSD_IND: 01 notification type 2, 10 USS info ASCII "1 Bal", 11 UTF-16 "Бал" */
+    static const uint8_t ind[] = { 0x01, 1, 0, 2,
+        0x10, 7, 0, 1, 5, '1', ' ', 'B', 'a', 'l',
+        0x11, 7, 0, 3, 0x11, 0x04, 0x30, 0x04, 0x3B, 0x04 };
+    CHECK_EQ(qmi_ussd_text(ind, sizeof ind, 0x10, t, 40), 3);
+    CHECK_EQ(t[0], 0x0411);
+    CHECK_EQ(t[2], 0x043B);
+    /* only the USS info, UCS2 big-endian */
+    static const uint8_t r1[] = { 0x02, 4, 0, 0, 0, 0, 0, 0x12, 6, 0, 3, 4, 0x04, 0x11, 0x00, 0x31 };
+    CHECK_EQ(qmi_ussd_text(r1, sizeof r1, 0x12, t, 40), 2);
+    CHECK_EQ(t[0], 0x0411);
+    CHECK_EQ(t[1], 0x0031);
+    /* ASCII */
+    static const uint8_t r2[] = { 0x12, 5, 0, 1, 3, 'a', 'b', 'c' };
+    CHECK_EQ(qmi_ussd_text(r2, sizeof r2, 0x12, t, 40), 3);
+    CHECK_EQ(t[2], 'c');
+    /* none: failure cause only */
+    static const uint8_t r3[] = { 0x02, 4, 0, 1, 0, 0x0E, 0, 0x10, 2, 0, 0x22, 0 };
+    CHECK_EQ(qmi_ussd_text(r3, sizeof r3, 0x12, t, 40), -1);
+}

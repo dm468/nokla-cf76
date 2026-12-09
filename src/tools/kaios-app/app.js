@@ -80,7 +80,7 @@ function render() {
 function go(s) { scr = s; if (scr.sel >= scr.items.length) scr.sel = 0; render(); }
 
 // ---- main
-var mainSel = 0, cardLine = '', cableMode = '', dspMode = '', memMode = '', memElf = 86, memJava = 0;   // sound always on, microphone on (no switches: user 2026-12-07)
+var mainSel = 0, cardLine = '', cableMode = '', dspMode = '', gsmMode = '', memMode = '', memElf = 86, memJava = 0;   // sound always on, microphone on (no switches: user 2026-12-07)
 function mainScreen() {
   var c = kv(cardLine);
   var ct = 'Карта памяти' + (c.on === '1' ? ': ' + (c.exists === '1' ? c.size_mb : c.mb) + ' МБ' : c.on === '0' ? ': выкл' : '');
@@ -88,6 +88,7 @@ function mainScreen() {
     sel: mainSel, sk: ['', 'ВЫБОР', 'Выход'],
     items: [{ t: 'Запустить EL71', k: 'run' }, { t: 'Режим прошивки', k: 'flash' }, { t: ct, k: 'card' },
             { t: 'Кабель: ' + (cableMode === 'off' ? 'выкл' : 'авто'), k: 'cable' },
+            { t: 'Связь (SIM Nokia): ' + (gsmMode === 'off' ? 'выкл' : 'вкл'), k: 'gsm' },
             { t: 'DSP: ' + (dspMode === 'on' ? 'настоящий' : 'замена'), k: 'dsp' },
             { t: 'Доп. ОЗУ: ' + (memMode === 'off' ? 'выкл' : 'эльфам ' + memElf + ', Java ' + memJava + ' МБ'), k: 'mem' }],
     onSel: function (it) {
@@ -98,6 +99,9 @@ function mainScreen() {
         'Выход: красная клавиша или «Назад».');
       else if (it.k === 'cable') show('Дата-кабель EL71 (связь с ПК: OBEX, AT).\nавто — EL71 видит кабель только пока ' +
         'к нему подключена программа на ПК; выкл — никогда.\nПока кабель «вставлен», EL71 не вибрирует.\nOK — переключить ' +
+        '(действует со следующего запуска EL71).');
+      else if (it.k === 'gsm') show('Звонки, SMS и USSD EL71 через SIM и модем Nokia.\nвкл — EL71 видит сеть оператора, звонит и ' +
+        'принимает звонки и SMS (пока EL71 запущен, их получает EL71, а не KaiOS).\nвыкл — EL71 без SIM.\nOK — переключить ' +
         '(действует со следующего запуска EL71).');
       else if (it.k === 'dsp') show('Звук EL71.\nзамена — свой синтезатор MIDI и генератор тонов, почти не грузит процессор.\n' +
         'настоящий — эмуляция DSP EL71: родной звук MIDI, но ~75 % одного ядра.\nOK — переключить ' +
@@ -110,11 +114,12 @@ function mainScreen() {
       if (key === 'Enter') {
         if (it.k === 'card') cardScreen();
         else if (it.k === 'mem') memScreen();
-        else if (it.k === 'cable' || it.k === 'dsp') {
+        else if (it.k === 'cable' || it.k === 'dsp' || it.k === 'gsm') {
           if (busy) return;
           busy = true;
           var arg = it.k === 'cable' ? (cableMode === 'off' ? 'auto' : 'off') :
-                    it.k === 'dsp' ? (dspMode === 'on' ? 'off' : 'on') : (memMode === 'off' ? 'on' : 'off');
+                    it.k === 'dsp' ? (dspMode === 'on' ? 'off' : 'on') :
+                    it.k === 'gsm' ? (gsmMode === 'off' ? 'on' : 'off') : (memMode === 'off' ? 'on' : 'off');
           card(it.k + ' ' + arg).then(function (out) {
             busy = false;
             parseModes(out);
@@ -138,6 +143,8 @@ function refreshCard() {
   return card('get').then(function (out) { cardLine = getLine(out, 'on='); }, function () { cardLine = ''; })
     .then(function () { return card('cable'); })
     .then(parseModes, function () {})
+    .then(function () { return card('gsm'); })
+    .then(parseModes, function () {})
     .then(function () { return card('dsp'); })
     .then(parseModes, function () {})
     .then(function () { return card('mem'); })
@@ -147,6 +154,7 @@ function parseModes(out) {
   var m;
   if ((m = /cable (auto|off)/.exec(out || ''))) cableMode = m[1];
   if ((m = /dsp (on|off)/.exec(out || ''))) dspMode = m[1];
+  if ((m = /gsm (on|off)/.exec(out || ''))) gsmMode = m[1];
   if ((m = /mem (on|off) elf=(\d+) java=(\d+)/.exec(out || ''))) { memMode = m[1]; memElf = +m[2]; memJava = +m[3]; }
 }
 

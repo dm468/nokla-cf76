@@ -9,8 +9,11 @@
 #include <stdint.h>
 
 #define VNB_SMS_MAX 176
-#define VNB_USSD_Q 32     /* USSD request text (ASCII, as typed) */
-#define VNB_USSD_A 160    /* USSD answer: UCS2 bytes (<= 80 characters) */
+#define VNB_USSD_Q 64     /* USSD request / menu reply text (ASCII, as typed) */
+#define VNB_USSD_A 364    /* USSD from the network: UCS2 big-endian bytes (<= 182 characters) */
+/* (el71-native) USSD kinds: uq_kind (phone -> network), ua_kind (network -> phone) */
+enum { VNB_UQ_REQ, VNB_UQ_REPLY, VNB_UQ_CANCEL };
+enum { VNB_UA_FINAL, VNB_UA_MENU, VNB_UA_NOTIFY, VNB_UA_END };
 #define VNB_SHM_LO ((volatile uint16_t *)0xF60026ECu)
 #define VNB_SHM_HI ((volatile uint16_t *)0xF60026EEu)
 #define VNB_MAGIC 0x31424E56u   /* "VNB1" */
@@ -66,7 +69,8 @@ typedef struct {
     /* USSD (30_): the cell puts the phone's request into uq and bumps uq_seq, the bridge sends it to the relay ('Q')
      * and sets uq_ack; the relay's answer ('q', UCS2) goes into ua, ua_seq++ last; the cell copies it, ua_ack = ua_seq */
     volatile uint8_t uq_seq, uq_ack, ua_seq, ua_ack;
-    uint8_t uq_len, ua_len, us_pad[2];
+    uint8_t uq_len, uq_kind, ua_kind, us_pad;
+    uint16_t ua_len;
     uint8_t uq[VNB_USSD_Q];
     uint8_t ua[VNB_USSD_A];
 } VnBox;

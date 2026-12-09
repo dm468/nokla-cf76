@@ -155,8 +155,9 @@ start)
     # emulation (Teak through the block JIT) only for debugging, while the file $P/DSP_LLE exists (el71.sh card dsp
     # on|off, no app item)
     [ -f $P/DSP_LLE ] && EL71_ARGS="${EL71_ARGS:-} --dsp=lle"
-    # SIM + calls through the Nokia modem (runner src/gsm: virtual card, virtual cell, QMI bridge); switch: file $P/GSM
-    [ -f $P/GSM ] && EL71_ARGS="${EL71_ARGS:-} --sim on,imsi=modem,file=$P/sim.dat --modem on,calls,answer,sms,voice=$P/voice.sh --cell on"
+    # SIM, calls, SMS and USSD through the Nokia modem (runner src/gsm: virtual card, virtual cell, QMI bridge); on by
+    # default (user 2026-12-09), off while the file $P/NO_GSM exists (el71.sh card gsm off, app item «Связь»)
+    [ -f $P/NO_GSM ] || EL71_ARGS="${EL71_ARGS:-} --sim on,imsi=modem,file=$P/sim.dat --modem on,calls,answer,sms,ussd,voice=$P/voice.sh --cell on"
     # with the real DSP: its thread pinned to core 3 and 40 ms of allowed lag (round 8: 0 gaps in a Java game)
     if [ -f $P/DSP_LLE ]; then export EL71_DSP_CPU=${EL71_DSP_CPU:-3} EL71_DSP_BACKLOG_MS=${EL71_DSP_BACKLOG_MS:-40}; fi
     # data cable (USART0: AT + OBEX) on tcp 127.0.0.1:2771 for tools/el71-obex.sh on the PC; EL71_CABLE=0 disables
@@ -345,6 +346,15 @@ card)
         ME=86; MJ=0; [ -f $P/mem.conf ] && { . $P/mem.conf; ME=$MEM_ELF; MJ=$MEM_JAVA; }
         if [ -f $P/NO_EXTHEAP ]; then echo "mem off elf=$ME java=$MJ"; else echo "mem on elf=$ME java=$MJ"; fi
         ;;
+    gsm)    # SIM/calls/SMS/USSD through the Nokia modem: on (default) | off (flag $P/NO_GSM; app «Связь»); next EL71 start
+        case "${3:-get}" in
+        on) rm -f $P/NO_GSM ;;
+        off) touch $P/NO_GSM ;;
+        get) ;;
+        *) echo "error: card gsm [on|off]"; exit 1 ;;
+        esac
+        if [ -f $P/NO_GSM ]; then echo "gsm off"; else echo "gsm on"; fi
+        ;;
     cable)  # data cable detect: auto (plugged while a PC client is connected) | off (flag $P/NO_CABLE); next EL71 start
         case "${3:-get}" in
         auto) rm -f $P/NO_CABLE ;;
@@ -354,7 +364,7 @@ card)
         esac
         if [ -f $P/NO_CABLE ]; then echo "cable off"; else echo "cable auto"; fi
         ;;
-    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]|mem [on|off|set ELF JAVA]|cable [auto|off]"; exit 1 ;;
+    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]|mem [on|off|set ELF JAVA]|cable [auto|off]|gsm [on|off]"; exit 1 ;;
     esac
     ;;
 hook-on)

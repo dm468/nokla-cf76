@@ -230,6 +230,12 @@ enum { SVC_DMS = 0x02, SVC_NAS = 0x03, SVC_WMS = 0x05, SVC_VOICE = 0x09, SVC_UIM
 static struct {
     bool on, calls, sms, answer, logev;
     char allow[24];             /* calls=..,allow=NUMBER: only this number may be dialled (tests) */
+    bool ussd;                  /* --modem ...,ussd: USSD allowed */
+    char ussd_allow[64];        /* ussd=CODE[:CODE...]: only these codes may be sent (tests) */
+    uint16_t ussd_txn;          /* ORIG_USSD waiting for its response (the session's final answer) */
+    uint16_t ussd_note[182];    /* a "no action required" indication during the session: the answer if the
+                                   response carries none */
+    unsigned ussd_note_len;
     bool mt_ims;                /* last transfer-route MT came over IMS: its ack needs the IMS flag */
     uint8_t smsc[12];           /* the real SIM's SMSC (GW address: len, TOA, BCD), from WMS GET_SMSC_ADDRESS; [0]=0 unknown */
     int poll_s;
@@ -460,9 +466,148 @@ static void calls_changed(modem_call_t *c, int n)
     }
 }
 
+/* ---- USSD ---- */
+int qmi_ussd_text(const uint8_t *p, size_t n, uint8_t uss_tlv, uint16_t *out, unsigned max)
+{
+    /* UTF-16 TLV: shape {n, 2n bytes}, any type >= 0x10 except the USS info one */
+    for (size_t i = 0; i + 3 <= n;) {
+        unsigned t = p[i], l = p[i + 1] | p[i + 2] << 8;
+        const uint8_t *v = p + i + 3;
+        if (i + 3 + l > n) break;
+        if (t >= 0x10 && t != uss_tlv && l >= 3 && v[0] && l == 1u + 2u * v[0]) {
+            unsigned k = v[0] < max ? v[0] : max;
+            for (unsigned c = 0; c < k; c++) out[c] = (uint16_t)(v[1 + 2 * c] | v[2 + 2 * c] << 8);
+            return (int)k;
+        }
+        i += 3 + l;
+    }
+    unsigned l;
+    const uint8_t *v = qmi_tlv(p, n, uss_tlv, &l);
+    if (!v || l < 2 || 2u + v[1] > l) return -1;
+    unsigned dl = v[1], k = 0;
+    if (v[0] == 3) {                                   /* UCS2: byte order by where the zero/high bytes are */
+        unsigned be = 0, le = 0;
+        for (unsigned c = 0; c + 1 < dl; c += 2) { be += v[2 + c] < 0x20; le += v[3 + c] < 0x20; }
+        for (unsigned c = 0; c + 1 < dl && k < max; c += 2)
+            out[k++] = be >= le ? (uint16_t)(v[2 + c] << 8 | v[3 + c]) : (uint16_t)(v[2 + c] | v[3 + c] << 8);
+    } else {
+        for (unsigned c = 0; c < dl && k < max; c++) out[k++] = v[2 + c];
+    }
+    return (int)k;
+}
+
+static void ussd_log_tlvs(const char *what, const uint8_t *p, size_t n)
+{
+    char s[160];
+    unsigned o = 0;
+    for (size_t i = 0; i + 3 <= n && o < sizeof s - 16;) {
+        unsigned t = p[i], l = p[i + 1] | p[i + 2] << 8;
+        o += (unsigned)snprintf(s + o, sizeof s - o, " %02x:%u", t, l);
+        if (t == 0x01 && l == 1) o += (unsigned)snprintf(s + o, sizeof s - o, "=%u", p[i + 3]);
+        i += 3 + l;
+    }
+    s[o] = 0;
+    LOGI("modem", "%s, TLVs (type:len)%s", what, s);
+}
+
+/* ORIG_USSD response = the end of the session: the network's final answer, or a failure */
+static void ussd_orig_done(const uint8_t *p, size_t n)
+{
+    modem_event_t e = { .kind = ME_USSD };
+    int err = qmi_result(p, n);
+    ussd_log_tlvs("USSD request response", p, n);
+    int k = qmi_ussd_text(p, n, 0x12, e.ussd, 182);
+    if (k <= 0 && M.ussd_note_len) { memcpy(e.ussd, M.ussd_note, M.ussd_note_len * 2); k = (int)M.ussd_note_len; }
+    M.ussd_note_len = 0;
+    unsigned l;
+    const uint8_t *v = qmi_tlv(p, n, 0x10, &l);
+    unsigned cause = v && l >= 2 ? (unsigned)(v[0] | v[1] << 8) : 0;
+    e.ussd_kind = k > 0 ? MU_FINAL : MU_END;
+    e.ussd_len = k > 0 ? (unsigned)k : 0;
+    LOGI("modem", "USSD session over: %s (QMI error %d, failure cause %u), %u characters", k > 0 ? "answer" : "no answer",
+         err, cause, e.ussd_len);
+    push_event(&e);
+}
+
+static int ussd_send(uint16_t msg, const char *s, unsigned n, uint16_t *txn)
+{
+    uint8_t v[2 + 64], t[80];
+    unsigned k = 0;
+    if (s) {
+        if (n > 64) n = 64;
+        v[0] = 1; v[1] = (uint8_t)n;                      /* DCS ASCII */
+        memcpy(v + 2, s, n);
+        k = qmi_put_tlv(t, 0x01, v, 2 + n);
+    }
+    uint16_t tx = 0;
+    pthread_mutex_lock(&M.mu);
+    int rc = qsend(SVC_VOICE, msg, t, k, &tx);
+    if (txn && rc == 0) *txn = tx;
+    pthread_mutex_unlock(&M.mu);
+    return rc;
+}
+
+int modem_ussd_orig(const char *s, unsigned n)
+{
+    if (!M.ussd || M.fd < 0 || !n) return -1;
+    if (M.ussd_allow[0]) {
+        char code[65];
+        snprintf(code, sizeof code, "%.*s", (int)n, s);
+        bool ok = false;
+        char lst[64], *sv = NULL;
+        snprintf(lst, sizeof lst, "%s", M.ussd_allow);
+        for (char *c = strtok_r(lst, ":", &sv); c && !ok; c = strtok_r(NULL, ":", &sv)) ok = !strcmp(c, code);
+        if (!ok) { LOGW("modem", "USSD refused: not an allowed test code"); return -1; }
+    }
+    if (M.ussd_txn) { LOGW("modem", "USSD: a session is still open, cancelling it first"); ussd_send(0x3C, NULL, 0, NULL); }
+    M.ussd_note_len = 0;
+    uint16_t tx = 0;
+    if (ussd_send(0x3A, s, n, &tx)) return -1;
+    M.ussd_txn = tx;
+    LOGI("modem", "USSD request sent (%u characters)", n);
+    return 0;
+}
+
+int modem_ussd_answer(const char *s, unsigned n)
+{
+    if (!M.ussd || M.fd < 0) return -1;
+    LOGI("modem", "USSD menu answer sent (%u characters)", n);
+    return ussd_send(0x3B, s, n, NULL);
+}
+
+int modem_ussd_cancel(void)
+{
+    if (!M.ussd || M.fd < 0) return -1;
+    LOGI("modem", "USSD session cancelled");
+    return ussd_send(0x3C, NULL, 0, NULL);
+}
+
 static void on_indication(int svc, uint16_t msg, const uint8_t *p, size_t n)
 {
     if (M.logev) LOGI("modem", "indication svc %02x msg %04x (%zu bytes)", svc, msg, n);
+    if (svc == SVC_VOICE && (msg == 0x3E || msg == 0x3D) && M.ussd) {
+        modem_event_t e = { .kind = ME_USSD };
+        unsigned l;
+        const uint8_t *v = qmi_tlv(p, n, 0x01, &l);
+        unsigned type = v && l >= 1 ? v[0] : 1;          /* 1 = no action required, 2 = action required */
+        int k = msg == 0x3E ? qmi_ussd_text(p, n, 0x10, e.ussd, 182) : -1;
+        ussd_log_tlvs(msg == 0x3E ? "USSD indication" : "USSD release indication", p, n);
+        if (msg == 0x3D) {
+            e.ussd_kind = MU_END;
+        } else if (type == 2) {
+            e.ussd_kind = MU_MENU;
+        } else if (M.ussd_txn) {                          /* during our request: keep it as the possible answer */
+            if (k > 0) { memcpy(M.ussd_note, e.ussd, (size_t)k * 2); M.ussd_note_len = (unsigned)k; }
+            return;
+        } else {
+            e.ussd_kind = MU_NOTIFY;
+        }
+        e.ussd_len = k > 0 ? (unsigned)k : 0;
+        LOGI("modem", "USSD from the network: %s, %u characters", e.ussd_kind == MU_MENU ? "menu (answer expected)" :
+             e.ussd_kind == MU_NOTIFY ? "notification" : "released", e.ussd_len);
+        push_event(&e);
+        return;
+    }
     if (svc == SVC_VOICE && msg == 0x2E) {
         modem_call_t c[4];
         int k = qmi_parse_calls(p, n, 0x01, 0x10, c, 4);
@@ -508,6 +653,7 @@ static void register_indications(void)
     uint8_t t[32], one = 1;
     unsigned k = 0;
     k += qmi_put_tlv(t + k, 0x13, &one, 1);          /* VOICE_INDICATION_REGISTER: call events */
+    if (M.ussd) k += qmi_put_tlv(t + k, 0x16, &one, 1);   /* ... USSD notifications (USSD_IND 0x3E, RELEASE 0x3D) */
     poll_send(SVC_VOICE, 0x03, t, k);
     k = qmi_put_tlv(t, 0x10, &one, 1);                /* WMS_SET_EVENT_REPORT: new MT message */
     poll_send(SVC_WMS, 0x01, t, k);
@@ -538,7 +684,14 @@ static void *modem_thread(void *arg)
         int svc = svc_of_addr(&from);
         pthread_mutex_lock(&M.mu);
         if (b[0] == 2) {
-            if (M.wait_txn && txn == M.wait_txn) {
+            if (M.ussd_txn && txn == M.ussd_txn && msg == 0x3A) {
+                M.ussd_txn = 0;
+                ussd_orig_done(b + 7, len);
+            } else if (svc == SVC_VOICE && (msg == 0x3B || msg == 0x3C)) {
+                int e = qmi_result(b + 7, len);
+                LOGI("modem", "USSD %s: %s (QMI error %d)", msg == 0x3B ? "answer" : "cancel", e ? "refused" : "accepted", e);
+                if (e && msg == 0x3B) { modem_event_t ev = { .kind = ME_USSD, .ussd_kind = MU_END }; push_event(&ev); }
+            } else if (M.wait_txn && txn == M.wait_txn) {
                 memcpy(M.wait_buf, b + 7, len < sizeof M.wait_buf ? len : sizeof M.wait_buf);
                 M.wait_len = (int)len;
                 M.wait_done = true;
@@ -730,12 +883,14 @@ static int modem_init(void)
 {
     const char *o = modem_opt ? modem_opt : "off";
     if (!strcmp(o, "off")) return 0;
-    char buf[128], *save = NULL;
+    char buf[256], *save = NULL;
     snprintf(buf, sizeof buf, "%s", o);
     for (char *t = strtok_r(buf, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
         if (!strcmp(t, "on")) M.on = true;
         else if (!strcmp(t, "calls")) M.on = M.calls = true;
         else if (!strcmp(t, "sms")) M.on = M.sms = true;
+        else if (!strcmp(t, "ussd")) M.on = M.ussd = true;
+        else if (!strncmp(t, "ussd=", 5)) { M.on = M.ussd = true; snprintf(M.ussd_allow, sizeof M.ussd_allow, "%s", t + 5); }
         else if (!strcmp(t, "answer")) M.on = M.calls = M.answer = true;
         else if (!strcmp(t, "log")) M.logev = true;
         else if (!strncmp(t, "allow=", 6)) snprintf(M.allow, sizeof M.allow, "%s", t + 6);
@@ -754,7 +909,8 @@ static int modem_init(void)
     }
     lookup(SVC_DMS); lookup(SVC_UIM); lookup(SVC_VOICE); lookup(SVC_WMS);
     M.st.up = true;
-    LOGI("modem", "QMI bridge up (calls %s, sms %s, poll %d s)", M.calls ? "ALLOWED" : "off", M.sms ? "ALLOWED" : "off", M.poll_s);
+    LOGI("modem", "QMI bridge up (calls %s, sms %s, ussd %s%s%s, poll %d s)", M.calls ? "ALLOWED" : "off", M.sms ? "ALLOWED" : "off",
+         M.ussd ? "ALLOWED" : "off", M.ussd_allow[0] ? " only " : "", M.ussd_allow, M.poll_s);
     register_indications();
     if (pthread_create(&M.th, NULL, modem_thread, NULL)) { LOGE("modem", "thread"); close(M.fd); M.fd = -1; M.st.up = false; }
     return 0;
