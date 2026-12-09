@@ -7,7 +7,7 @@
 #              is installed only if the phone has none yet (FORCE_FLASH=1: replace it; the old one is kept as
 #              user.work.bak).  A random Bluetooth address (BT_ADDR) is created once.  After the first install reboot
 #              the phone once (or RESTART_API=1: restart api-daemon right away = KaiOS restarts).
-#   start [H]  start EL71 now (default session limit 6 h): KaiOS stops, EL71 takes the screen and the keys.
+#   start [H]  start EL71 now (default: no session limit): KaiOS stops, EL71 takes the screen and the keys.
 #   stop       stop EL71, KaiOS comes back (USB adb drops for 5-30 s meanwhile).
 #   status     state of EL71 on the phone.
 #   uninstall  remove the app, the El71 service and /data/local/el71n (incl. EL71's flash = all EL71 settings/files!).

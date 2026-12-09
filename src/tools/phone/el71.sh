@@ -133,16 +133,18 @@ card_start_arg() {
 case "$1" in
 start)
     take_over
-    H=${2:-6}
-    TO=$((H * 3600))
+    # session limit in hours; 0 (default, user 2026-12-09) = no limit
+    H=${2:-0}
+    if [ "$H" -gt 0 ] 2>/dev/null; then TO=$((H * 3600)); else H=0; TO=315360000; fi
     for f in el71run runh.sh wd.sh hle.tsv img/el71-native.bin img/patches.bin img/el71-native.bin.esn; do
         [ -f $P/$f ] || { echo "el71: $P/$f missing (run tools/el71-phone.sh install on the PC)"; exit 1; }
     done
     mkdir -p $OUT
     # leave the memory cgroup of adbd / updater-daemon: init kills that whole cgroup when the service restarts
     echo $$ > /dev/memcg/cgroup.procs 2>/dev/null
-    # keep the SoC awake while KaiOS (which normally manages suspend) is down; expires by itself after the session
-    echo "el71n $((TO + 300))000000000" > $WL 2>/dev/null
+    # keep the SoC awake while KaiOS (which normally manages suspend) is down; with a limit it expires by itself after
+    # the session, without one runh.sh releases it when the session ends
+    if [ $H -gt 0 ]; then echo "el71n $((TO + 300))000000000" > $WL 2>/dev/null; else echo el71n > $WL 2>/dev/null; fi
     rm -f $OUT/wrapper.log
     # sound (sound task): speaker route + --snd alsa when snd.sh was installed; always on (user 2026-12-07, the old
     # NO_SOUND flag is ignored); SND=0 el71.sh start = silent (tests)
@@ -189,7 +191,7 @@ start)
     done
     sleep 3
     if running; then
-        echo "el71: started (session limit ${H} h), $(kaios)"
+        if [ $H -gt 0 ]; then echo "el71: started (session limit ${H} h), $(kaios)"; else echo "el71: started (no session limit), $(kaios)"; fi
         echo "el71: exit = switch EL71 off (hold the red key), or 'el71.sh stop'"
         echo "el71: $(tail -1 $OUT/card.txt 2>/dev/null)"
     else

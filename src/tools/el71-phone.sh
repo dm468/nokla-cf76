@@ -9,7 +9,7 @@
 #              el71d helper + updater-daemon boot hook (previous version) are removed.
 #              Run again after a rebuild (refused while EL71 runs).  The flash working copy user.work is kept.
 #              Env IMGDIR / RUNNER / HLETSV: a tested mkimage --out-dir, frozen runner and the hle.tsv it was built with.
-#   start [H]  el71.sh start H (default 6 h session limit): KaiOS stops, EL71 on the screen with the Nokia keys.
+#   start [H]  el71.sh start H (default: no session limit): KaiOS stops, EL71 on the screen with the Nokia keys.
 #   stop       el71.sh stop (detached: KaiOS restart drops USB adb for 5-30 s), waits until b2g runs.
 #   status     el71.sh status.
 #   uninstall  remove the app, the El71 service (remote_services.toml line + remote/El71), the old boot hook/el71d

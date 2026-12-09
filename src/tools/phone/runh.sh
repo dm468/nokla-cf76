@@ -100,6 +100,8 @@ restore() {
         [ "$(getprop init.svc.vendor.hwcomposer-2-1)" = running ] || { start vendor.hwcomposer-2-1; sleep 1; }
         [ "$(getprop init.svc.b2g)" = running ] || start b2g
         svc_wait running || echo "runh: services not running yet"
+        # el71.sh takes the "el71n" wakelock for the session (no expiry when the session has no time limit)
+        echo el71n > /sys/power/wake_unlock 2>/dev/null
     fi
     # wd.sh sits in "sleep": sh defers SIGTERM until the sleep ends and would then still run its pkill of ANY el71run
     # (killed later test runs at random): kill its sleep child first, then the script itself
