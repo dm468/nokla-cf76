@@ -12,7 +12,20 @@
  * Guest addresses (netfw static config): phone 192.168.7.2, gateway 192.168.7.1, DNS 8.8.8.8 / 1.1.1.1.
  * Env: EL71_NET=0 disables (hn_ctl says down -> netfw's session fails and retries every 10 s);
  *      EL71_NET_DNS=a.b.c.d redirects every UDP/53 packet to that server; EL71_NET_LOG=0 stops logging every flow.
- * Thread "net" does all socket work; the guest thread only copies frames into/out of two locked queues. */
+ * Thread "net" does all socket work; the guest thread only copies frames into/out of two locked queues.
+ *
+ * Back-pressure on the firmware's GBS message pool (2026-12-09, crash "fast.com in the ELF browser", SExit A009429A in
+ * T_ICL0): ENIP posts one ENIP_SOCK_DATA_READ per received segment to the socket's owner; an ElfPack elf gets it via
+ * the helper (0x440A) -> MMI (MSG_HELPER_TRANSLATOR) and typically answers with a SUBPROC back into the helper
+ * (the browser: op_net -> plat_net_event + a whole br_poll, TLS included).  Nothing in that chain is flow-controlled
+ * (the socket's TCP window stays open: the app reads in its poll, the notifications are just triggers), and the 500-block
+ * pool is shared by the whole firmware.  On GPRS that is ~10 segments/s; this link delivers thousands per second,
+ * the helper falls behind, the queued notifications fill the pool (864 SUBPROC blocks from MMI at the crash) and the
+ * next allocation anywhere is a fatal SExit.  So hn_rx() holds frames back while the pool is above GBS_HOLD_HI blocks
+ * and resumes below GBS_HOLD_LO (checked per frame): no new segments -> no new notifications -> the backlog drains;
+ * TCP waits meanwhile (the unacked data stays under GUEST_INFLIGHT, retransmit timers are paused while held, so no
+ * duplicate frames pile up and no flow hits the retransmit limit).  Normal use keeps 60-90 blocks in use.
+ * Env EL71_NET_GBS_HOLD=HI[:LO] (0 = off). */
 #define _GNU_SOURCE
 #include "el71.h"
 #include "log.h"
@@ -21,6 +34,7 @@
 #include "ipc.h"
 #include "timers.h"
 #include "fsimport.h"
+#include "gbsdiag.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -62,6 +76,12 @@ static const uint8_t gw_mac[6] = {2, 0, 0, 0, 0, 1};
 static uint32_t guest_ip;              /* network order, last seen */
 static uint64_t st_tx, st_rx, st_txb, st_rxb, st_drop, st_gdrop;
 static volatile uint64_t last_poll_ns;      /* guest's last hn_rx call (a dead receive poll shows here) */
+#define GBS_HOLD_HI 200u                        /* pool blocks in use: stop giving frames to the guest ... */
+#define GBS_HOLD_LO 120u                        /* ... until it is back at or below this */
+static unsigned gbs_hold_hi = GBS_HOLD_HI, gbs_hold_lo = GBS_HOLD_LO;
+static volatile int rx_held;                    /* guest thread: frames held back (net thread: pause retransmits) */
+static uint64_t rx_held_since, st_hold_ns, st_holds, st_held_polls;
+static unsigned st_hold_peak;
 static int poll_warned;
 static uint32_t gst[6];                         /* netfw's last status (hn_ctl op 4, every 5 s) */
 static uint64_t gst_ns;
@@ -480,7 +500,8 @@ static void timers(void)
             tcp_rst_reply(fl->gip, fl->gport, fl->rip, fl->rport, 0, fl->g_next); flow_free(fl, "connect timeout"); continue;
         }
         if (fl->tcp && idle > 600ull * 1000000000u) { flow_free(fl, "tcp idle"); continue; }
-        if (fl->tcp && fl->state == T_SYNRCVD && idle > 1000000000u) {
+        if (fl->tcp && fl->state == T_SYNRCVD && rx_held) fl->last = t;    /* held: the SYN|ACK is still queued */
+        else if (fl->tcp && fl->state == T_SYNRCVD && idle > 1000000000u) {
             if (++fl->retx > 10) {                  /* the guest never took our SYN|ACK: give up, tell it */
                 tcp_rst_reply(fl->gip, fl->gport, fl->rip, fl->rport, fl->h_iss + 1, fl->g_next);
                 char g[200];
@@ -491,6 +512,11 @@ static void timers(void)
                 continue;
             }
             tcp_send(fl, 0x12, fl->h_iss, NULL, 0, 1); fl->last = t;
+        }
+        if (fl->tcp && fl->state == T_EST && fl->rto_at && rx_held) {
+            /* frames held for the guest's message pool: nothing was lost, a retransmit would only queue duplicates */
+            if (fl->rto_at < t + (uint64_t)fl->rto_ms * 1000000u) fl->rto_at = t + (uint64_t)fl->rto_ms * 1000000u;
+            continue;
         }
         if (fl->tcp && fl->state == T_EST && fl->rto_at && t >= fl->rto_at) {    /* go-back-N from h_una */
             if (fl->rto_ms > 20000) { tcp_send(fl, 0x14, fl->h_nxt, NULL, 0, 0); flow_free(fl, "retransmit limit"); continue; }
@@ -590,12 +616,42 @@ static void hn_tx(cpu_regs_t *r)
     r->r[0] = 1;
 }
 
+/* guest thread, per frame: 1 = hold frames back now (GBS message pool too full, see the head of the file) */
+static int rx_hold_check(uint64_t now)
+{
+    if (!gbs_hold_hi) return 0;
+    unsigned pool = gbs_pool_in_use();
+    if (rx_held) {
+        if (pool > st_hold_peak) st_hold_peak = pool;
+        if (pool > gbs_hold_lo) { st_held_polls++; return 1; }
+        uint64_t d = now - rx_held_since;
+        st_hold_ns += d;
+        rx_held = 0;
+        if (st_holds <= 10 || st_holds % 100 == 0)
+            LOGI("net", "GBS message pool down to %u blocks: frames to the guest resume after %.0f ms", pool, d / 1e6);
+        return 0;
+    }
+    if (pool < gbs_hold_hi) return 0;
+    rx_held = 1; rx_held_since = now; st_holds++; st_held_polls++;
+    if (pool > st_hold_peak) st_hold_peak = pool;
+    if (st_holds <= 10 || st_holds % 100 == 0) {
+        pthread_mutex_lock(&q_mu);
+        int q = rxq.n;
+        pthread_mutex_unlock(&q_mu);
+        LOGW("net", "GBS message pool at %u blocks (app behind on socket events): holding frames to the guest until "
+             "<= %u (%d queued; hold #%llu)", pool, gbs_hold_lo, q, (unsigned long long)st_holds);
+    }
+    return 1;
+}
+
 static void hn_rx(cpu_regs_t *r)
 {
     uint32_t dst = r->r[0], max = r->r[1];
     r->r[0] = 0;
-    last_poll_ns = host_now_ns();
+    uint64_t now = host_now_ns();
+    last_poll_ns = now;
     if (!net_started) return;
+    if (rx_hold_check(now)) return;
     pthread_mutex_lock(&q_mu);
     frame_t *f = rxq.head && rxq.head->len <= max ? fq_pop(&rxq) : NULL;
     if (!f && rxq.head) { f = fq_pop(&rxq); free(f); f = NULL; st_drop++; }
@@ -651,6 +707,14 @@ static void hn_ctl(cpu_regs_t *r)
     fsimport_hook(r);                               /* --import: runs the FS copy in this task first */
 }
 
+/* blocks of the firmware's GBS message pool: hold frames to the guest at >= hi until <= lo; hi 0 = never (tests too) */
+void hostnet_set_gbs_hold(unsigned hi, unsigned lo)
+{
+    gbs_hold_hi = hi;
+    gbs_hold_lo = lo < hi ? lo : hi * 3 / 5;
+    rx_held = 0;
+}
+
 static int hostnet_init(void)
 {
     const char *e = getenv("EL71_NET");
@@ -658,6 +722,14 @@ static int hostnet_init(void)
     net_log = !(getenv("EL71_NET_LOG") && *getenv("EL71_NET_LOG") == '0');   /* one line per flow */
     const char *d = getenv("EL71_NET_DNS");
     if (d && inet_pton(AF_INET, d, &dns_override) != 1) dns_override = 0;
+    const char *gh = getenv("EL71_NET_GBS_HOLD");
+    if (gh) {
+        unsigned hi = 0, lo = 0;
+        int k = sscanf(gh, "%u:%u", &hi, &lo);
+        if (k < 1) hi = GBS_HOLD_HI;
+        if (k < 2 || lo >= hi) lo = hi * 3 / 5;
+        hostnet_set_gbs_hold(hi, lo);
+    }
     const char *rd = getenv("EL71_NET_REDIR");
     if (rd) {
         char ip[32]; unsigned p1, p2;
@@ -679,6 +751,10 @@ static void hostnet_fini(void)
              (unsigned long long)st_tx, (unsigned long long)st_txb, (unsigned long long)st_rx,
              (unsigned long long)st_rxb, (unsigned long long)st_drop, (unsigned long long)st_gdrop);
     if (net_started) { char g[200]; gst_line(g, sizeof g); LOGI("net", "%s", g); }
+    if (st_holds)
+        LOGI("net", "GBS pool back-pressure: %llu holds, %.1f s held in all, %llu polls answered empty, pool peak %u blocks",
+             (unsigned long long)st_holds, (st_hold_ns + (rx_held ? host_now_ns() - rx_held_since : 0)) / 1e9,
+             (unsigned long long)st_held_polls, st_hold_peak);
 }
 
 EL71_DEVICE(hostnet, .init = hostnet_init, .fini = hostnet_fini, .prio = 150);
