@@ -85,6 +85,37 @@ static void nu_fatal(cpu_regs_t *r, const char *fmt, ...)
     guest_fatal(r, what, false);
 }
 
+/* ---------------- VFP state per thread ----------------
+ * The firmware never uses VFP, but elfs built for the Nokia (-mfpu=vfp) do, and any IRQ or thread switch runs host
+ * C code (hard-float) and other threads in between. hle_asm.S keeps the guest's d0-d15/FPSCR in hle_guest_vfp
+ * while a stub runs; here every place that suspends a thread stores that copy for it and dispatch() loads the copy
+ * of the thread it resumes (threads that never saved one get the current copy, as before). */
+#define NU_VFP_SLOTS 96
+static struct { uint32_t tcb; uint32_t v[HLE_VFP_WORDS]; } vfp_slot[NU_VFP_SLOTS];
+static int vfp_used;
+
+void nu_vfp_suspend(uint32_t t)
+{
+    int i;
+    for (i = 0; i < vfp_used && vfp_slot[i].tcb != t; i++)
+        ;
+    if (i == vfp_used) {
+        if (vfp_used == NU_VFP_SLOTS) return;
+        vfp_used++;
+        vfp_slot[i].tcb = t;
+    }
+    memcpy(vfp_slot[i].v, hle_guest_vfp, sizeof hle_guest_vfp);
+}
+
+void nu_vfp_resume(uint32_t t)
+{
+    for (int i = 0; i < vfp_used; i++)
+        if (vfp_slot[i].tcb == t) {
+            memcpy(hle_guest_vfp, vfp_slot[i].v, sizeof hle_guest_vfp);
+            return;
+        }
+}
+
 /* ---------------- frames ---------------- */
 /* type 0: [0][cpsr][r4..r12][pc] below sp; returns the new sp */
 static uint32_t save_frame0(const cpu_regs_t *r, uint32_t sp, uint32_t pc, uint32_t cpsr)
@@ -137,6 +168,7 @@ static void dispatch(cpu_regs_t *r, uint32_t t)
         nu_wr(TMD_TIME_SLICE, slice);
         nu_wr(TMD_TIME_SLICE_STATE, 0);
     }
+    nu_vfp_resume(t);
     uint32_t sp = nu_rd(t + TC_STACK_PTR);
     uint32_t type = nu_rd(sp), cpsr = nu_rd(sp + 4), pc;
     if (type == 1) {
@@ -209,6 +241,7 @@ static void ctl_to_system(cpu_regs_t *r, uint32_t pc, uint32_t cpsr)
     uint32_t sp = save_frame0(r, r->r[13], pc, cpsr);
     nu_wr(NU_CURRENT_THREAD, 0);
     time_slice_save(t, true);
+    nu_vfp_suspend(t);
     nu_wr(t + TC_STACK_PTR, sp);
     uint32_t p = nu_rd(t + TC_PROTECT);
     nu_wr(t + TC_PROTECT, 0);
@@ -226,6 +259,7 @@ static void sched_protected(cpu_regs_t *r, uint32_t owner, uint32_t pc, uint32_t
     uint32_t sp = save_frame0(r, r->r[13], pc, cpsr);
     nu_wr(NU_CURRENT_THREAD, 0);
     time_slice_save(t, true);
+    nu_vfp_suspend(t);
     nu_wr(t + TC_STACK_PTR, sp);
     nu_stats.protect_block++;
     vcpu_set_control_nobank(MODE_SYS | PSR_IF);
@@ -320,6 +354,7 @@ static void hle_unprotect_specific(cpu_regs_t *r)
         uint32_t sp = save_frame0(r, r->r[13], r->r[14], (r->cpsr & (0xF8000000u | CPSR_T)) | (vcpu.cpsr & PSR_MODE) | saved);
         nu_wr(NU_CURRENT_THREAD, 0);
         time_slice_save(cur, true);
+        nu_vfp_suspend(cur);
         nu_wr(cur + TC_STACK_PTR, sp);
         nu_stats.ctl_to_sys++;
         nu_schedule(r);
@@ -341,6 +376,7 @@ static void hle_signal_exit(cpu_regs_t *r)
     vcpu.cpsr |= PSR_IF;
     nu_wr(NU_CURRENT_THREAD, 0);
     time_slice_save(t, true);
+    nu_vfp_suspend(t);
     nu_wr(t + TC_STACK_PTR, nu_rd(t + TC_SAVED_SP));
     uint32_t p = nu_rd(t + TC_PROTECT);
     nu_wr(t + TC_PROTECT, 0);
@@ -454,6 +490,7 @@ static void hle_hisr_ret(cpu_regs_t *r)
     r->cpsr &= ~(0xF8000000u | CPSR_T);
     uint32_t sp = save_frame0(r, r->r[13], nu_hisr_shell_pc, MODE_SYS);
     nu_wr(NU_CURRENT_THREAD, 0);
+    nu_vfp_suspend(h);
     nu_wr(h + TC_STACK_PTR, sp);
     nu_schedule(r);
 }
@@ -468,7 +505,8 @@ int nu_irq_enter(cpu_regs_t *r)
         uint32_t t = CUR();
         if (t) {
             uint32_t sp = save_frame1(r, vcpu_cpsr_full(r));
-            nu_wr(t + TC_STACK_PTR, sp);
+            nu_vfp_suspend(t);
+    nu_wr(t + TC_STACK_PTR, sp);
             time_slice_save(t, false);
         }
         r->r[13] = nu_rd(NU_SYSTEM_STACK);

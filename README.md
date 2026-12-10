@@ -96,6 +96,13 @@ KaiOS (`appscmd`) и службу **El71** в api-daemon (`remote/El71/daemon` +
   siepatcher скачивается и собирается при первом вызове (`src/tools/siepatcher/build.sh`). Код из записанных
   патчей при следующем запуске проверяется и безопасно перекодируется (привилегированные инструкции), см.
   `src/README-phone.md`.
+- **Геймпад Xbox (Bluetooth LE):** `adb shell sh /data/local/el71n/el71.sh pad-pair`, на паде держать кнопку
+  спаривания; дальше пад подключается сам по кнопке Xbox. Клавиши, `pad.map`, режимы — `src/README-phone.md`,
+  раздел «Геймпад». Выключить: `EL71_PAD=0`.
+- **Игровой оверлей (необязательно):** скопировать `phone/elf/el71ovl_ELKA.elf` в `4:\ZBin\Daemons` на карте
+  памяти EL71 (нужен ElfPack; `phone/elf/el71ovl.ini` — по желанию в `4:\ZBin\etc`). Кнопка Xbox открывает поверх
+  игры меню: снимок экрана (PNG), запись видео (AVI MJPEG, красная точка во время записи), громкость. Файлы —
+  `/sdcard/EL71/Screenshots` и `/sdcard/EL71/Videos` на Nokia. Подробно — `src/README-phone.md`.
 - **Если что-то зависло:** `adb shell sh /data/local/el71n/el71.sh stop`; не помогло —
   `adb shell 'pkill -9 -x el71run; start vendor.hwcomposer-2-1; start b2g'`; крайний случай — `adb reboot`.
   Журналы: `/data/local/el71n/out/el71/run.log`.
@@ -122,6 +129,8 @@ phone/              то, что ложится в /data/local/el71n на тел
   el71.sh runh.sh wd.sh snd.sh   запуск/сторож/звук на телефоне;  camgrab — кадры камеры Nokia
   TimGM6mb.sf2        General MIDI SoundFont для MIDI
   el71-svc-daemon     служба api-daemon El71 (запуск с иконки);  el71-app.zip — приложение KaiOS EL71
+  gpugl               помощник GPU (Android, Adreno): GL-потоки эльфов (swilib 0x3F7), запускает runh.sh
+phone/elf/          не для /data/local/el71n: эльф игрового оверлея el71ovl_ELKA.elf (+ el71ovl.ini), см. ниже
 src/                исходники (см. «Сборка»)
 ```
 
@@ -139,6 +148,8 @@ cp СТОКОВЫЙ_EL71v45.bin fw/EL71v45.bin  # стоковый sw45 (отл�
 python3 tools/mkimage.py --out-dir build   # build/el71-native.bin + patches.bin (VKP из patches/vkp.list)
 tools/el71-svc/build.sh setup && tools/el71-svc/build.sh   # tools/el71-svc/dist/{daemon,el71_service.js}
 tools/camgrab/build.sh                # tools/camgrab/camgrab (NDK)
+tools/gpugl/build.sh                  # tools/gpugl/gpugl (NDK, как camgrab)
+cmake -B elf/overlay/build -S elf/overlay -DSDK_PATH=…/sdk && cmake --build elf/overlay/build   # el71ovl_ELKA.elf
 patches/nokla/build.sh ОБРАЗ_БЕЗ_NOKLA    # VKP «NOKLA CF76» (готовый: patches/nokla_EL71v45.vkp)
 ```
 
@@ -169,6 +180,8 @@ ESN/IMEI своего фуллфлеша — файл `el71-native.bin.esn` (ф�
 - `runner/dsprom/0801-*.bin` — дамп масочного ПЗУ DSP PMB8876 (из pmb887x-emu-web `bsp/rom/dsp/`), встроен в
   `el71run`; это код Infineon, не наш.
 - [TinySoundFont](https://github.com/schellingb/TinySoundFont) (`runner/third_party/tinysoundfont`) — MIT.
+- [BearSSL](https://bearssl.org/) 0.6, часть файлов без изменений (`runner/third_party/bearssl`) — MIT
+  (SHA-256, AEAD, X25519, P-256 для сервисов раннера и спаривания геймпада).
 - `TimGM6mb.sf2` (Tim Brechbill, David Bolton; пакет Debian timgm6mb-soundfont) — GPL-2
   (`runner/third_party/soundfont/`).
 - opencore-amrnb 0.1.6 (`runner/third_party/opencore-amrnb`) — Apache-2.0 (`LICENSE` там).
@@ -181,7 +194,7 @@ ESN/IMEI своего фуллфлеша — файл `el71-native.bin.esn` (ф�
 - siepatcher ([siemens-mobile-hacks/siepatcher](https://github.com/siemens-mobile-hacks/siepatcher), в апстриме
   нет файла лицензии) и goserial (kibab/goserial) **не включены**: `src/tools/siepatcher/build.sh` скачивает их
   и накладывает наш маленький патч `emulator-boot.patch`.
-- Остальное (`runner` кроме перечисленного, `tools/`, `patches/`, `netfw/`, `scn/`, `kaios-app`, скрипты) — наша
+- Остальное (`runner` кроме перечисленного, `tools/` (вкл. `gpugl`), `elf/overlay`, `patches/`, `netfw/`, `scn/`, `kaios-app`, скрипты) — наша
   работа, распространяется на условиях GPL-2.0, как раннер.
 - **Прошивка.** `phone/el71-native.bin` и `phone/user.work` — это прошивка BenQ-Siemens EL71 sw45 (© Siemens /
   BenQ Mobile) с изменениями (патчи раннера, netfw, NOKLA CF76) и файловой системой телефона. Прав на неё у этого

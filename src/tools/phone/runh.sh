@@ -49,6 +49,7 @@ WDT=$((TO + 60))
 setsid nohup sh $D/wd.sh $NAME $WDT </dev/null >/dev/null 2>&1 &
 WD=$!
 RP=
+GP=
 DP=
 IP=
 SP=
@@ -84,6 +85,16 @@ restore() {
     # (PR_SET_PDEATHSIG) follow it
     for k in $KIDS; do [ "$(cat /proc/$k/comm 2>/dev/null)" = el71run ] && kill -9 $k 2>/dev/null; done
     [ -n "$IP" ] && kill -9 $IP 2>/dev/null   # own uinput test device gone before KaiOS starts
+    # GPU helper: fully gone (EGL context + gralloc buffers released) BEFORE the composer and b2g start again.  It
+    # exits by itself when the runner's socket closes; TERM, 3 s, then KILL, and wait until the pid is gone.
+    if [ -n "$GP" ]; then
+        kill $GP 2>/dev/null
+        for i in 1 2 3 4 5 6; do kill -0 $GP 2>/dev/null || break; sleep 0.5; done
+        kill -0 $GP 2>/dev/null && { kill -9 $GP; echo "runh: gpu helper killed -9"; }
+        for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $GP 2>/dev/null || break; sleep 0.2; done
+        kill -0 $GP 2>/dev/null && echo "runh: gpu helper pid $GP still there" || echo "runh: gpu helper gone"
+        GP=
+    fi
     OTHER=$(other_runners $RP $KIDS)
     # a test that injected "flip closed" into the real hall node and died before reopening: put the kernel key
     # state back to open (the flip is physically open during the tests), otherwise KaiOS believes it is closed
@@ -118,6 +129,17 @@ if [ "$FB" = 1 ]; then
     # cameraserver forgets the allowed user after its own restart; b2g's permission service must answer
     # notifySystemEvent(USER_SWITCHED,[0]), so send it while b2g still runs (camgrab's late retry hangs)
     timeout 3 service call media.camera 15 i32 1 i32 1 i32 0 >/dev/null 2>&1
+    # GPU helper (tuxracer port/gpu): its EGL context must exist before the composer stops (a new one hangs after)
+    # default: the installed helper next to el71run (EL71_GPU=0 or GPU_DAEMON=none: off)
+    [ -z "${GPU_DAEMON:-}" ] && [ "${EL71_GPU:-}" != 0 ] && [ -x $D/gpugl ] && GPU_DAEMON=$D/gpugl
+    [ "${GPU_DAEMON:-}" = none ] && GPU_DAEMON=
+    if [ -n "${GPU_DAEMON:-}" ]; then
+        $GPU_DAEMON -d el71n-gpu 320x240 > $OUT/gpugl.log 2>&1 </dev/null &
+        GP=$!
+        for i in 1 2 3 4 5 6 7 8 9 10; do grep -q "ready on" $OUT/gpugl.log && break; sleep 0.5; done
+        echo "runh: gpu helper: $(head -2 $OUT/gpugl.log | tr '\n' ' ')"
+        export EL71_GPU_SOCK=el71n-gpu
+    fi
     stop b2g; stop vendor.hwcomposer-2-1
     svc_wait stopped || echo "runh: services did not stop: b2g=$(getprop init.svc.b2g) hwc=$(getprop init.svc.vendor.hwcomposer-2-1)"
     sleep 1

@@ -75,4 +75,9 @@ NORETURN void hle_enter_guest(const cpu_regs_t *r);
 extern uint32_t hle_host_sp;                   /* top of free host stack for HLE frames (thread F) */
 extern void *hle_slot_fn[HLE_NSLOTS];          /* generic handler per slot */
 extern uint8_t hle_slot_flags[HLE_NSLOTS];
+/* guest VFP state (elfs built with VFP; the firmware has none): d0-d15 (32 words) + FPSCR, captured by hle_asm.S
+ * when a stub is entered from guest code and reloaded when it returns to guest code; nucleus.c keeps one copy per
+ * Nucleus thread (nu_vfp_suspend / dispatch) */
+#define HLE_VFP_WORDS 34
+extern uint32_t hle_guest_vfp[HLE_VFP_WORDS];
 extern volatile uint32_t hle_depth;            /* >0 while a generic stub runs (async IRQ: defer) */

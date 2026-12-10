@@ -52,3 +52,8 @@ void sublcd_scale_el71(uint16_t *buf, const uint16_t *el71);
 void sublcd_init(void);           /* main.c after evdev_init(), only with --fb */
 void sublcd_key(void);            /* evdev: a key went down (any device; status mode wakes) */
 void sublcd_flip(int closed);     /* evdev: hall sensor */
+
+/* the EL71's own time-zone shift (its Settings; the Nokia kernel clock is UTC): 0 and *min = minutes east of UTC,
+ * -1 not known yet.  Thread F (reads EL71 RAM).  Also used by dev/rsvc_ovl.c for file names. */
+#include <time.h>
+int fw_tz_shift(time_t now, int *min);

@@ -15,11 +15,12 @@
 #include "display.h"
 #include "irq.h"
 #include "input.h"
+#include "nucleus.h"
 
 extern char cb_start[], cb_end[];
 extern char a_ldr[], a_str[], a_ldrb[], a_strb[], a_ldrh[], a_strh[], a_ldrsh[], a_ldrsb[], a_ldr_wb[], a_ldr_reg[],
     a_ldm[], a_stmdb[], a_ldrd[], a_strd[], a_swp[], a_ldm_pc[], a_itcm_fn[], a_itcm_fn_end[], a_callreg[],
-    a_hle_call[], a_hle_direct[], a_hle_unbound[], a_hle_redirect[], a_hle_nested[], a_ret42[], a_udf123[], a_mrc[],
+    a_hle_call[], a_hle_direct[], a_hle_unbound[], a_hle_redirect[], a_hle_nested[], a_ret42[], a_hle_vfp[], a_udf123[], a_mrc[],
     a_wild[], t_ldr[], t_str[], t_ldrb[], t_strh[], t_ldrh[], t_ldr_reg[], t_ldrsh_reg[], t_strb_reg[], t_ldmia[],
     t_stmia[], t_push_pop[], t_hle_call[], t_udf42[];
 
@@ -229,6 +230,20 @@ static void st_nested(cpu_regs_t *r)
 }
 HLE_STUB("test_nested", st_nested, 0);
 
+/* host code that clobbers every VFP register a guest elf may use (and FPSCR) */
+static void st_vfp_clobber(cpu_regs_t *r)
+{
+    __asm__ volatile("mov r0, #0\n mov r1, #0\n"
+                     "vmov d0, r0, r1\n vmov d1, r0, r1\n vmov d2, r0, r1\n vmov d3, r0, r1\n"
+                     "vmov d4, r0, r1\n vmov d5, r0, r1\n vmov d6, r0, r1\n vmov d7, r0, r1\n"
+                     "vmov d8, r0, r1\n vmov d9, r0, r1\n vmov d10, r0, r1\n vmov d11, r0, r1\n"
+                     "vmov d12, r0, r1\n vmov d13, r0, r1\n vmov d14, r0, r1\n vmov d15, r0, r1\n"
+                     "vmsr fpscr, r0\n" ::: "r0", "r1", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8",
+                     "d9", "d10", "d11", "d12", "d13", "d14", "d15", "memory");
+    r->r[0] = 0;
+}
+HLE_STUB("test_vfp_clobber", st_vfp_clobber, 0);
+
 TEST(hle_slots)
 {
     CHECK_EQ(hle_bind(5, "test_add"), 0);
@@ -260,6 +275,29 @@ TEST(hle_slots)
         uint32_t args[3] = { 100, 200, 300 };
         CHECK_EQ(hle_call_guest(G(a_hle_call, 0), args, 3, 0x3F00), 600);
         CHECK_EQ(hle_call_guest(G(t_hle_call, 1), args, 3, 0x27FC), 600);
+    }
+    /* VFP: guest d0-d15 + FPSCR survive a stub whose host code clobbers them (elfs built with VFP) */
+    {
+        CHECK_EQ(hle_bind(10, "test_vfp_clobber"), 0);
+        uint32_t seed = 0x1234500, want = 0x00C00000;
+        for (int k = 0; k < 32; k++) want ^= seed + k;
+        CHECK_EQ(call(a_hle_vfp, 0, seed, 0, 0), want);
+    }
+    /* per-thread copies (nucleus.c): suspend / resume swap hle_guest_vfp */
+    {
+        uint32_t save[HLE_VFP_WORDS];
+        memcpy(save, hle_guest_vfp, sizeof save);
+        for (int k = 0; k < HLE_VFP_WORDS; k++) hle_guest_vfp[k] = 0xA0000000u + k;
+        nu_vfp_suspend(0xA8F00010u);
+        for (int k = 0; k < HLE_VFP_WORDS; k++) hle_guest_vfp[k] = 0xB0000000u + k;
+        nu_vfp_suspend(0xA8F00020u);
+        nu_vfp_resume(0xA8F00010u);
+        CHECK_EQ(hle_guest_vfp[5], 0xA0000005u);
+        nu_vfp_resume(0xA8F00020u);
+        CHECK_EQ(hle_guest_vfp[33], 0xB0000021u);
+        nu_vfp_resume(0xA8F00030u);       /* a thread without a copy keeps the current one */
+        CHECK_EQ(hle_guest_vfp[0], 0xB0000000u);
+        memcpy(hle_guest_vfp, save, sizeof save);
     }
     /* unbound slot stops the guest */
     test_arm_fatal();

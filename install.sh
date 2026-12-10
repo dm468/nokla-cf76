@@ -51,7 +51,7 @@ install)
     $A shell "command -v appscmd >/dev/null && [ -d $SVC ]" ||
         { echo "install.sh: appscmd or $SVC missing (KaiOS 3.1 jailbreak needed, see README.md)" >&2; exit 1; }
     if $A shell "pgrep -f [e]l71n/el71run >/dev/null"; then echo "install.sh: EL71 is running, stop it first" >&2; exit 1; fi
-    for f in el71run el71-native.bin el71-native.bin.esn patches.bin hle.tsv el71.sh runh.sh wd.sh snd.sh voice.sh camgrab \
+    for f in el71run el71-native.bin el71-native.bin.esn patches.bin hle.tsv el71.sh runh.sh wd.sh snd.sh voice.sh camgrab gpugl \
              TimGM6mb.sf2 el71-svc-daemon el71-app.zip user.work; do
         [ -f "$PH/$f" ] || { echo "install.sh: $PH/$f missing" >&2; exit 1; }
     done
@@ -61,7 +61,8 @@ install)
     push_if_changed "$PH/el71-native.bin.esn" $P/img/el71-native.bin.esn &&
     push_if_changed "$PH/el71run" $P/el71run &&
     push_if_changed "$PH/hle.tsv" $P/hle.tsv &&
-    push_if_changed "$PH/TimGM6mb.sf2" $P/TimGM6mb.sf2 || exit 1
+    push_if_changed "$PH/TimGM6mb.sf2" $P/TimGM6mb.sf2 &&
+    push_if_changed "$PH/gpugl" $P/gpugl || exit 1
     for f in el71.sh runh.sh wd.sh snd.sh voice.sh camgrab; do $A push "$PH/$f" $P/$f >/dev/null || exit 1; done
     # EL71's flash working copy (settings, files): only if none yet, or FORCE_FLASH=1
     if [ "${FORCE_FLASH:-0}" = 1 ] || ! $A shell "[ -f $P/user.work ]"; then
@@ -76,7 +77,7 @@ install)
     $A shell "[ -s $P/BT_ADDR ]" || {
         B=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n' | tr a-f A-F | sed 's/\(..\)\(..\)\(..\)/\1:\2:\3/')
         $A shell "echo 00:0D:41:$B > $P/BT_ADDR"; echo "install.sh: Bluetooth address 00:0D:41:$B"; }
-    $A shell "chmod 755 $P/el71run $P/runh.sh $P/wd.sh $P/el71.sh $P/snd.sh $P/camgrab; chmod 700 $P" || exit 1
+    $A shell "chmod 755 $P/el71run $P/runh.sh $P/wd.sh $P/el71.sh $P/snd.sh $P/camgrab $P/gpugl; chmod 700 $P" || exit 1
     # api-daemon remote service El71 (root api-daemon spawns it for the app; it runs el71.sh via su)
     $A push "$PH/el71-svc-daemon" /data/local/tmp/el71-svc-daemon >/dev/null || exit 1
     NEW=$($A shell "R=$SVC; [ -f \$R/remote_services.toml.orig ] || cp -p \$R/remote_services.toml \$R/remote_services.toml.orig

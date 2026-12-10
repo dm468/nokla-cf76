@@ -17,7 +17,7 @@
  *                         dropped by the kernel if another process grabbed DEV (negative test of the grab)
  *   log TEXT              print to stdout
  *   waitexit S            wait up to S s until no process named el71run exists (prints the time it took)
- * NAME: 0-9 star pound up down left right ok lsoft rsoft call end back menu volup voldown prog1, or a number.
+ * NAME: 0-9 star pound up down left right ok lsoft rsoft call end back menu volup voldown prog1 xbox, or a number.
  * Build: arm-linux-gnueabihf-gcc -O2 -static -o evinj evinj.c (runner/Makefile target `evinj`). */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -57,6 +57,7 @@ static const struct { const char *n; int c; } names[] = {
     { "ok", KEY_OK }, { "lsoft", KEY_OPTION }, { "rsoft", KEY_INFO }, { "call", KEY_SEND }, { "end", KEY_POWER },
     { "power", KEY_POWER }, { "back", KEY_BACK }, { "menu", KEY_MENU }, { "volup", KEY_VOLUMEUP },
     { "voldown", KEY_VOLUMEDOWN }, { "prog1", KEY_PROG1 }, { "flip", 249 },
+    { "xbox", KEY_HOMEPAGE },   /* el71run: the gamepad's Xbox button (overlay trigger test hook) */
 };
 
 static int code_of(const char *s)

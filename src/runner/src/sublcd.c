@@ -244,7 +244,7 @@ void sublcd_scale_el71(uint16_t *dst, const uint16_t *src)
 #define FW_TZ_TABLE 0xA0C2A290u
 #define FW_TZ_ENTRY 540u
 
-static int fw_tz_shift(time_t now, int *min)
+int fw_tz_shift(time_t now, int *min)
 {
     if (!mem_readable(FW_TZ_STATE, 8)) return -1;
     const volatile uint8_t *st = (const volatile uint8_t *)(uintptr_t)FW_TZ_STATE;

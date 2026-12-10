@@ -37,7 +37,7 @@ const char *snd_opt;
 #define IDLE_CLOSE_PERIODS 20u          /* 0.4 s of silence -> close the device */
 
 static const char *const ch_name[SND_NCH] = { "main", "lle2", "pcm0", "pcm1", "pcm2", "adpcm", "midi", "amr", "tone",
-                                              "click" };
+                                              "click", "elf" };
 static struct chan {
     int16_t ring[RING_FRAMES * 2];
     volatile uint32_t w, r;             /* frame counters; the producer writes w, thread snd writes r */
@@ -56,8 +56,21 @@ static FILE *wav_f;                     /* SINK_WAV: header rewritten on idle an
 static uint64_t wav_frames;
 static const char *sink_path;
 
+static snd_tap_fn rec_tap;              /* rsvc_ovl.c recorder */
+static int master_q15 = 32768;          /* rsvc_ovl.c master volume */
+void snd_set_tap(snd_tap_fn fn) { __atomic_store_n(&rec_tap, fn, __ATOMIC_RELEASE); }
+void snd_set_master_q15(int g) { __atomic_store_n(&master_q15, g < 0 ? 0 : g > 32768 ? 32768 : g, __ATOMIC_RELEASE); }
+
 const snd_stats_t *snd_get_stats(void) { return &st; }
 unsigned snd_fill_ch(int c) { return (unsigned)c < SND_NCH ? chs[c].w - chs[c].r : 0; }
+unsigned snd_ring_frames(void) { return RING_FRAMES; }
+void snd_ch_counters(int c, uint64_t *dropped, uint64_t *dry)
+{
+    if ((unsigned)c >= SND_NCH) { *dropped = *dry = 0; return; }
+    *dropped = __atomic_load_n(&chs[c].dropped, __ATOMIC_RELAXED);
+    *dry = __atomic_load_n(&chs[c].underruns, __ATOMIC_RELAXED);
+}
+bool snd_running(void) { return __atomic_load_n(&started, __ATOMIC_ACQUIRE) && sink != SINK_NULL; }
 unsigned snd_fill_frames(void)
 {
     unsigned m = 0;
@@ -169,6 +182,10 @@ static unsigned mix_period(int16_t *out)
     if (most < PERIOD) st.silence += PERIOD - most;
     return most;
 }
+static unsigned lead_frames(void);
+/* fixed latency behind the rings: the mixer writes a period when the device holds <= lead, so it holds up to
+ * lead + one period */
+unsigned snd_lead_us(void) { return (unsigned)((uint64_t)(lead_frames() + PERIOD) * 1000000u / SND_RATE); }
 static unsigned lead_frames(void)
 {
     static unsigned lead;
@@ -371,6 +388,11 @@ static void *snd_thread(void *arg)
         }
         unsigned n = mix_period(buf);
         idle = n ? 0 : idle + 1;
+        snd_tap_fn tf = __atomic_load_n(&rec_tap, __ATOMIC_ACQUIRE);
+        if (tf) tf(buf, PERIOD);
+        int mg = __atomic_load_n(&master_q15, __ATOMIC_ACQUIRE);
+        if (mg != 32768)
+            for (unsigned i = 0; i < PERIOD * 2; i++) buf[i] = (int16_t)((buf[i] * mg) >> 15);
         if (sink == SINK_ALSA) {
             if (alsa_write(fd, buf, PERIOD) < 0) {
                 LOGW("snd", "write failed: %s; closing", strerror(errno));

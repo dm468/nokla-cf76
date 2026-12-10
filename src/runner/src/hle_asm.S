@@ -2,6 +2,7 @@
 @ Frame (struct hle_frame, hle.c): r0..r15 @0..60, cpsr @64, slot @68, saved hle_host_sp @72, pad @76; 80 bytes.
         .syntax unified
         .arch armv7-a
+        .fpu vfpv3-d16
         .arm
         .text
 
@@ -52,7 +53,15 @@ hle_common:
         mov     r4, r0                  @ r4 = frame across the call
         ldr     r3, =hle_depth
         ldr     r1, [r3]
-        add     r1, r1, #1
+        cmp     r1, #0                  @ entry from guest code (not a nested stub): keep the guest's VFP
+        bne     1f                      @ registers (elfs built with VFP); host C code clobbers d0-d7
+        ldr     r3, =hle_guest_vfp
+        vstmia  r3!, {d0-d15}
+        vmrs    r1, fpscr
+        str     r1, [r3]
+        ldr     r3, =hle_depth
+        mov     r1, #0
+1:      add     r1, r1, #1
         str     r1, [r3]
         ldr     r3, =hle_slot_count
         ldr     r1, [r3, r2, lsl #2]
@@ -71,6 +80,13 @@ hle_common:
         ldr     r1, [r3]
         sub     r1, r1, #1
         str     r1, [r3]
+        cmp     r1, #0                  @ back to guest code: its VFP registers (those of the thread that
+        bne     2f                      @ runs now: nucleus.c swaps them on thread switches)
+        ldr     r3, =hle_guest_vfp
+        vldmia  r3!, {d0-d15}
+        ldr     r1, [r3]
+        vmsr    fpscr, r1
+2:
         ldr     r1, [r4, #HF_HSP]
         ldr     r3, =hle_host_sp
         str     r1, [r3]

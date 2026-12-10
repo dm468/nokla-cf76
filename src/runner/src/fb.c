@@ -25,6 +25,7 @@
 #include "timers.h"
 #include "log.h"
 #include "hwlink.h"
+#include "rsvc.h"
 
 const char *fb_opt_dev;
 const char *fb_opt_bl = "/sys/class/leds/lcd-backlight/brightness";
@@ -98,6 +99,18 @@ int fb_bl_from_pmic(uint8_t ctl, uint8_t pwm, int bl_max)
     return v > 255 ? 255 : v;
 }
 
+int fb_bl_effective(int want, int on_level, uint64_t now_ns, uint64_t activity_ns, uint64_t hold_ns)
+{
+    if (!hold_ns || !activity_ns || now_ns - activity_ns >= hold_ns || on_level <= want) return want;
+    return on_level;
+}
+
+static volatile uint64_t pad_activity_ns;     /* host_now_ns() of the last gamepad input (btpad thread) */
+static uint64_t pad_light_hold_ns = 30000000000ull;
+static volatile int bl_on_level;              /* the firmware's level at its last switch-on / brighten */
+
+void fb_user_activity(void) { pad_activity_ns = host_now_ns(); }
+
 static void pmic_light(uint8_t reg, uint8_t val)
 {
     if (reg != PM_LIGHT_PWM1 && reg != PM_LIGHT_PWM2 && reg != PM_LIGHT_CONTROL) return;
@@ -105,6 +118,7 @@ static void pmic_light(uint8_t reg, uint8_t val)
     if (v < fb_opt_bl_min) v = fb_opt_bl_min;
     LOGD("fb", "pmic light %02x <- %02x: ctl %02x pwm1 %02x pwm2 %02x -> backlight %d", reg, val,
          pmic_reg(PM_LIGHT_CONTROL), pmic_reg(PM_LIGHT_PWM1), pmic_reg(PM_LIGHT_PWM2), v);
+    if (v > fb.bl_want) bl_on_level = v;      /* switched on / brightened (a fade does not lower it) */
     fb.bl_want = v;
 }
 
@@ -123,7 +137,8 @@ static void kbl_apply(int on)
 
 static void bl_apply(void)
 {
-    int v = fb_blanked || bl_hold ? 0 : fb.bl_want;
+    int v = fb_blanked || bl_hold ? 0
+          : fb_bl_effective(fb.bl_want, bl_on_level, host_now_ns(), pad_activity_ns, pad_light_hold_ns);
     kbl_apply(v > 0);
     if (fb.blfd < 0 || v == fb.bl_set) return;
     char b[16];
@@ -355,12 +370,31 @@ static void sleep_ns(uint64_t ns)
 
 static uint64_t fb_t0;
 
+/* screen recording (rsvc_ovl.c): a blinking red dot in the top right corner, on the panel only (recordings and
+ * screenshots take the frame before it) */
+static int rec_dot_state(void)
+{
+    return rsvc_ovl_rec_active() ? 1 + (int)((host_now_ns() / 500000000ull) & 1) : 0;
+}
+
+static void rec_dot(uint16_t *pix, int st)
+{
+    if (st != 1) return;                          /* 2 = the blink's off phase */
+    const int cx = 228, cy = 11, r = 6;
+    for (int y = -r - 1; y <= r + 1; y++)
+        for (int x = -r - 1; x <= r + 1; x++) {
+            int d = x * x + y * y;
+            if (d > (r + 1) * (r + 1)) continue;
+            pix[(cy + y) * LCD_W + cx + x] = d > r * r ? 0xFFFF : 0xF800;
+        }
+}
+
 static void *fb_thread(void *arg)
 {
     (void)arg;
     uint64_t period = 1000000000ull / (unsigned)(fb_opt_hz > 0 ? fb_opt_hz : 10), last_push = 0;
     uint32_t seen = 0;
-    int have_last = 0;
+    int have_last = 0, last_dot = 0;
     for (;;) {
         int closed = hwlink_slider_closed();          /* battery+HW: flip closed -> Nokia panel off */
         if (closed != fb_blanked || (!closed && fb.fd < 0)) {
@@ -377,16 +411,25 @@ static void *fb_thread(void *arg)
             have_last = 0;                            /* repaint on power-up */
             bl_hold = 1;                              /* panel content undefined until our PAN: stay dark */
         }
+        {   /* test hook (no real pad to press): EL71_PAD_ACTIVITY_FILE=PATH, while PATH exists it counts as pad input */
+            static const char *tf; static int tf_init; static uint64_t tf_next;
+            if (!tf_init) { tf = getenv("EL71_PAD_ACTIVITY_FILE"); tf_init = 1; }
+            uint64_t t = host_now_ns();
+            if (tf && t >= tf_next) { tf_next = t + 1000000000ull; if (access(tf, F_OK) == 0) fb_user_activity(); }
+        }
         bl_apply();
         uint32_t n = ipc_wait_frame(seen, 200);
         if (fb_blanked) { seen = n; continue; }
-        if (n == seen && have_last) continue;
+        int dot = rec_dot_state();
+        if (n == seen && have_last && dot == last_dot) continue;
+        last_dot = dot;
         /* commit path: wait until the previous frame is on the panel BEFORE taking the snapshot, so the newest frame
          * goes out (the commit ioctl would otherwise block here with an older snapshot) */
         if (fb.commit) fence_wait(300);
         uint64_t now = host_now_ns();
         if (last_push && now - last_push < period) sleep_ns(period - (now - last_push));
         seen = ipc_snapshot(fb.cur);                     /* latest frame after the pause (frames coalesce) */
+        rec_dot(fb.cur, dot);
         if (have_last && !memcmp(fb.cur, fb.last, sizeof fb.cur)) { fb.skipped++; continue; }
         int r;
         if (fb.commit) {
@@ -489,6 +532,11 @@ void fb_init(void)
         if (fb.kbl_on <= 0) fb.kbl_on = 40;
     }
     fb.bl_want = fb_bl_from_pmic(LC_MASTER_EN | LC_PWM1_EN, PWM_DEFAULT, fb_opt_bl_max);
+    bl_on_level = fb.bl_want;
+    {
+        const char *e = getenv("EL71_PAD_LIGHT_S");
+        if (e) pad_light_hold_ns = (uint64_t)atoi(e) * 1000000000ull;
+    }
     bl_apply();
     pmic_write_hook = pmic_light;
     at_exit_hook(fb_fini);

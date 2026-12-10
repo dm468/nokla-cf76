@@ -12,10 +12,14 @@ static volatile int q_lock;
 static key_sink_fn key_sink;
 static switch_sink_fn sw_sink;
 static key_filter_fn key_filter;
+static xbox_hook_fn xbox_hook;
 
 void input_set_sink(key_sink_fn fn) { key_sink = fn; }
 void input_set_key_filter(key_filter_fn fn) { key_filter = fn; }
+key_filter_fn input_get_key_filter(void) { return key_filter; }
 void input_set_switch_sink(switch_sink_fn fn) { sw_sink = fn; }
+void input_set_xbox_hook(xbox_hook_fn fn) { xbox_hook = fn; }
+xbox_hook_fn input_get_xbox_hook(void) { return xbox_hook; }
 
 static void push(int kind, int code, int val)
 {
@@ -39,6 +43,7 @@ int input_poll(void)
         int kind = q[t % QLEN].kind, code = q[t % QLEN].code, val = q[t % QLEN].val;
         __atomic_store_n(&q_tail, t + 1, __ATOMIC_RELEASE);
         if (kind == 0) {
+            if (code == EKEY_XBOX) { if (xbox_hook) xbox_hook(val); n++; continue; }   /* never the keypad model */
             if (key_filter && key_filter(code, val)) { n++; continue; }   /* taken by the runner (thread F) */
             if (key_sink) key_sink(code, val);
             else LOGW("input", "key %03x %s dropped: no keypad model", code, val ? "down" : "up");
@@ -61,7 +66,7 @@ static const struct { const char *name; int code; } names[] = {
     { "7", EKEY_7 }, { "8", EKEY_8 }, { "9", EKEY_9 }, { "0", EKEY_0 }, { "*", EKEY_STAR }, { "STAR", EKEY_STAR },
     { "#", EKEY_HASH }, { "HASH", EKEY_HASH },
     { "END_CALL", EKEY_END_CALL }, { "END", EKEY_END_CALL }, { "POWER", EKEY_END_CALL }, { "CAMERA", EKEY_CAMERA },
-    { "PTT", EKEY_PTT }, { "VOL_UP", EKEY_VOL_UP }, { "VOL_DOWN", EKEY_VOL_DOWN },
+    { "PTT", EKEY_PTT }, { "VOL_UP", EKEY_VOL_UP }, { "VOL_DOWN", EKEY_VOL_DOWN }, { "XBOX", EKEY_XBOX },
 };
 
 int key_from_name(const char *name)

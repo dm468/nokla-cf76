@@ -51,3 +51,12 @@ void fb_outer_end(int now_on);
 
 /* PMIC light registers -> backlight value 0..255 (exposed for tests) */
 int fb_bl_from_pmic(uint8_t light_ctl, uint8_t pwm, int bl_max);
+
+/* Gamepad activity keeps the Nokia backlight on (dev/btpad.c calls fb_user_activity on pad input): the pad's input
+ * may never reach the firmware as keys (an ELF switched them off, RSVC_PAD_KEYS 0), so EL71's illumination timeout
+ * runs out mid-game.  For EL71_PAD_LIGHT_S seconds (default 30, 0 = off) after pad input the backlight stays at
+ * the level of the firmware's last switch-on even when the firmware dims it or turns it off; a dark screen lights
+ * up again at pad input.  The phone keypad is unchanged (its keys wake the firmware itself). */
+void fb_user_activity(void);
+/* the backlight value to apply (exposed for tests): want = firmware's level, on_level = its last switch-on level */
+int fb_bl_effective(int want, int on_level, uint64_t now_ns, uint64_t activity_ns, uint64_t hold_ns);

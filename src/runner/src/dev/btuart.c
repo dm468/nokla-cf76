@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "btpad.h"
 #include "dev.h"
 #include "decode.h"
 #include "irq.h"
@@ -64,6 +65,7 @@ static pthread_t rd_thread;
 static volatile int rd_stop;
 static int wake_fd[2] = { -1, -1 };
 static pthread_mutex_t q_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t wr_mu = PTHREAD_MUTEX_INITIALIZER;   /* smd writes: thread F (EL71) + reader (gamepad) */
 static uint8_t q[RXBUF];
 static unsigned q_n;
 static uint64_t st_cmd, st_evt, st_acl_tx, st_acl_rx, st_vendor;
@@ -84,6 +86,25 @@ static void hexlog(const char *tag, const uint8_t *b, unsigned n)
     for (unsigned i = 0; i < n && i < 40; i++) k += (unsigned)snprintf(s + k, sizeof s - k, " %02x", b[i]);
     LOGI("bt", "%s %u:%s%s", tag, n, s, n > 40 ? " ..." : "");
 }
+
+static ssize_t smd_write(int fd, const void *b, size_t n)
+{
+    pthread_mutex_lock(&wr_mu);
+    ssize_t r = write(fd, b, n);
+    pthread_mutex_unlock(&wr_mu);
+    return r;
+}
+
+/* gamepad (dev/btpad.c) transport: its own commands / ACL into the same controller */
+static void pad_cmd(const uint8_t *c, unsigned n)
+{
+    if (fd_cmd >= 0 && smd_write(fd_cmd, c, n) != (ssize_t)n) LOGW("bt", "smd3 write (pad): %s", strerror(errno));
+}
+static void pad_acl(const uint8_t *a, unsigned n)
+{
+    if (fd_acl >= 0 && smd_write(fd_acl, a, n) != (ssize_t)n) LOGW("bt", "smd2 write (pad): %s", strerror(errno));
+}
+static const btpad_io_t pad_io = { pad_cmd, pad_acl };
 
 /* ------------------------------------------------------------------ host -> guest queue */
 static void q_put(const uint8_t *b, unsigned n)
@@ -165,7 +186,8 @@ static void *rd_main(void *arg)
     uint8_t b[2048 + 1];
     while (!rd_stop) {
         struct pollfd pf[3] = { { fd_cmd, POLLIN, 0 }, { fd_acl, POLLIN, 0 }, { wake_fd[0], POLLIN, 0 } };
-        int r = poll(pf, 3, 500);
+        int r = poll(pf, 3, btpad_enabled() ? 100 : 500);
+        btpad_tick(host_now_ns());
         if (r <= 0) continue;
         if (pf[0].revents & POLLIN) {
             int n = (int)read(fd_cmd, b, sizeof b - 1);
@@ -184,6 +206,7 @@ static void *rd_main(void *arg)
                 if (o + len > n) { LOGW("bt", "smd2: truncated ACL (%d of %d)", n - o, len); break; }
                 uint8_t a[1100];
                 if (len + 1 > (int)sizeof a) { LOGW("bt", "smd2: ACL too long %d", len); break; }
+                if (btpad_on_acl(b + o, (unsigned)len)) { o += len; continue; }   /* the gamepad's link */
                 a[0] = 0x02;
                 memcpy(a + 1, b + o, (size_t)len);
                 st_acl_rx++;
@@ -197,9 +220,16 @@ static void *rd_main(void *arg)
     return NULL;
 }
 
-static void evt_from_ctrl(const uint8_t *b, unsigned n)
+static void evt_from_ctrl(const uint8_t *b0, unsigned n)
 {
     int drop = 0;
+    uint8_t b[260];
+    if (n > sizeof b) return;
+    memcpy(b, b0, n);
+    if (btpad_on_event(b, &n)) {                          /* the gamepad's own (dev/btpad.c): EL71 never sees it */
+        if (bt_log) hexlog("evt(pad)", b, n);
+        return;
+    }
     if (n >= 6 && (b[0] == 0x0E || b[0] == 0x0F)) {
         uint16_t op = b[0] == 0x0E ? (uint16_t)(b[3] | b[4] << 8) : (uint16_t)(b[4] | b[5] << 8);
         pthread_mutex_lock(&q_mu);
@@ -291,6 +321,7 @@ static void tx_packet(const uint8_t *p, unsigned n)
 {
     if (p[0] == 0x01) {                                  /* command */
         uint16_t op = p[1] | p[2] << 8;
+        if (backend == 1) btpad_on_guest_cmd((uint8_t *)p + 1, n - 1);   /* Set Event Mask keeps LE Meta on */
         st_cmd++;
         hexlog("cmd", p + 1, n - 1);
         if (op == 0xFC06 && n == 10 && backend == 1) {   /* PMB8761 "write BD address" (MSB first) -> Pronto */
@@ -309,9 +340,9 @@ static void tx_packet(const uint8_t *p, unsigned n)
             pthread_mutex_unlock(&q_mu);
             LOGI("bt", "firmware BD address %02X:%02X:%02X:%02X:%02X:%02X -> Pronto NVM tag + Reset (+%u replayed)",
                  p[4], p[5], p[6], p[7], p[8], p[9], nreplay);
-            if (write(fd_cmd, c, 12) < 0 || write(fd_cmd, rst, 3) < 0) LOGW("bt", "smd3 write: %s", strerror(errno));
+            if (smd_write(fd_cmd, c, 12) < 0 || smd_write(fd_cmd, rst, 3) < 0) LOGW("bt", "smd3 write: %s", strerror(errno));
             for (unsigned i = 0; i < nreplay; i++)
-                if (write(fd_cmd, replay[i], 3u + replay[i][2]) < 0) LOGW("bt", "smd3 write: %s", strerror(errno));
+                if (smd_write(fd_cmd, replay[i], 3u + replay[i][2]) < 0) LOGW("bt", "smd3 write: %s", strerror(errno));
         }
         static int addr_seen;
         if (op == 0xFF36) { nreplay = 0; addr_seen = 0; chip_up = 1; acl_n = 0; }      /* first command of the BTSB script: chip power-up */
@@ -325,14 +356,14 @@ static void tx_packet(const uint8_t *p, unsigned n)
             return;
         }
         if (backend == 2) { fake_cmd(p + 1, n - 1); return; }
-        if (backend == 1 && write(fd_cmd, p + 1, n - 1) != (ssize_t)(n - 1))
+        if (backend == 1 && smd_write(fd_cmd, p + 1, n - 1) != (ssize_t)(n - 1))
             LOGW("bt", "smd3 write: %s", strerror(errno));
         return;
     }
     if (p[0] == 0x02) {                                  /* ACL */
         st_acl_tx++;
         if (bt_log) hexlog("acl>", p + 1, n - 1);
-        if (backend == 1 && write(fd_acl, p + 1, n - 1) != (ssize_t)(n - 1))
+        if (backend == 1 && smd_write(fd_acl, p + 1, n - 1) != (ssize_t)(n - 1))
             LOGW("bt", "smd2 write: %s", strerror(errno));
         if (backend == 2) {                               /* completed packets */
             uint8_t e[7] = { 0x13, 5, 1, p[1], (uint8_t)(p[2] & 0x0F), 1, 0 };
@@ -585,6 +616,7 @@ static int bt_init(void)
     u.cts_t = htimer_new("btcts", cts_rise, NULL);
     if (mmio_map(PMB8876_USART1_BASE, 0x100, &u_ops, &u, "usart1")) return -1;
     if (backend == 1 && smd_open()) backend = 0;
+    if (backend == 1 && btpad_init(&pad_io)) btpad_start();   /* bonded BLE gamepad (EL71_PAD) */
     if (backend) {
         u.tick = htimer_new("bt", tick, NULL);
         htimer_periodic(u.tick, 1000000ull);
@@ -595,6 +627,7 @@ static int bt_init(void)
 
 static void bt_fini(void)
 {
+    btpad_fini();
     if (backend == 1) smd_close();
     LOGI("bt", "stats: cmds %llu (vendor %llu) evts %llu acl tx %llu rx %llu, uart tx %llu rx %llu bytes",
          (unsigned long long)st_cmd, (unsigned long long)st_vendor, (unsigned long long)st_evt,

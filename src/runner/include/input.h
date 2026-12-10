@@ -26,6 +26,10 @@ enum el71_key {
     EKEY_STAR = KEYM(4, 0), EKEY_0 = KEYM(4, 1), EKEY_HASH = KEYM(4, 2),
     EKEY_END_CALL = KEY_ROW(0), EKEY_CAMERA = KEY_ROW(1), EKEY_PTT = KEY_ROW(2),
     EKEY_VOL_UP = KEY_ROW(3), EKEY_VOL_DOWN = KEY_ROW(4),
+    /* not an EL71 key: the gamepad's Xbox button (overlay trigger, dev/rsvc_ovl.c).  Never reaches the keypad model:
+     * input_poll() hands it to the Xbox hook (thread F).  Sources: dev/btpad.c (always, even with the pad's EL71 keys
+     * off), pad.map "BUTTON=XBOX", evdev KEY_HOMEPAGE (test hook: evinj "xbox"), scenario "key XBOX". */
+    EKEY_XBOX = 0x200,
 };
 
 void key_event(int code, int down);          /* any thread */
@@ -37,6 +41,7 @@ void input_set_sink(key_sink_fn fn);         /* keypad model */
  * does not see it (dev/dsp_audio.c: the Nokia volume keys while a Java application is in front) */
 typedef int (*key_filter_fn)(int code, int down);
 void input_set_key_filter(key_filter_fn fn);
+key_filter_fn input_get_key_filter(void);    /* tests: save / restore */
 
 /* Separate non-key switches (flip/slider -> GPIO OPEN_CLOSE_SW2 + EXTI), routed the same way. */
 enum { SW_SLIDER = 1 };
@@ -44,4 +49,8 @@ void switch_event(int sw, int state);
 typedef void (*switch_sink_fn)(int sw, int state);
 void input_set_switch_sink(switch_sink_fn fn);
 
-int key_from_name(const char *name);         /* "NAV_UP", "1", "SOFT_LEFT"... -> code, -1 if unknown */
+int key_from_name(const char *name);
+
+typedef void (*xbox_hook_fn)(int down);
+void input_set_xbox_hook(xbox_hook_fn fn);   /* dev/rsvc_ovl.c */
+xbox_hook_fn input_get_xbox_hook(void);      /* tests: save / restore */         /* "NAV_UP", "1", "SOFT_LEFT"... -> code, -1 if unknown */

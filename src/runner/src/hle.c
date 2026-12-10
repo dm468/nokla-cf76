@@ -24,6 +24,8 @@ void *hle_slot_fn[HLE_NSLOTS];
 uint8_t hle_slot_flags[HLE_NSLOTS];
 uint32_t hle_slot_count[HLE_NSLOTS];
 volatile uint32_t hle_depth;
+/* guest d0-d15 + FPSCR, saved by hle_asm.S on every entry from guest code, reloaded on the way back */
+uint32_t hle_guest_vfp[HLE_VFP_WORDS] __attribute__((aligned(8)));
 static const char *slot_name[HLE_NSLOTS];
 static void *slot_target[HLE_NSLOTS];
 

@@ -142,6 +142,78 @@ a_ret42:
         mov     r0, #42
         bx      lr
 
+@ a_hle_vfp(seed): d0-d15 = seed + 2k / seed + 2k + 1, FPSCR rounding = toward zero, call slot 10 (a stub that
+@ clobbers d0-d15 and FPSCR on the host side), return the xor of all 32 words and FPSCR (VFP kept across stubs)
+        .global a_hle_vfp
+        .fpu    vfp
+a_hle_vfp:
+        push    {r4-r6, lr}
+        vpush   {d8-d15}
+        mov     r4, r0
+        mov     r1, r4
+        add     r2, r4, #1
+        vmov    d0, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d1, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d2, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d3, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d4, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d5, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d6, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d7, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d8, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d9, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d10, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d11, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d12, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d13, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d14, r1, r2
+        add     r1, r1, #2
+        add     r2, r2, #2
+        vmov    d15, r1, r2
+        ldr     r1, =0x00C00000         @ RMode = round toward zero
+        fmxr    fpscr, r1
+        ldr     r5, =0x0F000000 + 8 * 10
+        blx     r5
+        mov     r0, #0
+        .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        vmov    r1, r2, d\n
+        eor     r0, r0, r1
+        eor     r0, r0, r2
+        .endr
+        fmrx    r1, fpscr
+        eor     r0, r0, r1
+        vpop    {d8-d15}
+        pop     {r4-r6, pc}
+        .ltorg
+
 @ ---- udf / unknown ----
         .global a_udf123, a_mrc, a_wild
 a_udf123:

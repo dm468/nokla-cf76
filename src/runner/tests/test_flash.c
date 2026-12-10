@@ -60,7 +60,7 @@ static void wr16(uint32_t a, uint32_t v) { bus_write(a, 2, v); }
 TEST(flash_query)
 {
     if (!setup()) return;
-    flash_set_otp("12345678", "123456789012345");
+    flash_set_otp("182A8C32", "123456789012345");
     CHECK(mem_readable(TA, 4));
     wr16(TB + 0xAAA, 0x98);
     CHECK(!flash_bank_in_array(0));
@@ -81,9 +81,9 @@ TEST(flash_query)
     CHECK_EQ(rd16(TB + 0x800004), 0x11);                 /* lock status: block locked + EFA block locked (power-on) */
     CHECK_EQ(rd16(TB + 0x80000A), 0xF907);
     CHECK_EQ(rd16(TB + 0x800000 + 2 * 0x80), 0x0002);    /* OTP0 lock word */
-    /* esnToOtp("12345678"): bytes 78^32, 56^E5, 34^F7, 12^03 -> 4A B3 C3 11 */
-    CHECK_EQ(rd16(TB + 0x800000 + 2 * 0x81), 0xB34A);
-    CHECK_EQ(rd16(TB + 0x800000 + 2 * 0x82), 0x11C3);
+    /* esnToOtp("182A8C32"): bytes 32^32, 8C^E5, 2A^F7, 18^03 -> 00 69 DD 1B */
+    CHECK_EQ(rd16(TB + 0x800000 + 2 * 0x81), 0x6900);
+    CHECK_EQ(rd16(TB + 0x800000 + 2 * 0x82), 0x1BDD);
     CHECK_EQ(rd16(TB + 0x800000 + 2 * 0x83), 0x0000);
     /* imeiToOtp("123456789012345"): "0000" "214365870921430"... -> bytes 00 00 21 43 65 87 09 21 43 FF */
     CHECK_EQ(rd16(TB + 0x800000 + 2 * 0x89), 0x0000);

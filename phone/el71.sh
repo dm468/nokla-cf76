@@ -12,6 +12,8 @@
 #   stop           ask the EL71-mode runner (out/el71/runner.pid) to exit (SIGINT, flash flushed), runh.sh brings KaiOS
 #                  back; waits (<= 60 s).  A test runner of another task is left alone.
 #   status         running or not, KaiOS state, memory
+#   pad-pair [SECS|forget]  pair a Bluetooth LE gamepad (Xbox Wireless Controller) with EL71 (file $P/PAD_PAIR,
+#                  bond $P/pad.bond; the pad then reconnects by itself: Xbox button)
 #   hook-on|off    install / remove the boot hook that starts the helper daemon el71d (for the KaiOS app icon):
 #                  /data/local/service/updater/updater-daemon is renamed to updater-daemon.el71n-orig and replaced by
 #                  a 3-line script that starts el71d and execs the original.  hook-off puts the original back.
@@ -167,7 +169,7 @@ start)
     [ -f $P/NO_CABLE ] && export EL71_CABLE_PLUG=off
     # Bluetooth (dev/btuart.c): EL71's BT stack on the Nokia controller (/dev/smd3+smd2); EL71_BT=off disables
     export EL71_BT=${EL71_BT:-smd}
-    # own BD address instead of the EL71's (EEPROM 00:0D:41:21:76:1D, = the user's real EL71): file $P/BT_ADDR
+    # own BD address instead of the EL71's (EEPROM address of the original EL71): file $P/BT_ADDR
     # (xx:xx:xx:xx:xx:xx, written once 2026-12-07; survives reboots) or EL71_BT_ADDR
     [ -z "${EL71_BT_ADDR:-}" ] && [ -f $P/BT_ADDR ] && EL71_BT_ADDR=$(cat $P/BT_ADDR)
     [ -n "${EL71_BT_ADDR:-}" ] && export EL71_BT_ADDR
@@ -366,6 +368,15 @@ card)
         ;;
     *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]|mem [on|off|set ELF JAVA]|cable [auto|off]|gsm [on|off]"; exit 1 ;;
     esac
+    ;;
+pad-pair)
+    # Bluetooth gamepad (runner dev/btpad.c): the runner looks for a pad in pairing mode for ${2:-60} s (now if EL71
+    # runs, else at the next start); Xbox controller: hold its pair button until the logo blinks fast.  The bond is
+    # kept in $P/pad.bond (KaiOS's own Bluetooth pairings are not touched).  'pad-pair forget' deletes the bond.
+    if [ "${2:-}" = forget ]; then rm -f $P/pad.bond $P/PAD_PAIR; echo "el71: gamepad bond deleted"; exit 0; fi
+    echo "${2:-60}" > $P/PAD_PAIR
+    if running; then echo "el71: gamepad pairing for ${2:-60} s: put the pad in pairing mode now"
+    else echo "el71: gamepad pairing at the next start ('el71.sh start')"; fi
     ;;
 hook-on)
     if grep -q el71n $UD/updater-daemon 2>/dev/null; then echo "el71: boot hook already on"; exit 0; fi

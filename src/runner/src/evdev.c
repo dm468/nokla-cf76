@@ -48,6 +48,7 @@ static const struct { uint16_t lin; int el71; const char *what; } map[] = {
     { KEY_BACK, EKEY_PLAY_PAUSE, "back (C)" }, { KEY_MENU, EKEY_MUSIC, "menu" },
     { KEY_VOLUMEUP, EKEY_VOL_UP, "volume +" }, { KEY_VOLUMEDOWN, EKEY_VOL_DOWN, "volume -" },
     { KEY_PROG1, EKEY_CAMERA, "side key (PROG1)" },
+    { KEY_HOMEPAGE, EKEY_XBOX, "Xbox button (test hook: evinj xbox; the Nokia has no such key)" },
 };
 
 int evdev_map_key(unsigned code)

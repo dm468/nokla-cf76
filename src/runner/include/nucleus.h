@@ -90,6 +90,9 @@ bool nu_irq_exit(cpu_regs_t *r);
 void nu_activate_hisr(uint32_t hcb);
 /* run the scheduler into r (system context -> next thread, or idle wait) */
 void nu_schedule(cpu_regs_t *r);
+/* guest VFP copy (hle_guest_vfp) per thread: stored when a thread is suspended, loaded when it is dispatched */
+void nu_vfp_suspend(uint32_t tcb);
+void nu_vfp_resume(uint32_t tcb);
 /* current thread name (8 chars max) into buf; "-" if none */
 const char *nu_thread_name(uint32_t tcb, char *buf);
 void nu_dump_threads(int lvl);

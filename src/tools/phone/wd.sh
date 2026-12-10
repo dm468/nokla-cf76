@@ -30,5 +30,8 @@ if [ -f $L ] && grep 'nodekey /dev/input/event2' $L | tail -1 | grep -q ' 249 1 
     sendevent /dev/input/event2 1 249 0; sendevent /dev/input/event2 0 0 0
     echo "$(date) watchdog: flip state put back to open ($1)" >> $D/watchdog.log
 fi
+# GPU helper (tuxracer port/gpu) gone before the composer / b2g start
+for g in $(pgrep -x gpugl); do kill -9 $g; done
+for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -x gpugl >/dev/null || break; sleep 0.2; done
 [ "$(getprop init.svc.vendor.hwcomposer-2-1)" = running ] || { start vendor.hwcomposer-2-1; sleep 1; }
 [ "$(getprop init.svc.b2g)" = running ] || { start b2g; echo "$(date) watchdog: started b2g ($1)" >> $D/watchdog.log; }

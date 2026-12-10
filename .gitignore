@@ -9,6 +9,9 @@ src/out/
 src/bin/
 src/tools/siepatcher/work/
 src/tools/camgrab/camgrab
+src/tools/gpugl/gpugl
+src/tools/gpugl/gltest
+src/elf/overlay/build/
 src/tools/el71-svc/dist/
 src/tools/el71-svc/client/node_modules/
 __pycache__/

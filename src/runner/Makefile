@@ -24,11 +24,12 @@ TOBJ     := $(patsubst tests/%,build/tests/%.o,$(TSRC))
 all: el71run evinj el71d
 
 include third_party/opencore-amrnb/amrnb.mk
+include third_party/bearssl/bearssl.mk
 
-el71run: $(OBJ) $(AMRNB_LIB)
+el71run: $(OBJ) $(AMRNB_LIB) $(BEARSSL_LIB)
 	$(CC) $(LDFLAGS) -o $@ $^ -lm
 
-el71test: $(CORE_OBJ) $(TOBJ) $(AMRNB_LIB)
+el71test: $(CORE_OBJ) $(TOBJ) $(AMRNB_LIB) $(BEARSSL_LIB)
 	$(CC) $(LDFLAGS) -o $@ $^ -lm
 
 build/%.c.o: src/%.c
