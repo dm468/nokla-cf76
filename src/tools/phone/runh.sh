@@ -115,6 +115,9 @@ trap restore EXIT
 trap 'echo "runh: signal"; exit 130' INT TERM HUP
 MODE=--headless
 if [ "$FB" = 1 ]; then
+    # cameraserver forgets the allowed user after its own restart; b2g's permission service must answer
+    # notifySystemEvent(USER_SWITCHED,[0]), so send it while b2g still runs (camgrab's late retry hangs)
+    timeout 3 service call media.camera 15 i32 1 i32 1 i32 0 >/dev/null 2>&1
     stop b2g; stop vendor.hwcomposer-2-1
     svc_wait stopped || echo "runh: services did not stop: b2g=$(getprop init.svc.b2g) hwc=$(getprop init.svc.vendor.hwcomposer-2-1)"
     sleep 1

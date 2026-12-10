@@ -82,8 +82,15 @@ Everything below is EL71v45-specific; for another Siemens firmware find the equi
   `counter + 100 ≤ next INT1`; the frame-handler end guard (`A0984EEA`) wants the counter ≤ `0x876`. The model
   returns INT1+150 from the INT1 IRQ entry until the next INT0 acknowledge, else a small number.
 * When the host delays the runner's main thread (CPU load, ELF autostart, ringtone, memory trim), frame HISRs can run
-  back to back and the setter would SExit ("slot set twice"). hle.tsv slot 286 makes the setter keep going (newer
-  action replaces the pending one). Long stalls (≥ ~60 ms) during a call still make the L1 leave the TCH ~5 s later.
+  back to back and the setter would SExit ("slot set twice").
+* Since 2026-12-10 the TPU model delivers frames **in order**: INT0(k) → (the frame code calls the slot setter) →
+  INT1(k) → INT0(k+1), each only after the previous one was acknowledged, queued frames 1 ms apart, nothing dropped
+  (backlog up to 512 frames = 2.4 s). INT1 waits for the setter at most 3 ms after the INT0 ack (idle frames set no
+  slot). Active only while both INT0 and INT1 run with their requests enabled. hle.tsv slot 286 (tolerant setter)
+  stays as a logged safety net (`L1 slot set twice`), and should not trigger any more.
+* The fake DSP's TCH side (TCH blocks, FACCH, SACCH) steps with the **L1's own frame number**, not its own host
+  timer: after a stall the two caught up at different speeds, the SACCH positions drifted, and the L1 dropped the
+  call by radio link timeout ~6 s later (§10.8). Calls now survive 0.15/0.5/1.5 s stalls on the PC.
 
 ### 2.4 Instruction census
 L1/RR code that never ran before (no radio) contains ~1400 Thumb asserts (`svc 2/3` before `blx A0C18BC8/C50/C48`)
@@ -171,6 +178,37 @@ pattern. Then adapt the addresses in `simdd.c`, `vdsp.c` (`L1FN`, slot hook), `t
 * Long (concatenated) and UCS2 messages pass through unchanged, segment by segment; status reports as they are.
 * WMS routes are only read, never changed; with b2g stopped nobody else acks.
 
+### 5.1a Calls: end causes, DTMF, hold, phonebook
+* End causes: the call status indication's TLV 0x14 `{n, {call id, u16 end reason}}` is mapped to a CC cause for
+  EL71's DISCONNECT (`qmi_end_reason_cause`: busy 0x86 → 17, no answer 0x88 → 19, rejected 0x89 → 21, unassigned
+  0x81 → 1, radio link lost 0x16 → 41, ...); the log names it. Seen on the 2780: 0x19 when this side ended, then
+  0x91; 0x91 alone when the far end hung up (so 0x91 maps to 16, although the enum name is "no circuit available").
+* DTMF: EL71's START DTMF / STOP DTMF (in-call keypad or "Send DTMF") are acknowledged by the cell and go to the
+  modem as VOICE START_CONT_DTMF 0x29 `{call id, digit}` / STOP_CONT_DTMF 0x2A `{call id}`. Digits are not logged.
+* Hold / retrieve (EL71 Options → Hold): HOLD/RETRIEVE ACKNOWLEDGE from the cell, VOICE MANAGE_CALLS 0x31 with
+  sups type 0x03. Call waiting, a second call and conference are not bridged.
+* Phonebook: `--sim ...,adn=modem` reads the real SIM's EF ADN at the virtual card's power-on with UIM READ_RECORD
+  0x21 (DF TELECOM 3F00/7F10/6F3A over the card session, else the USIM phonebook 3F00/7FFF/5F3A/4F3A), **read
+  only**, and copies records whose number is not on the virtual card yet into empty records (alpha cut to 14 bytes,
+  UCS2 kept). It never writes the real SIM.
+
+### 5.1b Signal bars, in-call volume, hands-free
+* **Bars**: the idle signal icon reads the firmware's signal-quality cache **A8EA3FF8** (getter A0CE9B04), a
+  "-dBm"-like value: 65 = 5 bars, 72 = 4, 82 = 3, 92 = 2, >= 98 = 1 (there is no 0-bar value), 0 = full. The cell's
+  measurements never set it (it stays 0 = full bars), so `vdsp.c` writes it every frame from the modem's bars;
+  while the modem is not registered (searching, denied) it shows 1 bar. The L1/AGC side is not touched. (RamNet
+  power A8EFA574 does not drive the icon; the 1114 level word does not either, §6.) Found by forcing values on the
+  PC (`EL71_CELL_SIGQ=N`), with a hint from notes on an earlier EL71 runner.
+* **In-call volume**: EL71's speech volume reaches the DSP stub as AFE_REG_UPDATE (pipe 1 cmd 52 {0003 .. .. level}),
+  levels 2/5/9/13/17 for the volume dialog's steps, 9 at call start. `voicepath.c` maps it to the codec digital
+  volume of the active path (84 = 0 dB, +-3 dB per step): earpiece RX1 76..90, loudspeaker RX3 66..84; voice.sh
+  clamps again.
+* **Hands-free**: EL71 Options → Handsfree switches its audio path with pipe 1 cmd 37 {0060 8004 0000 0023 xxxx p5}:
+  p5 0x0042 = handset, 0x0022 = hands-free (also sent at call start). The bridge then runs `voice.sh route
+  speaker|handset` (the HAL's "speaker" path: RX3 ← RX1, SPK; "handset": RX1 → RDAC2 → EAR). A dedicated worker
+  thread runs the script (never thread F), in order with call audio on/off.
+* `VOICE_DRYRUN=1 sh voice.sh ...` prints the mixer settings instead of setting them (silent checks).
+
 ### 5.2 USSD — bridge flow
 * **MO**: EL71 → CM SERVICE (SS) → REGISTER {invoke processUnstructuredSS-Request (59), DCS, string} →
   `vnet.inc` decodes it (7-bit / 8-bit / UCS2 → ASCII) → VnBox `uq` (`VNB_UQ_REQ`) → bridge → QMI VOICE
@@ -196,7 +234,8 @@ pattern. Then adapt the addresses in `simdd.c`, `vdsp.c` (`L1FN`, slot hook), `t
   pick only read-only items, else cancel. `--modem ...,ussd=CODE[:CODE]` enforces the list.
 
 ## 6. Runner flags and test knobs
-* `--sim off|on[,imsi=modem|15 digits][,iccid=][,msisdn=][,spn=][,pin=][,file=PATH]` — `file=` keeps contacts/SMS/LOCI.
+* `--sim off|on[,imsi=modem|15 digits][,adn=modem][,iccid=][,msisdn=][,spn=][,pin=][,file=PATH]` — `file=` keeps
+  contacts/SMS/LOCI, `adn=modem` copies the real SIM's contacts (read only) into empty records.
 * `--cell off|on[,plmn=MCCMNC][,lac=][,ci=][,name=][,loop]` — without `plmn=` the cell follows the modem's network;
   `loop` = no modem, the cell answers every call itself, echoes SMS and plays a pretend USSD network (`*121#` = a
   menu: `1` balance, `2` a Cyrillic second menu, `0` back/exit; `*122#` = a one-frame menu; any other code = a final
@@ -204,7 +243,10 @@ pattern. Then adapt the addresses in `simdd.c`, `vdsp.c` (`L1FN`, slot hook), `t
 * `--modem off|on[,calls][,answer][,sms][,ussd|ussd=CODE[:CODE]][,allow=NUMBER][,voice=PATH][,log][,poll=S]` —
   `allow=` restricts outgoing calls and SMS to one test number (never incoming ones), `ussd=` restricts USSD
   requests to the listed codes (menu answers are not filtered).
-* Env knobs (tests only): `EL71_CELL_LEVEL` (measurement word), `EL71_CELL_RX114` (serving level / bars),
+* Env knobs (tests only): `EL71_CELL_LEVEL` (measurement word), `EL71_CELL_RX114` (serving level word 1114),
+  `EL71_CELL_RX114_SWEEP=S:v1,v2,...` (after S s, each value 20 s; 0x041D..0x0402 did not change the bars,
+  0x0200 and lower lost the cell), `EL71_CELL_SIGQ=N` (signal icon value, §5.1b), `EL71_CELL_POWER=N` (RamNet
+  power byte; no effect on the icon), `EL71_DSPA_CMDLOG=1` (all DSP audio commands: volume / hands-free),
   `EL71_CELL_MT=S` (loop: the cell calls EL71 after S s), `EL71_CELL_USSD_MT=S` (loop: a network-initiated
   USSD menu after S s), `EL71_CELL_STALL_MS` (stall the main thread at CONNECT),
   `EL71_DSP_CMDLOG=N` (log DSP commands), `EL71_TPU_TRACE=1`, `EL71_PMIC_REG05`.
@@ -218,9 +260,11 @@ Scenario keys: `lsoft` (confirm switch on, New SMS, Options), digits (`long 2` =
 bridge's QMI socket fails cleanly ("no MSM IPC router").
 
 ## 8. Known issues
-* Long main-thread stalls during a call (≥ ~60 ms) → the L1 leaves the TCH ~5 s later (call drops). Cause: TPU
-  frame/INT1 ordering after catch-up; the setter hook only prevents the stop.
-* Signal bars are fixed (full); the real RSSI is only logged (the bars word is part of an AGC loop).
+* Stalls longer than the 2.4 s frame backlog still lose frames (logged as `INT0 backlog full`).
+* "No network" while the Nokia modem is searching is not shown (the cell stays on the air); the bars drop to 1.
+* Call waiting / a second call / conference are not bridged: a second incoming call during a call is ignored by
+  the cell (the caller hears ringing until the network gives up). Hold/retrieve of the one call is bridged
+  (MANAGE_CALLS sups type 3, not yet tried live).
 * "Please confirm switch on" with a PIN-less card (firmware behaviour).
 * Manual network search lists the cell as "cc… nc…" when the firmware has no name for that PLMN (the idle name comes
   from MM INFORMATION / EF SPN).
@@ -325,3 +369,27 @@ Each entry: symptom → log lines → hypotheses dropped → tools → root caus
   USSD session. `vdsp.c` now runs it from the SDCCH block when no CCCH block did.
 * Live (2026-12-09): two free balance/info codes gave final answers (150 and 32 characters); the modem answered
   ORIG_USSD with TLV 0x12 (USS info) and 0x16 (UTF-16), then a USSD release indication.
+
+### 10.8 Calls dropped ~6 s after a host stall (frames in order, TCH on the L1 clock)
+* Symptom: on the phone, calls dropped when thread F stalled (memory trim, ringtone, ELF start); on the PC the same
+  with `EL71_CELL_STALL_MS=150` (stall at CONNECT): `TCH/F off (L1 back to control channels)`, `cell E 03` ~5.7 s
+  after the stall; a firmware warning `svc 3 ... at a0b1dda4` (an L1 queue count > 2) right after it.
+* Tools: unit test `tpu_frames_in_order_after_stall` (host-side guest model, 0.5 s stall, checks INT0/INT1
+  alternation and "slot set twice"; it fails with the ordering switched off), PC loop calls with
+  `EL71_CELL_STALL_MS` = 150 / 500 / 1500, the tpu fini line (`order: INT1 waited ..., resyncs ...`).
+* Step 1: INT0 and INT1 had separate backlogs and catch-up timers, so after a stall they reached the guest in any
+  order (two frame handlers in a row = "slot set twice"); the backlog cap (64) also dropped frames. Fix: ordered
+  delivery (§2.3), backlog 512. The slot assert stopped, but the call still dropped.
+* Step 2: the fake DSP's per-frame TCH work ran on its own 4.615 ms host timer. After a stall that timer caught up
+  in a burst while the L1's frames came 2 ms apart, so SACCH blocks were offered at positions the L1 did not read;
+  no SACCH decoded → radio link timeout. Fix: step the TCH side by the L1 frame number (`l1_fn()` delta).
+* Result: PC loop calls survive 150 ms, 0.5 s and 1.5 s stalls, no `slot set twice`, `dropped 0`.
+
+### 10.9 Signal bars, volume and hands-free: finding the firmware's signals
+* Bars: the L1 level route failed: the 1114 sweep did not move the bars, and low values lost the cell. The RamNet
+  power byte (`peek A8EFA560 32` in a PC scenario) did not drive the icon either. Notes from an earlier EL71 runner
+  pointed to a signal-quality cache; `peek` showed it at 0 on our cell, which is why the bars were always full.
+  Forcing it on the PC (`EL71_CELL_SIGQ` = 100 / 85 / 70 / 120) gave 1 / 3 / 4 / 1 bars.
+* Volume / hands-free: a PC loop call with `EL71_DSPA_CMDLOG=1` and `log MARK-...` lines in the scenario around the
+  key presses and Options → Handsfree; diffing the commands gave cmd 52 (level) and cmd 37 p5 (0x42 / 0x22).
+  Note: in EL71 the volume dialog keeps the side keys only briefly; nav up/down change the level inside it.

@@ -466,6 +466,39 @@ static void calls_changed(modem_call_t *c, int n)
     }
 }
 
+/* ---- call end reasons ----
+ * QMI VOICE end reasons (voice service enum: 0x00..0x7F modem/CDMA-style reasons, 0x81.. the 3GPP CC causes in
+ * 24.008 order).  Seen on the 2780 (2026-12-09): 0x19 when this side ended the call, then 0x91 in the final
+ * indication; 0x91 alone when the far end hung up — so 0x91 is treated as a normal clearing. */
+unsigned qmi_end_reason_cause(unsigned r, const char **name)
+{
+    static const struct { uint16_t r; uint8_t cc; const char *n; } t[] = {
+        { 0x00, 41, "OFFLINE" },        { 0x15, 41, "NO_SERVICE" },     { 0x16, 41, "FADE (radio link lost)" },
+        { 0x17, 31, "INTERCEPT" },      { 0x18, 34, "REORDER" },        { 0x19, 16, "RELEASE_NORMAL" },
+        { 0x1A, 88, "SO_REJECT" },      { 0x1B, 16, "INCOMING_CALL" },  { 0x1C, 16, "ALERT_STOP" },
+        { 0x1D, 16, "CLIENT_END" },     { 0x1E, 41, "ACTIVATION" },     { 0x1F, 41, "MC_ABORT" },
+        { 0x22, 41, "UIM_NOT_PRESENT" },{ 0x24, 41, "ACCESS_FAILURE" }, { 0x2D, 41, "NO_CDMA_SERVICE" },
+        { 0x81, 1, "UNASSIGNED_NUMBER" },               { 0x82, 3, "NO_ROUTE_TO_DESTINATION" },
+        { 0x83, 6, "CHANNEL_UNACCEPTABLE" },            { 0x84, 8, "OPERATOR_DETERMINED_BARRING" },
+        { 0x85, 16, "NORMAL_CALL_CLEARING" },           { 0x86, 17, "USER_BUSY" },
+        { 0x87, 18, "NO_USER_RESPONDING" },             { 0x88, 19, "USER_ALERTING_NO_ANSWER" },
+        { 0x89, 21, "CALL_REJECTED" },                  { 0x8A, 22, "NUMBER_CHANGED" },
+        { 0x8B, 25, "PREEMPTION" },                     { 0x8C, 27, "DESTINATION_OUT_OF_ORDER" },
+        { 0x8D, 28, "INVALID_NUMBER_FORMAT" },          { 0x8E, 29, "FACILITY_REJECTED" },
+        { 0x8F, 30, "RESP_TO_STATUS_ENQUIRY" },         { 0x90, 31, "NORMAL_UNSPECIFIED" },
+        { 0x91, 16, "0x91 (normal hang-up as seen on the 2780; enum: NO_CIRCUIT_AVAILABLE)" },
+        { 0x92, 38, "NETWORK_OUT_OF_ORDER" },           { 0x93, 41, "TEMPORARY_FAILURE" },
+        { 0x94, 42, "SWITCHING_EQUIPMENT_CONGESTION" }, { 0x95, 43, "ACCESS_INFORMATION_DISCARDED" },
+        { 0x96, 44, "REQUESTED_CHANNEL_NOT_AVAILABLE" },{ 0x97, 47, "RESOURCES_UNAVAILABLE" },
+        { 0x99, 50, "FACILITY_NOT_SUBSCRIBED" },        { 0x9A, 55, "INCOMING_CALLS_BARRED_IN_CUG" },
+        { 0x9D, 63, "SERVICE_OPTION_NOT_AVAILABLE" },   { 0x9E, 68, "ACM_LIMIT_EXCEEDED" },
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++)
+        if (t[i].r == r) { *name = t[i].n; return t[i].cc; }
+    *name = "(unknown)";
+    return 31;
+}
+
 /* ---- USSD ---- */
 int qmi_ussd_text(const uint8_t *p, size_t n, uint8_t uss_tlv, uint16_t *out, unsigned max)
 {
@@ -613,8 +646,13 @@ static void on_indication(int svc, uint16_t msg, const uint8_t *p, size_t n)
         int k = qmi_parse_calls(p, n, 0x01, 0x10, c, 4);
         unsigned l;
         const uint8_t *v = qmi_tlv(p, n, 0x14, &l);   /* call end reasons: n, {id, u16 reason} */
-        for (unsigned i = 0; v && l >= 1 && i < v[0] && 1 + 3 * i + 3 <= l; i++)
-            LOGI("modem", "call %u ended: QMI end reason 0x%04x", v[1 + 3 * i], v[2 + 3 * i] | v[3 + 3 * i] << 8);
+        for (unsigned i = 0; v && l >= 1 && i < v[0] && 1 + 3 * i + 3 <= l; i++) {
+            unsigned id = v[1 + 3 * i], r = v[2 + 3 * i] | v[3 + 3 * i] << 8;
+            const char *nm;
+            unsigned cc = qmi_end_reason_cause(r, &nm);
+            LOGI("modem", "call %u ended: QMI end reason 0x%04x %s -> CC cause %u", id, r, nm, cc);
+            for (int j = 0; j < k; j++) if (c[j].id == id) c[j].end_reason = (uint16_t)r;
+        }
         calls_changed(c, k);
     } else if (svc == SVC_WMS && msg == 0x01) {
         modem_event_t e = { .kind = ME_SMS };
@@ -760,6 +798,48 @@ int modem_hangup(uint8_t id)
     uint8_t t[8], r[64];
     int n = qreq(SVC_VOICE, 0x21, t, qmi_put_tlv(t, 0x01, &id, 1), r, sizeof r);
     return simple_result(n, r, "end call");
+}
+/* the real SIM's phonebook, read only: UIM READ_RECORD 0x21 of EF ADN, record by record (blocking, thread F at the
+ * virtual card's power-on).  Tried in turn: DF TELECOM 3F00/7F10/6F3A (card session), the USIM phonebook
+ * 3F00/7FFF/5F3A/4F3A (GW provisioning session).  cb gets every record; returns records read, -1 none. */
+int modem_read_adn(int (*cb)(const uint8_t *rec, unsigned len, void *o), void *o, unsigned max)
+{
+    if (M.fd < 0 || !M.st.up) return -1;
+    static const struct { uint8_t session; uint16_t file; uint8_t plen; uint8_t path[6]; const char *name; } where[] = {
+        { 6, 0x6F3A, 4, { 0x00, 0x3F, 0x10, 0x7F }, "DF TELECOM" },
+        { 0, 0x4F3A, 6, { 0x00, 0x3F, 0xFF, 0x7F, 0x3A, 0x5F }, "USIM phonebook" },
+    };
+    for (unsigned w = 0; w < sizeof where / sizeof where[0]; w++) {
+        unsigned got = 0;
+        for (unsigned rec = 1; rec <= max; rec++) {
+            uint8_t t[40], r[300], ses[2] = { where[w].session, 0 }, fid[9], rr[4] = { (uint8_t)rec, (uint8_t)(rec >> 8), 0, 0 };
+            fid[0] = (uint8_t)where[w].file; fid[1] = (uint8_t)(where[w].file >> 8); fid[2] = where[w].plen;
+            memcpy(fid + 3, where[w].path, where[w].plen);
+            unsigned k = qmi_put_tlv(t, 0x01, ses, 2);
+            k += qmi_put_tlv(t + k, 0x02, fid, 3u + where[w].plen);
+            k += qmi_put_tlv(t + k, 0x03, rr, 4);
+            int n = qreq(SVC_UIM, 0x21, t, k, r, sizeof r);
+            unsigned l;
+            const uint8_t *v = n > 0 && !qmi_result(r, (size_t)n) ? qmi_tlv(r, (size_t)n, 0x11, &l) : NULL;
+            if (!v || l < 2 || (unsigned)(v[0] | v[1] << 8) + 2 > l || (v[0] | v[1] << 8) < 14) break;
+            cb(v + 2, v[0] | v[1] << 8, o);
+            got++;
+        }
+        LOGI("modem", "SIM phonebook (%s): %u records read", where[w].name, got);
+        if (got) return (int)got;
+    }
+    return -1;
+}
+
+/* VOICE MANAGE_CALLS 0x31, TLV 0x01 sups type 0x03 = hold the active call / make the held one active (one call:
+ * hold or retrieve it) */
+int modem_hold(bool hold)
+{
+    if (!M.calls || M.fd < 0) return -1;
+    uint8_t t[8], r[64], v = 0x03;
+    int n = qreq(SVC_VOICE, 0x31, t, qmi_put_tlv(t, 0x01, &v, 1), r, sizeof r);
+    LOGI("modem", "%s requested", hold ? "hold" : "retrieve");
+    return simple_result(n, r, hold ? "hold" : "retrieve");
 }
 int modem_dtmf(uint8_t id, char digit, bool start)
 {

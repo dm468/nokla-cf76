@@ -106,6 +106,7 @@ static const GSMSimFileDefinition FILES[] = {
 static struct {
     bool configured, present, dirty;
     bool imsi_from_modem;       /* imsi=modem: MCC/MNC of the Nokia's network + test MSIN 0000000001 */
+    bool adn_from_modem;        /* adn=modem: copy the real SIM's phonebook (read only) into empty ADN records */
     GSMSimFS fs;
     uint8_t ki[16];
     char imsi[16], iccid[21], msisdn[21], spn[17], pin[9], file[256];
@@ -267,6 +268,7 @@ int simcard_configure(const char *spec)
         if (!v) { if (strcmp(t, "on")) { LOGE("sim", "--sim: bad item '%s'", t); return -1; } continue; }
         *v++ = 0;
         if (!strcmp(t, "imsi") && !strcmp(v, "modem")) sc.imsi_from_modem = true;
+        else if (!strcmp(t, "adn") && !strcmp(v, "modem")) sc.adn_from_modem = true;
         else if (!strcmp(t, "imsi") && all_digits(v, 15, 15)) snprintf(sc.imsi, sizeof sc.imsi, "%s", v);
         else if (!strcmp(t, "mnclen") && (!strcmp(v, "2") || !strcmp(v, "3"))) sc.mnc_len = (unsigned)atoi(v);
         else if (!strcmp(t, "iccid") && all_digits(v, 10, 20)) snprintf(sc.iccid, sizeof sc.iccid, "%s", v);
@@ -328,6 +330,42 @@ void simcard_stats(unsigned *apdus, unsigned *updates)
 
 /* ---------------------------------------------------------------- commands */
 bool simcard_wants_modem_plmn(void) { return sc.present && sc.imsi_from_modem; }
+bool simcard_wants_modem_adn(void) { return sc.present && sc.adn_from_modem; }
+
+/* one ADN record of the real SIM (alpha + 14 bytes number part, any alpha length): into the first empty record of
+ * the virtual card unless that number is already there; the alpha identifier is cut to this card's 14 bytes
+ * keeping its coding (GSM 7-bit, or UCS2 0x80/0x81/0x82).  1 = imported, 0 = empty record, 2 = number already
+ * there, -1 = card full */
+int simcard_import_adn(const uint8_t *r, unsigned len)
+{
+    if (!sc.present || len < 14) return 0;
+    const uint8_t *num = r + len - 14;
+    unsigned alen = len - 14;
+    if (num[0] == 0xFF || num[0] == 0 || num[0] > 11) return 0;           /* empty record */
+    GSMSimFile *f = ef(EF_ADN, DF_TELECOM);
+    int empty = -1;
+    for (unsigned i = 0; i < ADN_RECORDS; i++) {
+        uint8_t *p = f->data + i * DIAL_REC;
+        if (p[DIAL_ALPHA] == 0xFF || p[DIAL_ALPHA] == 0) { if (empty < 0) empty = (int)i; continue; }
+        if (!memcmp(p + DIAL_ALPHA, num, 1u + num[0])) return 2;           /* same number already there */
+    }
+    if (empty < 0) return -1;
+    uint8_t *p = f->data + (unsigned)empty * DIAL_REC, a[DIAL_ALPHA];
+    memset(a, 0xFF, sizeof a);
+    unsigned n = alen < DIAL_ALPHA ? alen : DIAL_ALPHA;
+    memcpy(a, r, n);
+    if (alen && r[0] == 0x80) {                                            /* UCS2 pairs: drop a cut half pair */
+        if (n % 2 == 0) a[n - 1] = 0xFF;
+    } else if (alen >= 3 && r[0] == 0x81) {
+        if (a[1] > DIAL_ALPHA - 3) a[1] = DIAL_ALPHA - 3;
+    } else if (alen >= 4 && r[0] == 0x82) {
+        if (a[1] > DIAL_ALPHA - 4) a[1] = DIAL_ALPHA - 4;
+    }
+    memcpy(p, a, DIAL_ALPHA);
+    memcpy(p + DIAL_ALPHA, num, 14);
+    sc.dirty = true;
+    return 1;
+}
 
 unsigned simcard_reset(uint8_t *atr, unsigned max)
 {

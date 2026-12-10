@@ -28,7 +28,8 @@ enum { VNB_MT_NONE, VNB_MT_PAGING, VNB_MT_DELIVERED, VNB_MT_FAILED };
 #define VNB_SP_N 64             /* downlink speech ring: 64 frames = 1.28 s */
 #define VNB_SP_BYTES 33         /* a GSM-FR frame in TCH/FS d-bit order (clip/build.py format) */
 #define VNB_SU_N 32             /* uplink speech ring: this phone's encoded speech, 32 frames = 640 ms */
-enum { VNB_CC_SETUP = 1, VNB_CC_ALERT, VNB_CC_CONNECT, VNB_CC_DISC };
+enum { VNB_CC_SETUP = 1, VNB_CC_ALERT, VNB_CC_CONNECT, VNB_CC_DISC,
+       VNB_CC_DTMF_START, VNB_CC_DTMF_STOP, VNB_CC_HOLD, VNB_CC_RETRIEVE };   /* (el71-native) DTMF: num[0] = the digit (IA5), up ring only */
 typedef struct {
     uint8_t ev, cause, len;
     char num[13];              /* ASCII digits, len of them */

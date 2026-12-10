@@ -245,6 +245,23 @@ static void rx_step(void *o)
     /* serving-cell level of the block's bursts (reference: 041D, the L1 marks it read with bit 15) */
     static int rx114 = -1;
     if (rx114 < 0) rx114 = getenv("EL71_CELL_RX114") ? (int)strtol(getenv("EL71_CELL_RX114"), NULL, 0) : 0x041D;
+    static const char *sweep;
+    static uint64_t sweep_t0;
+    if (!sweep_t0) { sweep_t0 = host_now_ns(); sweep = getenv("EL71_CELL_RX114_SWEEP"); }
+    if (sweep) {     /* test knob: "S:v1,v2,..." = after S s, each value 20 s (finding the bars scale) */
+        double t = (host_now_ns() - sweep_t0) / 1e9 - atof(sweep);
+        const char *p = strchr(sweep, ':');
+        if (p && t >= 0) {
+            int idx = (int)(t / 20), i = 0;
+            for (p++; *p && i < idx; p++) if (*p == ',') i++;
+            if (*p) {
+                static int last = -1;
+                int v = (int)strtol(p, NULL, 0);
+                if (v != last) { LOGI("vdsp", "test: 1114 <- %04x", v); last = v; }
+                rx114 = v;
+            }
+        }
+    }
     W(0x114) = (uint16_t)rx114;
     put_block(0x1B6, V.rx_block);
     W(0x1B2) = 0;
@@ -371,7 +388,26 @@ static void tick(void *o)
         imm_ass(ra, (fn + 1) % HYPER);
         imm_ass(ra, (fn + HYPER - 1) % HYPER);
     }
-    if (V.tch) tch_frame_tick();
+    /* the TCH side steps with the L1's own frame number, not with this host timer: after a host stall the TPU
+     * catches up frame by frame while this timer catches up at its own pace, and SACCH/FACCH positions that drift
+     * from the L1's made it drop the call ~6 s after any stall >= ~60 ms (radio link timeout) */
+    static uint32_t last_fn;
+    static bool fn_ok;
+    if (V.tch) {
+        uint32_t fn = l1_fn(), d = fn_ok ? (fn + HYPER - last_fn) % HYPER : 1;
+        if (d > 200) d = 1;                     /* a jump: resync */
+        for (uint32_t k = 0; k < d; k++) tch_frame_tick();
+        last_fn = fn;
+        fn_ok = true;
+    } else {
+        fn_ok = false;
+    }
+    {   /* test knob EL71_CELL_POWER=N: RamNet.power (A8EFA574) forced every frame */
+        static int pw = -2;
+        if (pw == -2) pw = getenv("EL71_CELL_POWER") ? atoi(getenv("EL71_CELL_POWER")) : -1;
+        if (pw >= 0) *(volatile uint8_t *)(uintptr_t)0xA8EFA574u = (uint8_t)pw;
+
+    }
     vdsp_bridge_poll();
 }
 
@@ -589,6 +625,29 @@ static void ussd_poll(VnBox *b, bool loop)
     }
 }
 
+/* ---- signal bars ----
+ * The idle-screen signal icon comes from the firmware's signal-quality cache A8EA3FF8 (getter A0CE9B04; found with
+ * help from notes on an earlier EL71 runner): a "-dBm"-like value, fewer bars the higher it is (65 = 5 bars,
+ * 72 = 4, 82 = 3, 92 = 2, >= 98 = 1; 0 = full, which is what the cell's level gave).  The L1/AGC side is left
+ * alone (its level must stay in the AGC window, §2.2 of GSM-PORTING.md); the cache is rewritten here every frame
+ * from the Nokia modem's bars (1 bar while the modem is not registered). */
+static void signal_icon(const modem_status_t *st)
+{
+    static int knob = -2, last = -1;
+    if (knob == -2) knob = getenv("EL71_CELL_SIGQ") ? atoi(getenv("EL71_CELL_SIGQ")) : -1;
+    int v = -1;
+    if (knob >= 0) v = knob;
+    else if (st->up && st->mcc) {
+        static const int for_bars[6] = { 100, 100, 92, 82, 72, 65 };
+        bool reg = st->reg == MODEM_REG_HOME || st->reg == MODEM_REG_ROAMING;
+        int bars = reg ? (st->bars < 0 ? 0 : st->bars > 5 ? 5 : st->bars) : 0;
+        v = for_bars[bars];
+    }
+    if (v < 0) return;
+    *(volatile uint32_t *)(uintptr_t)0xA8EA3FF8u = (uint32_t)v;
+    if (v != last) { LOGI("vdsp", "signal icon value %d (modem %d dBm, %d bars, reg %d)", v, st->rssi_dbm, st->bars, st->reg); last = v; }
+}
+
 /* ---- the modem bridge: VnBox <-> modem.h ---- */
 static struct { int state; uint8_t id; bool active; bool alerted, connected; } call;
 
@@ -614,13 +673,15 @@ void vdsp_bridge_poll(void)
     modem_status_t st;
     modem_get_status(&st);
     b->bridge = st.up ? 1 : 0;
+    signal_icon(&st);
     if (V.loop && !st.up) {              /* test far end: rings after 2 s, answers after 4 s */
         uint64_t now = host_now_ns();
         b->bridge = 1;
         while (b->up_r != b->up_w) {
             VnbCc e = b->up[b->up_r % VNB_CC_N];
             b->up_r = (uint8_t)(b->up_r + 1);
-            LOGI("vdsp", "loop far end: event %u from EL71", e.ev);
+            LOGI("vdsp", "loop far end: event %u from EL71%s", e.ev, e.ev == VNB_CC_DTMF_START ? " (DTMF start)" :
+                 e.ev == VNB_CC_DTMF_STOP ? " (DTMF stop)" : e.ev == VNB_CC_HOLD ? " (hold)" : e.ev == VNB_CC_RETRIEVE ? " (retrieve)" : "");
             if (e.ev == VNB_CC_SETUP) { V.loop_alert = now + 2000000000ull; V.loop_conn = now + 4000000000ull; }
             if (e.ev == VNB_CC_DISC) V.loop_alert = V.loop_conn = 0;
         }
@@ -679,6 +740,14 @@ void vdsp_bridge_poll(void)
                 VnbCc d = { .ev = VNB_CC_DISC, .cause = 34 };   /* no circuit (modem refused or calls not allowed) */
                 b->dn[b->dn_w % VNB_CC_N] = d; b->dn_w = (uint8_t)(b->dn_w + 1);
             }
+        } else if (e.ev == VNB_CC_HOLD || e.ev == VNB_CC_RETRIEVE) {
+            LOGI("vdsp", "EL71 %s the call", e.ev == VNB_CC_HOLD ? "holds" : "retrieves");
+            if (call.active && call.connected) modem_hold(e.ev == VNB_CC_HOLD);
+        } else if (e.ev == VNB_CC_DTMF_START || e.ev == VNB_CC_DTMF_STOP) {
+            static char digit;
+            if (e.ev == VNB_CC_DTMF_START) digit = e.num[0];
+            LOGI("vdsp", "EL71 DTMF %s", e.ev == VNB_CC_DTMF_START ? "start" : "stop");   /* the digit is not logged */
+            if (call.active && call.connected) modem_dtmf(call.id, digit, e.ev == VNB_CC_DTMF_START);
         } else if (e.ev == VNB_CC_DISC) {
             LOGI("vdsp", "EL71 hangs up (cause %u)", e.cause);
             if (call.active) modem_hangup(call.id);
@@ -707,7 +776,13 @@ void vdsp_bridge_poll(void)
                 memcpy(d.num, s, d.len);
             } else if (c && (c->state == MC_ALERTING) && !call.alerted) { d.ev = VNB_CC_ALERT; call.alerted = true; }
             else if (c && c->state == MC_CONVERSATION && !call.connected) { d.ev = VNB_CC_CONNECT; call.connected = true; }
-            else if (c && (c->state == MC_END || c->state == MC_DISCONNECTING)) { d.ev = VNB_CC_DISC; d.cause = 16; call.active = false; }
+            else if (c && (c->state == MC_END || c->state == MC_DISCONNECTING)) {
+                const char *nm = "";
+                d.ev = VNB_CC_DISC;
+                d.cause = (uint8_t)(c->end_reason ? qmi_end_reason_cause(c->end_reason, &nm) : 16);
+                call.active = false;
+                LOGI("vdsp", "far end released the call: CC cause %u to EL71", d.cause);
+            }
             if (d.ev && (uint8_t)(b->dn_w - b->dn_r) < VNB_CC_N) { b->dn[b->dn_w % VNB_CC_N] = d; b->dn_w = (uint8_t)(b->dn_w + 1); }
         } else if (me.kind == ME_SMS && me.pdu_len > 1) {
             /* transfer route = bare TPDU, RAW_READ = SMSC + TPDU; check the shape to be sure */
@@ -784,6 +859,8 @@ static void hle_l1_slot_set(cpu_regs_t *r)
         LOGW("vdsp", "L1 slot set twice (#%u): %08x over %08x (lr %08x) - kept going", twice, r->r[0], old, r->r[14]);
     else if (old == 0xA0A718A9u && n++ < 300) LOGT("vdsp", "L1 slot <- %08x (lr %08x) L1 FN %u", r->r[0], r->r[14], l1_fn());
     *slot = r->r[0];
+    extern void tpu_l1_slot_set(void);
+    tpu_l1_slot_set();
 }
 HLE_STUB("l1_slot_set", hle_l1_slot_set, 0);
 

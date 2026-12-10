@@ -157,7 +157,7 @@ start)
     [ -f $P/DSP_LLE ] && EL71_ARGS="${EL71_ARGS:-} --dsp=lle"
     # SIM, calls, SMS and USSD through the Nokia modem (runner src/gsm: virtual card, virtual cell, QMI bridge); on by
     # default (user 2026-12-09), off while the file $P/NO_GSM exists (el71.sh card gsm off, app item «Связь»)
-    [ -f $P/NO_GSM ] || EL71_ARGS="${EL71_ARGS:-} --sim on,imsi=modem,file=$P/sim.dat --modem on,calls,answer,sms,ussd,voice=$P/voice.sh --cell on"
+    [ -f $P/NO_GSM ] || EL71_ARGS="${EL71_ARGS:-} --sim on,imsi=modem,adn=modem,file=$P/sim.dat --modem on,calls,answer,sms,ussd,voice=$P/voice.sh --cell on"
     # with the real DSP: its thread pinned to core 3 and 40 ms of allowed lag (round 8: 0 gaps in a Java game)
     if [ -f $P/DSP_LLE ]; then export EL71_DSP_CPU=${EL71_DSP_CPU:-3} EL71_DSP_BACKLOG_MS=${EL71_DSP_BACKLOG_MS:-40}; fi
     # data cable (USART0: AT + OBEX) on tcp 127.0.0.1:2771 for tools/el71-obex.sh on the PC; EL71_CABLE=0 disables

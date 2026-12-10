@@ -254,3 +254,59 @@ TEST(gsm_qmi_ussd_text)
     static const uint8_t r3[] = { 0x02, 4, 0, 1, 0, 0x0E, 0, 0x10, 2, 0, 0x22, 0 };
     CHECK_EQ(qmi_ussd_text(r3, sizeof r3, 0x12, t, 40), -1);
 }
+
+TEST(gsm_call_end_causes)
+{
+    const char *n;
+    CHECK_EQ(qmi_end_reason_cause(0x19, &n), 16);
+    CHECK_EQ(qmi_end_reason_cause(0x91, &n), 16);
+    CHECK_EQ(qmi_end_reason_cause(0x86, &n), 17);      /* busy */
+    CHECK_EQ(qmi_end_reason_cause(0x81, &n), 1);       /* unassigned number */
+    CHECK_EQ(qmi_end_reason_cause(0x88, &n), 19);      /* no answer */
+    CHECK_EQ(qmi_end_reason_cause(0x16, &n), 41);      /* radio link lost */
+    CHECK_EQ(qmi_end_reason_cause(0x7777, &n), 31);
+    CHECK(!strcmp(n, "(unknown)"));
+}
+
+TEST(gsm_simcard_adn_import)
+{
+    CHECK_EQ(simcard_configure("on"), 0);
+    uint8_t atr[33];
+    simcard_reset(atr, sizeof atr);
+    /* a real-SIM record: 18-byte UCS2 alpha (0x80, 4 Cyrillic letters, padding) + number part */
+    uint8_t r[32];
+    memset(r, 0xFF, sizeof r);
+    static const uint8_t alpha[] = { 0x80, 0x04, 0x1C, 0x04, 0x30, 0x04, 0x3C, 0x04, 0x30, 0x04, 0x30, 0x04, 0x30, 0x04, 0x30 };
+    memcpy(r, alpha, sizeof alpha);
+    static const uint8_t num[] = { 0x06, 0x81, 0x10, 0x32, 0x54, 0x76, 0x98 };
+    memcpy(r + 18, num, sizeof num);
+    CHECK_EQ(simcard_import_adn(r, sizeof r), 1);
+    CHECK_EQ(simcard_import_adn(r, sizeof r), 2);          /* same number: not twice */
+    uint8_t e[32];
+    memset(e, 0xFF, sizeof e);
+    CHECK_EQ(simcard_import_adn(e, sizeof e), 0);          /* empty record */
+    uint8_t out[64];
+    unsigned n = 0;
+    CHECK_EQ(sel(0x3F00), 0x9F17);
+    sel(0x7F10);
+    sel(0x6F3A);
+    CHECK_EQ(cmd(0xB2, 1, 4, 28, NULL, out, &n), 0x9000);
+    CHECK_EQ(n, 28);
+    CHECK_EQ(out[0], 0x80);
+    CHECK_EQ(out[13], 0xFF);                               /* a cut half UCS2 pair is not kept */
+    CHECK_EQ(out[12], 0x30);
+    CHECK_EQ(out[14], 0x06);
+    CHECK_EQ(out[16], 0x10);
+}
+
+int voice_volume_for_level(int level, bool speaker);
+TEST(gsm_call_volume_map)
+{
+    CHECK_EQ(voice_volume_for_level(9, false), 84);      /* the call's default level = 0 dB */
+    CHECK_EQ(voice_volume_for_level(13, false), 87);
+    CHECK_EQ(voice_volume_for_level(2, false), 79);
+    CHECK_EQ(voice_volume_for_level(31, false), 90);     /* earpiece never above +6 dB */
+    CHECK_EQ(voice_volume_for_level(1, false), 78);
+    CHECK_EQ(voice_volume_for_level(17, true), 84);      /* loudspeaker never above 0 dB digital */
+    CHECK_EQ(voice_volume_for_level(9, true), 78);
+}

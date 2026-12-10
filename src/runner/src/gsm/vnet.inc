@@ -679,10 +679,31 @@ static void vn_l3_cc(VNet *n, const uint8_t *m, size_t len) {
             if (len >= 4 && m[2] == 0x2C) {
                 uint8_t ie[2] = { 0x2C, m[3] };
                 vn_cc_send(n, 0x36, ie, sizeof(ie));
+                if (n->cc_bridge && (uint8_t) (n->box.up_w - n->box.up_r) < VNB_CC_N) {   /* (el71-native) to the modem */
+                    VnbCc *e = &n->box.up[n->box.up_w % VNB_CC_N];
+                    e->ev = VNB_CC_DTMF_START;
+                    e->cause = 0;
+                    e->len = 1;
+                    e->num[0] = (char) (m[3] & 0x7F);
+                    n->box.up_w = (uint8_t) (n->box.up_w + 1);
+                }
+            }
+            break;
+        case 0x18:                                          /* (el71-native) HOLD -> HOLD ACKNOWLEDGE */
+        case 0x1C:                                          /* RETRIEVE -> RETRIEVE ACKNOWLEDGE */
+            if (n->cc == CC_ACTIVE) {
+                vn_cc_send(n, (uint8_t) ((m[1] & 0x3F) + 1), 0, 0);
+                if (n->cc_bridge)
+                    vn_cc_up_raw(n, (m[1] & 0x3F) == 0x18 ? VNB_CC_HOLD : VNB_CC_RETRIEVE, 0);
+            } else {
+                uint8_t ie[3] = { 2, 0xE0, 0x80 | 98 };        /* REJECT: message not compatible with the call state */
+                vn_cc_send(n, (uint8_t) ((m[1] & 0x3F) + 2), ie, sizeof(ie));
             }
             break;
         case 0x31:                                          /* STOP DTMF -> STOP DTMF ACKNOWLEDGE */
             vn_cc_send(n, 0x32, 0, 0);
+            if (n->cc_bridge)
+                vn_cc_up_raw(n, VNB_CC_DTMF_STOP, 0);
             break;
     }
 }

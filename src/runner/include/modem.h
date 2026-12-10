@@ -43,7 +43,11 @@ typedef struct modem_call {
     uint8_t id, state, type, dir;   /* dir 1 = MO, 2 = MT */
     char number[33];                /* remote party (may be empty: withheld) */
     uint8_t pi;                     /* presentation indicator: 0 allowed, 1 restricted, 2 unavailable */
+    uint16_t end_reason;            /* QMI call end reason of an ending call (0 = none given) */
 } modem_call_t;
+
+/* QMI VOICE call end reason -> GSM 04.08 CC cause for EL71's DISCONNECT, *name = its name (for the log) */
+unsigned qmi_end_reason_cause(unsigned reason, const char **name);
 
 enum { ME_STATUS = 1, ME_CALLS, ME_SMS, ME_USSD };
 /* ME_USSD kinds (same numbers as vnbox.h VNB_UA_*): the session's final answer, a menu (network waits for the
@@ -73,6 +77,9 @@ int modem_dial(const char *number, uint8_t *call_id);
 int modem_answer(uint8_t call_id);
 int modem_hangup(uint8_t call_id);      /* also rejects an incoming call */
 int modem_dtmf(uint8_t call_id, char digit, bool start);
+int modem_hold(bool hold);
+/* read-only copy of the real SIM's ADN records (UIM READ_RECORD), cb per record; returns records read or -1 */
+int modem_read_adn(int (*cb)(const uint8_t *rec, unsigned len, void *o), void *o, unsigned max);              /* hold / retrieve the one call (MANAGE_CALLS) */
 /* SMS: -1 unless --modem ...,sms.  pdu = SMSC address (len byte first, 00 = default) + SMS-SUBMIT TPDU */
 int modem_sms_send(const uint8_t *pdu, unsigned len);
 /* same, with the outcome: *mr = TP message reference given by the network, *rp_cause = RP cause (0 = none) of a

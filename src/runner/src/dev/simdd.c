@@ -28,6 +28,14 @@
 #define PERFORM_RESUME 0xA057994Cu    /* SIMDD_PerformCommand + 8 (ARM) */
 #define SIMDD_RET      496            /* runner-reserved slot (hle.h) */
 
+static int adn_cb(const uint8_t *r, unsigned len, void *o)
+{
+    unsigned *c = o;
+    int k = simcard_import_adn(r, len);
+    c[k == 1 ? 0 : k == 2 ? 1 : k == 0 ? 3 : 2]++;
+    return 0;
+}
+
 static unsigned n_power, n_cmd;
 
 static uint32_t rd(uint32_t a, unsigned sz)
@@ -117,6 +125,17 @@ static void hle_simdd_power_on(cpu_regs_t *r)
             if (st.spn[0]) simcard_set_spn(st.spn);   /* the real card's service provider name (an MVNO's brand) */
             LOGI("sim", "virtual SIM home network = the Nokia's: %03u-%0*u (test MSIN)", st.mcc, (int)ml, st.mnc);
         } else LOGW("sim", "imsi=modem: no network from the modem bridge, default IMSI kept");
+    }
+    if (simcard_wants_modem_adn()) {             /* adn=modem: the real SIM's contacts (read only), once per run */
+        static bool done;
+        if (!done) {
+            done = true;
+            struct { unsigned imported, dup, full, empty; } c = { 0, 0, 0, 0 };
+            int n = modem_read_adn(adn_cb, &c, 250);
+            if (n >= 0) LOGI("sim", "phonebook from the real SIM: %d records (%u empty), %u copied, %u already there, %u no room",
+                             n, c.empty, c.imported, c.dup, c.full);
+            else LOGW("sim", "adn=modem: the real SIM's phonebook could not be read");
+        }
     }
     uint8_t a[33];
     unsigned n = simcard_reset(a, max && max < sizeof a ? max : sizeof a);

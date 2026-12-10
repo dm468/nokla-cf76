@@ -31,7 +31,7 @@
 
 #define TPU_REGS_SIZE 0x1000u
 #define TPU_ALIAS_REGS 0x100u                /* registers 0x00..0xFC are synced with the alias page */
-#define TPU_BACKLOG_MAX 64
+#define TPU_BACKLOG_MAX 512   /* 2.4 s of frames: a host stall must not lose any (GSM L1 counts them) */
 #define TPU_CATCHUP_NS  1000000ull   /* queued ticks: 1 ms apart (catch-up at ~4.6x the nominal rate) */
 
 static struct {
@@ -45,6 +45,14 @@ static struct {
     bool enabled;
     unsigned backlog[2];
     uint64_t fired[2], dropped[2];
+    /* ordered frame phases (2026-12-09 night): with both INT0 and INT1 running, frame k is delivered strictly as
+     * INT0(k) -> [L1 frame code sets its next-frame slot] -> INT1(k) -> INT0(k+1): phase = the INT allowed next,
+     * pending = it is raised and not acknowledged yet */
+    int phase;
+    bool pending[2];
+    bool slot_seen;                         /* the L1 slot setter ran since the last INT0 ack */
+    uint64_t int0_ack_ns;
+    uint64_t waited_slot, timeout_slot, resync;
 } tpu;
 
 static volatile uint32_t *alias;           /* MMIO_ALIAS_TPU page (guest-visible copy of the registers) */
@@ -98,10 +106,36 @@ static uint32_t tpu_counter_now(void)
 }
 
 static uint32_t tpu_counter_now(void);
+#define TPU_SLOT_WAIT_NS 3000000ull   /* INT1 waits at most this long after the INT0 ack for the frame code */
+static bool tpu_ordered(void)
+{
+    return htimer_active(tpu.t_int[0]) && htimer_active(tpu.t_int[1]) && (tpu.src[0].value & MOD_SRC_SRE) &&
+           (tpu.src[1].value & MOD_SRC_SRE);
+}
+
 static void raise_int(int i)
 {
     if (tpu.src[i].value & MOD_SRC_SRR) return;
     if (!tpu.backlog[i]) return;
+    for (int j = 0; j < 2; j++)                            /* request gone without our ack path: taken */
+        if (tpu.pending[j] && !(tpu.src[j].value & MOD_SRC_SRR)) { tpu.pending[j] = false; tpu.phase = j ^ 1; }
+    if (tpu_ordered()) {
+        if (tpu.pending[0] || tpu.pending[1]) return;      /* the previous phase is not acknowledged yet */
+        if (tpu.phase != i) {
+            /* out of step (a dropped frame, a restart): resync when this INT has a whole frame more queued */
+            if (tpu.backlog[i] < 2 || tpu.backlog[i ^ 1]) return;
+            tpu.resync++;
+            tpu.phase = i;
+        }
+        if (i == 1 && !tpu.slot_seen) {                    /* INT1(k) only after the frame code of k ran */
+            uint64_t now = host_now_ns();
+            if (now < tpu.int0_ack_ns + TPU_SLOT_WAIT_NS) {
+                if (!htimer_active(tpu.t_catchup[1])) { tpu.waited_slot++; htimer_mod(tpu.t_catchup[1], tpu.int0_ack_ns + TPU_SLOT_WAIT_NS); }
+                return;
+            }
+            tpu.timeout_slot++;
+        }
+    }
     /* (INT0/INT1 alternation and slot-state gating were tried for the TCH "slot set twice" SExit and removed: they
      * broke the idle L1 on the phone; the L1 slot setter itself is now tolerant, hle.tsv slot 286 l1_slot_set) */
     uint64_t now = host_now_ns();
@@ -111,6 +145,7 @@ static void raise_int(int i)
     }
     last_raise[i] = now;
     tpu.backlog[i]--;
+    tpu.pending[i] = true;
     if (getenv("EL71_TPU_TRACE")) LOGI("tpu", "raise INT%d (backlog %u)", i, tpu.backlog[i]);
     pmod_src_update(&tpu.src[i], 0, MOD_SRC_SETR);
 }
@@ -152,6 +187,7 @@ static void tpu_update(bool force)
     tpu.enabled = en;
     tpu.freq = f;
     tpu.frame_ns_x1000 = frame_ps;
+    tpu.phase = 0;                                   /* timeline restarts with INT0 */
     for (int i = 0; i < 2; i++) {
         if (!en) tpu.backlog[i] = 0;                 /* TINI=0 / CLC off restarts the counter: queued frames go */
         if (!en || tpu.intr[i] > tpu.overflow) { htimer_stop(tpu.t_int[i]); continue; }
@@ -209,8 +245,15 @@ static void tpu_write(void *o, uint32_t off, uint32_t val, unsigned size)
             last_int = 0;
             if (alias) alias[TPU_COUNTER / 4] = alias_mirror[TPU_COUNTER / 4] = tpu_counter_now();
         }
+        bool was = tpu.src[i].value & MOD_SRC_SRR;
         pmod_src_set(&tpu.src[i], v);
+        if ((v & MOD_SRC_CLRR) && was && tpu.pending[i]) {   /* this phase taken: the other INT is next */
+            tpu.pending[i] = false;
+            tpu.phase = i ^ 1;
+            if (i == 0) { tpu.slot_seen = false; tpu.int0_ack_ns = host_now_ns(); }
+        }
         raise_int(i);                    /* next queued frame (spaced, see header) */
+        raise_int(i ^ 1);
         return;
     }
     case TPU_GP_SRC0: case TPU_GP_SRC1: case TPU_GP_SRC2: case TPU_GP_SRC3: case TPU_GP_SRC4:
@@ -256,6 +299,18 @@ void tpu_irq_entry(int n)
     if (alias) alias[TPU_COUNTER / 4] = alias_mirror[TPU_COUNTER / 4] = tpu_counter_now();
 }
 
+/* gsm/vdsp.c (HLE l1_slot_set): the L1 frame code set its next-frame action; INT1 of this frame may come */
+void tpu_l1_slot_set(void)
+{
+    tpu.slot_seen = true;
+    if (tpu.backlog[1] && !(tpu.src[1].value & MOD_SRC_SRR)) raise_int(1);
+}
+
+void tpu_order_stats(uint64_t *waited, uint64_t *timeouts, uint64_t *resyncs)
+{
+    *waited = tpu.waited_slot; *timeouts = tpu.timeout_slot; *resyncs = tpu.resync;
+}
+
 /* host-side read-modify-write of SRC0/SRC1 (irqdeliver.c tick hook prologue, M2-T2) */
 void tpu_src_or(int i, uint32_t bits)
 {
@@ -265,7 +320,9 @@ void tpu_src_or(int i, uint32_t bits)
 
 static void tpu_reset(void)
 {
-    for (int i = 0; i < 2; i++) { htimer_stop(tpu.t_int[i]); pmod_src_reset(&tpu.src[i]); tpu.backlog[i] = 0; }
+    for (int i = 0; i < 2; i++) { htimer_stop(tpu.t_int[i]); pmod_src_reset(&tpu.src[i]); tpu.backlog[i] = 0; tpu.pending[i] = false; }
+    tpu.phase = 0;
+    tpu.slot_seen = false;
     for (int i = 0; i < 5; i++) pmod_src_reset(&tpu.gp_src[i]);
     pmod_src_reset(&tpu.rfssc_src);
     memset(tpu.w, 0, sizeof tpu.w);
@@ -297,9 +354,11 @@ static int tpu_init(void)
 static void tpu_fini(void)
 {
     if (tpu.fired[0] || tpu.fired[1])
-        LOGI("tpu", "INT0 frames %llu (dropped %llu, backlog %u), INT1 %llu; alias writes applied %llu",
+        LOGI("tpu", "INT0 frames %llu (dropped %llu, backlog %u), INT1 %llu; alias writes applied %llu; order: INT1 waited "
+             "for the frame code %llu (timed out %llu), resyncs %llu",
              (unsigned long long)tpu.fired[0], (unsigned long long)tpu.dropped[0], tpu.backlog[0],
-             (unsigned long long)tpu.fired[1], (unsigned long long)alias_applied);
+             (unsigned long long)tpu.fired[1], (unsigned long long)alias_applied, (unsigned long long)tpu.waited_slot,
+             (unsigned long long)tpu.timeout_slot, (unsigned long long)tpu.resync);
 }
 
 /* prio < 150: dev/baseband.c maps its TPU fallback only if F6400000 is still free */

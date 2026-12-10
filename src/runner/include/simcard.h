@@ -33,6 +33,8 @@ int  simcard_set_imsi(const char *imsi, unsigned mnc_len);
 int  simcard_set_spn(const char *spn);
 /* ADN record (1-based): name in GSM default alphabet / Latin-1 subset, number with optional leading '+' */
 int  simcard_set_adn(unsigned rec, const char *name, const char *number);
+bool simcard_wants_modem_adn(void);
+int  simcard_import_adn(const uint8_t *rec, unsigned len);
 unsigned simcard_adn_records(void);
 
 const char *simcard_mask(const char *digits, char *buf, unsigned size);   /* "25503xxxxxx1234" */

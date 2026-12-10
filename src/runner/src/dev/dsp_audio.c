@@ -824,6 +824,10 @@ static bool midi_block(int n, int16_t *pcm, unsigned *frames, unsigned *rate, un
     return true;
 }
 
+/* gsm/voicepath.c (weak: the call audio of the GSM bridge follows EL71's hands-free and speech volume) */
+void __attribute__((weak)) gsm_audio_handsfree(bool on) { (void)on; }
+void __attribute__((weak)) gsm_speech_volume(int level) { (void)level; }
+
 void dsp_audio_cmd(int pipe, int16_t cmd, const uint16_t *par)
 {
     if (pipe == 0) {
@@ -841,6 +845,10 @@ void dsp_audio_cmd(int pipe, int16_t cmd, const uint16_t *par)
         LOGI("dspa", "voiceband volume: level %d -> AMR gain %u/32768, tones %u/32768", da.vb_level,
              dsp_audio_step_gain(da.vb_level - 1), tone_gain(da.vb_level));
     }
+    /* EL71's call audio path (PC loop calls 2026-12-10): cmd 37 {0060 8004 0000 0023 xxxx p5}: p5 0x0042 = handset,
+     * 0x0022 = hands-free (Options -> Handsfree); cmd 52 {0003 ..} p3 = the speech volume level */
+    if (pipe == 1 && cmd == 37 && par[0] == 0x0060 && par[1] == 0x8004) gsm_audio_handsfree((par[5] & 0x0060) == 0x0020);
+    if (pipe == 1 && cmd == 52 && par[0] == 0x0003 && par[3] >= 1 && par[3] <= 31) gsm_speech_volume(par[3]);
     if (getenv("EL71_DSPA_CMDLOG") || cmd == 52 || cmd == 18)   /* AFE_REG_UPDATE (voiceband volume), VB_START_TONE */
         LOGI("dspa", "pipe %d cmd %d: %04x %04x %04x %04x %04x %04x pc=%08x", pipe, cmd, par[0], par[1], par[2], par[3],
              par[4], par[5], bus_cur_pc);
