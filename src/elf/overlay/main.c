@@ -13,7 +13,11 @@
  * volume anywhere, right soft / pad B / red / the Xbox button again = close.  While open, the pad's keys go to the
  * overlay and games see an idle pad (rsvc GRAB).
  * The daemon has no CSM of its own: a GBS timer polls RSVC_OVL_POLL every ~100 ms; the overlay is a CSM + GUI made
- * on demand.  The runner entry (swilib 0x3F9) is probed before each use until it is there (it appears a while after
+ * on demand.  The timer must run in the MMI process: ElfPack may start daemons in the HELPER process, and an ELF game
+ * that runs its game loop there (SUBPROC: OpenLara, Tux Racer, Duke3D) keeps HELPER busy for the whole game, so a
+ * HELPER timer never fired while the game ran (seen with OpenLara, 2026-12-10: no poll for the whole game, the
+ * overlay could not open).  main() started outside MMI makes a short-lived CSM; its first message (in MMI) moves the
+ * timer to MMI and closes that CSM.  The runner entry (swilib 0x3F9) is probed before each use until it is there (it appears a while after
  * ElfPack starts the daemons).  On a real EL71 / an older runner it just keeps probing quietly (a timer, no UI). */
 #include <stdarg.h>
 #include <stdio.h>
@@ -449,10 +453,45 @@ static void poll_proc(GBSTMR *t)
     GBS_StartTimerProc(&poll_tmr, rs ? POLL_TICKS : 217, poll_proc);   /* no runner (yet): look once a second */
 }
 
+/* the hop to MMI: a CSM without a GUI, closed again on its first message (which runs in MMI) */
+static int hop_done;
+static void hop_oncreate(CSM_RAM *data) { data->state = CSM_STATE_OPEN; data->unk1 = 0; }
+static void hop_onclose(CSM_RAM *data) { (void)data; }
+static int hop_onmessage(CSM_RAM *data, GBS_MSG *msg)
+{
+    (void)msg;
+    if (!hop_done && GBS_GetCurCepid() == MMI_CEPID) {
+        hop_done = 1;
+        GBS_DelTimer(&poll_tmr);
+        GBS_StartTimerProc(&poll_tmr, POLL_TICKS, poll_proc);
+        L("poll timer moved to MMI");
+    }
+    if (hop_done) data->state = CSM_STATE_CLOSED;
+    return 1;
+}
+static uint16_t hop_name_body[40];
+static struct { CSM_DESC desc; WSHDR name; } HOPCSM = {
+    { hop_onmessage, hop_oncreate,
+#ifdef NEWSGOLD
+      0, 0, 0, 0,
+#endif
+      hop_onclose, sizeof(CSM_RAM), 1, &minus11 },
+    { hop_name_body, NAMECSM_MAGIC1, NAMECSM_MAGIC2, 0x0, sizeof(hop_name_body) - 1, 0 }
+};
+
 int main(char *exename, char *fname)
 {
     (void)exename; (void)fname;
     load_ini();
-    GBS_StartTimerProc(&poll_tmr, 217, poll_proc);
+    int cep = GBS_GetCurCepid();
+    L("start in process %04x%s", cep, cep == MMI_CEPID ? " (MMI)" : ": the poll timer moves to MMI");
+    GBS_StartTimerProc(&poll_tmr, 217, poll_proc);      /* until the hop (or for good when started in MMI) */
+    if (cep != MMI_CEPID) {
+        CSM_RAM c;
+        LockSched();
+        wsprintf(&HOPCSM.name, "%t", "el71ovl");
+        CreateCSM(&HOPCSM.desc, &c, 0);
+        UnlockSched();
+    }
     return 0;
 }

@@ -20,6 +20,9 @@
 #   INJSH=FILE.sh: sh scn/FILE.sh OUTDIR after the runner start (e.g. sendevent into the real nodes, EVDEV=nograb).
 #   Both are killed in restore() before KaiOS is started again.  SCN "none" = no --scn (runner runs until the
 #   emergency exit, its own end or TIMEOUT).
+# EL71_SDCARD=1 (el71.sh card source sd): the runner gets the Nokia's microSD raw (--mmc /dev/block/mmcblkN); after
+#   b2g is stopped (its AutoMounter would mount it again) sd.sh release unmounts it through vold, and the session is
+#   NOT started if that fails; restore() (and wd.sh, el71.sh stop) give it back: sd.sh giveback (log out/NAME/sd.log).
 D=${EL71N_DIR:-/data/local/tmp/el71n}   # M2-L: EL71 mode runs from /data/local/el71n
 cd $D || exit 1
 NAME=$1; SCN=$2; TO=$3; shift 3
@@ -116,6 +119,9 @@ restore() {
         # el71.sh takes the "el71n" wakelock for the session (no expiry when the session has no time limit)
         echo el71n > /sys/power/wake_unlock 2>/dev/null
     fi
+    # raw microSD (EL71_SDCARD=1): the runner is gone (its O_EXCL fd closed), KaiOS gets the card back: b2g's
+    # AutoMounter mounts it when b2g starts, sd.sh mounts it through vold otherwise (detached: restore not delayed)
+    [ -f $OUT/sd.held ] && { setsid nohup sh $D/sd.sh giveback $OUT >> $OUT/sd.log 2>&1 </dev/null & echo "runh: microSD giveback started"; }
     # wd.sh sits in "sleep": sh defers SIGTERM until the sleep ends and would then still run its pkill of ANY el71run
     # (killed later test runs at random): kill its sleep child first, then the script itself
     rm -f $OUT/runner.pid
@@ -145,6 +151,14 @@ if [ "$FB" = 1 ]; then
     sleep 1
     echo "runh: stopped b2g=$(getprop init.svc.b2g) hwc=$(getprop init.svc.vendor.hwcomposer-2-1) fb0 holders:$(for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q graphics/fb0 && echo -n " $(cat $p/comm)"; done)"
     MODE="--fb $FB_ARGS"
+fi
+if [ "${EL71_SDCARD:-0}" = 1 ]; then
+    if [ "$(getprop init.svc.b2g)" != stopped ]; then echo "runh: raw microSD needs b2g stopped (FB=1): not starting"; exit 1; fi
+    rm -f $OUT/sd.log
+    if ! sh $D/sd.sh release $OUT > $OUT/sd.log 2>&1; then
+        cat $OUT/sd.log; echo "runh: microSD could not be taken from KaiOS: not starting"; exit 1
+    fi
+    cat $OUT/sd.log
 fi
 case $EVDEV in 1) MODE="$MODE --evdev" ;; nograb) MODE="$MODE --evdev-nograb" ;; esac
 if [ "$SND" = 1 ]; then sh $D/snd.sh on; echo "runh: speaker route on"; MODE="$MODE --snd alsa"; fi

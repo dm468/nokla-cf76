@@ -2,7 +2,8 @@
  * screenshots (PNG), screen recording (AVI: MJPEG 240x320 at 20 fps + PCM 24 kHz stereo of the EL71 mix), the
  * runner's master volume, overlay info.
  *
- * Threads: ops and the Xbox hook (input.h EKEY_XBOX, delivered by input_poll) run on thread F; the recorder is a
+ * Threads: ops and the Xbox hook (input.h EKEY_XBOX, and EKEY_MENU_OVL = the Nokia Menu key while a daemon polls;
+ * delivered by input_poll) run on thread F; the recorder is a
  * thread of its own ("ovl-rec": frames from ipc_snapshot(), encoder src/jpeg_enc.c, file writes); the sound tap
  * runs on thread "snd" (an SPSC ring to the recorder).  Nothing but the hook pointer exists before the first
  * call; the recorder thread exists only while recording.
@@ -117,7 +118,14 @@ static void grab_expire(void *o)
 
 bool rsvc_ovl_grabbed(void) { return ov.grab; }
 
-/* input.h hook (thread F): the Xbox button */
+/* input.h alive hook (thread F): a daemon polled within 5 s -> the Nokia Menu key (EKEY_MENU_OVL) is the trigger */
+static int daemon_alive(void)
+{
+    uint64_t now = mono_ns();
+    return ov.last_poll && now - ov.last_poll <= ALIVE_NS;
+}
+
+/* input.h hook (thread F): the Xbox button (and the Nokia Menu key while a daemon polls) */
 static void xbox(int down)
 {
     if (!down) return;
@@ -652,7 +660,7 @@ int32_t rsvc_ovl_call(uint32_t op, uint32_t a1, uint32_t a2, uint32_t a3)
 void rsvc_ovl_init(bool off)
 {
     ovl_off = off;
-    if (!off) input_set_xbox_hook(xbox);
+    if (!off) { input_set_xbox_hook(xbox); input_set_ovl_alive(daemon_alive); }
 }
 
 void rsvc_ovl_fini(void)

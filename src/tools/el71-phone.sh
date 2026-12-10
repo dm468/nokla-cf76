@@ -66,6 +66,7 @@ install)
     $A push "$ROOT/tools/phone/runh.sh" $P/runh.sh >/dev/null &&
     $A push "$ROOT/tools/phone/wd.sh" $P/wd.sh >/dev/null &&
     $A push "$ROOT/tools/phone/snd.sh" $P/snd.sh >/dev/null &&
+    $A push "$ROOT/tools/phone/sd.sh" $P/sd.sh >/dev/null &&
     $A push "$ROOT/tools/phone/el71.sh" $P/el71.sh >/dev/null || exit 1
     # camera: Nokia camera frames for the EL71 camera (runner dev/camera.c starts $P/camgrab while the EL71 camera runs)
     if [ -f "$ROOT/tools/camgrab/camgrab" ]; then $A push "$ROOT/tools/camgrab/camgrab" $P/camgrab >/dev/null && $A shell "chmod 755 $P/camgrab" || exit 1; fi
@@ -76,7 +77,7 @@ install)
     fi
     # sound is always on and the microphone on by default (user 2026-12-07: no switches): old flag files go
     $A shell "rm -f $P/NO_SOUND $P/NO_MIC /data/local/tmp/el71n/NO_SOUND"
-    $A shell "chmod 755 $P/el71run $P/runh.sh $P/wd.sh $P/el71.sh; chmod 700 $P" || exit 1
+    $A shell "chmod 755 $P/el71run $P/runh.sh $P/wd.sh $P/sd.sh $P/el71.sh; chmod 700 $P" || exit 1
     # migrate the working copy of the earlier M2-T6 draft (if any)
     $A shell "[ -f $P/user.work ] || [ ! -f /data/local/tmp/el71n/img/user.work ] || { cp /data/local/tmp/el71n/img/user.work $P/user.work; cp /data/local/tmp/el71n/img/user.work.meta $P/user.work.meta 2>/dev/null; cp /data/local/tmp/el71n/img/user.work.efa $P/user.work.efa 2>/dev/null; echo 'el71-phone: user.work taken over from /data/local/tmp/el71n/img'; }"
     # api-daemon remote service El71 (root api-daemon spawns it for the app; it runs el71.sh via su)

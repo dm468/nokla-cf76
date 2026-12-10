@@ -58,7 +58,8 @@ KaiOS (`appscmd`) и службу **El71** в api-daemon (`remote/El71/daemon` +
 - **Флип = слайдер EL71:** закрыли — EL71 считает слайдер закрытым (может заблокировать клавиатуру и погасить
   экран), открыли — проснётся (разблокировка — OK дважды).
 - **Клавиши:** цифры, `*`, `#`, джойстик, OK, софт-клавиши, зелёная, красная — как у EL71; «назад/C» = PLAY/PAUSE,
-  «меню» = MUSIC, громкость ± = громкость, боковая клавиша = CAMERA.
+  громкость ± = громкость, боковая клавиша = CAMERA. «меню» = левая софт-клавиша EL71; если установлен
+  (необязательный) игровой оверлей — открывает/закрывает оверлей (ниже). `EL71_MENU_KEY=music|lsoft|overlay`.
 - **Внешний экран** (на крышке): часы, дата, заряд батареи Nokia, значок Bluetooth; светится ~10 с после закрытия
   флипа, будится боковой клавишей/громкостью. Выключить: `adb shell touch /data/local/el71n/NO_SUBLCD`.
 - **Батарея/зарядка/вибро/часы** — от Nokia (уровень заряда, кабель, вибромотор, время Nokia + часовой пояс EL71).
@@ -75,6 +76,8 @@ KaiOS (`appscmd`) и службу **El71** в api-daemon (`remote/El71/daemon` +
   В KaiOS Bluetooth при этом должен быть выключен. Отключить для EL71: `adb shell EL71_BT=off sh /data/local/el71n/el71.sh start`.
 - **Карта памяти 4:\:** в приложении EL71 → «Карта памяти»: включить, размер (16…2048 МБ), где лежит файл-образ
   (`/data/local/el71n`, память телефона или microSD Nokia). Образ — обычный диск MBR+FAT16 (`mtools`, раздел с 1 МиБ).
+  Или сама карта **microSD Nokia** целиком («Что: … карта microSD Nokia»; FAT16/FAT32, до 2 ГБ): пока EL71 запущен,
+  KaiOS её не видит, после выхода подключает обратно. Подробно — `src/README-phone.md`.
 - **Файлы по «дата-кабелю» (OBEX)**, пока EL71 работает (на экране ничего подтверждать не надо, ~12–15 КБ/с):
   ```
   src/tools/el71-obex.sh ls '0:\'
@@ -100,8 +103,8 @@ KaiOS (`appscmd`) и службу **El71** в api-daemon (`remote/El71/daemon` +
   спаривания; дальше пад подключается сам по кнопке Xbox. Клавиши, `pad.map`, режимы — `src/README-phone.md`,
   раздел «Геймпад». Выключить: `EL71_PAD=0`.
 - **Игровой оверлей (необязательно):** скопировать `phone/elf/el71ovl_ELKA.elf` в `4:\ZBin\Daemons` на карте
-  памяти EL71 (нужен ElfPack; `phone/elf/el71ovl.ini` — по желанию в `4:\ZBin\etc`). Кнопка Xbox открывает поверх
-  игры меню: снимок экрана (PNG), запись видео (AVI MJPEG, красная точка во время записи), громкость. Файлы —
+  памяти EL71 (нужен ElfPack; `phone/elf/el71ovl.ini` — по желанию в `4:\ZBin\etc`). Кнопка Xbox геймпада или клавиша
+  «меню» Nokia открывает поверх игры меню (без оверлея «меню» — левая софт-клавиша): снимок экрана (PNG), запись видео (AVI MJPEG, красная точка во время записи), громкость. Файлы —
   `/sdcard/EL71/Screenshots` и `/sdcard/EL71/Videos` на Nokia. Подробно — `src/README-phone.md`.
 - **Если что-то зависло:** `adb shell sh /data/local/el71n/el71.sh stop`; не помогло —
   `adb shell 'pkill -9 -x el71run; start vendor.hwcomposer-2-1; start b2g'`; крайний случай — `adb reboot`.
@@ -126,7 +129,7 @@ phone/              то, что ложится в /data/local/el71n на тел
   el71-native.bin     образ флеша EL71 sw45 (64 МБ, подготовлен tools/mkimage.py) + patches.bin, hle.tsv
   el71-native.bin.esn ключи OTP (ESN/IMEI) этого образа
   user.work(.meta)    начальная рабочая копия флеша (FFS, настройки EL71)
-  el71.sh runh.sh wd.sh snd.sh   запуск/сторож/звук на телефоне;  camgrab — кадры камеры Nokia
+  el71.sh runh.sh wd.sh snd.sh sd.sh   запуск/сторож/звук/microSD на телефоне;  camgrab — кадры камеры Nokia
   TimGM6mb.sf2        General MIDI SoundFont для MIDI
   el71-svc-daemon     служба api-daemon El71 (запуск с иконки);  el71-app.zip — приложение KaiOS EL71
   gpugl               помощник GPU (Android, Adreno): GL-потоки эльфов (swilib 0x3F7), запускает runh.sh

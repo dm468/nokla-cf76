@@ -83,7 +83,8 @@ function go(s) { scr = s; if (scr.sel >= scr.items.length) scr.sel = 0; render()
 var mainSel = 0, cardLine = '', cableMode = '', dspMode = '', gsmMode = '', memMode = '', memElf = 86, memJava = 0;   // sound always on, microphone on (no switches: user 2026-12-07)
 function mainScreen() {
   var c = kv(cardLine);
-  var ct = 'Карта памяти' + (c.on === '1' ? ': ' + (c.exists === '1' ? c.size_mb : c.mb) + ' МБ' : c.on === '0' ? ': выкл' : '');
+  var ct = 'Карта памяти' + (c.on === '1' ? (c.src === 'sd' ? ': microSD' + (c.sd === '1' ? ' ' + c.sd_mb + ' МБ' : ' (нет)') :
+    ': ' + (c.exists === '1' ? c.size_mb : c.mb) + ' МБ') : c.on === '0' ? ': выкл' : '');
   go({
     sel: mainSel, sk: ['', 'ВЫБОР', 'Выход'],
     items: [{ t: 'Запустить EL71', k: 'run' }, { t: 'Режим прошивки', k: 'flash' }, { t: ct, k: 'card' },
@@ -108,7 +109,7 @@ function mainScreen() {
         '(действует со следующего запуска EL71).');
       else if (it.k === 'mem') show('Дополнительная оперативная память сверх родных 16 МБ EL71: сколько эльфам и сколько Java ' +
         '(вместе до 86 МБ, Java до 45 МБ).\nOK — настроить (действует со следующего запуска EL71).');
-      else show('Карта памяти EL71 (диск 4:\\) — файл-образ в памяти Nokia или на её карте microSD.\nOK — настройки.');
+      else show('Карта памяти EL71 (диск 4:\\) — файл-образ в памяти Nokia или на её карте microSD, или сама карта microSD Nokia.\nOK — настройки.');
     },
     onKey: function (key, it) {
       if (key === 'Enter') {
@@ -135,6 +136,8 @@ function mainScreen() {
 function cardNote() {
   var c = kv(cardLine);
   if (c.on !== '1') return '';
+  if (c.src === 'sd') return c.sd === '1' ? '\n\nКарта 4:\\: microSD Nokia (' + c.sd_mb + ' МБ). Пока EL71 запущен, KaiOS её не видит.' :
+    '\n\nВнимание: microSD в Nokia не вставлена: EL71 запустится без 4:\\.';
   if (c.avail && c.avail !== 'ok') return '\n\nВнимание: карта памяти недоступна (' + (AVAIL[c.avail] || c.avail) + '): EL71 запустится без 4:\\.';
   if (c.exists === '0') return '\n\nПри запуске будет создан образ карты ' + c.mb + ' МБ:\n' + c.path;
   return '\n\nКарта 4:\\: ' + c.path + ' (' + c.size_mb + ' МБ)';
@@ -224,7 +227,12 @@ var startConfirmed = false;
 function start(flash) {
   if (busy) return;
   var c = kv(cardLine);
-  if (!flash && c.on === '1' && c.avail && c.avail !== 'ok' && !startConfirmed) {
+  if (!flash && c.on === '1' && c.src === 'sd' && c.sd !== '1' && !startConfirmed) {
+    show('microSD в Nokia не вставлена.\n\nOK ещё раз — запустить EL71 без карты 4:\\, «Назад» — отмена.', true);
+    startConfirmed = true;
+    return;
+  }
+  if (!flash && c.on === '1' && c.src !== 'sd' && c.avail && c.avail !== 'ok' && !startConfirmed) {
     show('Карта памяти недоступна: ' + (AVAIL[c.avail] || c.avail) + '\n' + c.path +
       '\n\nOK ещё раз — запустить EL71 без карты 4:\\, «Назад» — отмена.', true);
     startConfirmed = true;
@@ -253,7 +261,7 @@ function cardScreen(keepEdits) {
     var c = kv(cardLine);
     if (!keepEdits || !cs) {
       var sp = splitPath(c.path || '/data/local/el71n/mmc.img');
-      cs = { on: c.on === '1', mb: parseInt(c.mb, 10) || 256, dir: sp.dir, name: sp.name, sel: 0 };
+      cs = { on: c.on === '1', mb: parseInt(c.mb, 10) || 256, dir: sp.dir, name: sp.name, sel: 0, sd: c.src === 'sd' };
     }
     cs.info = c;
     cardDraw();
@@ -264,8 +272,13 @@ function cardDraw() {
   var c = cs.info || {};
   go({
     sel: cs.sel, sk: ['Сохранить', 'ВЫБОР', 'Назад'],
-    items: [
+    items: cs.sd ? [
       { t: 'Карта: ' + (cs.on ? 'ВКЛ' : 'выкл'), k: 'on' },
+      { t: 'Что: карта microSD Nokia', k: 'src' },
+      { t: 'Сохранить', k: 'save' }
+    ] : [
+      { t: 'Карта: ' + (cs.on ? 'ВКЛ' : 'выкл'), k: 'on' },
+      { t: 'Что: файл-образ', k: 'src' },
       { t: 'Размер: ◀ ' + cs.mb + ' МБ ▶', k: 'mb' },
       { t: 'Папка: ' + cs.dir, k: 'dir', small: true },
       { t: 'Файл: ' + cs.name, k: 'name' },
@@ -277,11 +290,21 @@ function cardDraw() {
       var same = cardPath() === c.path;
       var t = '';
       if (it.k === 'on') t = 'OK — включить / выключить карту 4:\\ в EL71.';
+      else if (it.k === 'src') t = 'OK — файл-образ (в памяти Nokia или на microSD) или сама карта microSD Nokia целиком.\n' +
+        'microSD: EL71 работает прямо с картой (FAT16/FAT32, до 2 ГБ); пока EL71 запущен, KaiOS её не видит, после выхода ' +
+        'подключает обратно.' + (c.sd === '1' ? '\nВ Nokia: microSD ' + c.sd_mb + ' МБ' + (c.sd_fs && c.sd_fs !== '-' ? ', ' + c.sd_fs : '') + '.' :
+        '\nmicroSD в Nokia сейчас нет.');
       else if (it.k === 'mb') t = '◀ ▶ — 64…2048 МБ, или наберите число цифрами.\nEL71 понимает карты до 2 ГБ (FAT16).';
       else if (it.k === 'dir') t = 'OK — выбрать папку (EL71, память телефона, карта microSD в Nokia) или готовый образ .img.';
       else if (it.k === 'name') t = 'OK — ввести имя файла (латиница, цифры, . _ - +; окончание .img).';
       else if (it.k === 'save') t = 'Сохранить настройки (применяются при следующем запуске EL71).';
       else t = 'Удаляет образ и создаёт пустую отформатированную карту выбранного размера. Все файлы на 4:\\ пропадут!';
+      if (cs.sd) {
+        if (it.k !== 'src') t += c.sd === '1' ? '\n\nmicroSD Nokia: ' + c.sd_mb + ' МБ' +
+          (c.sd_fs && c.sd_fs !== '-' ? ' (' + c.sd_fs + ')' : '') + '.' : '\n\nmicroSD в Nokia не вставлена.';
+        show(t, false);
+        return;
+      }
       if (same && c.avail === 'ok') {
         t += '\n\nСейчас: ' + (c.exists === '1' ? 'образ есть, ' + c.size_mb + ' МБ' : 'образа ещё нет (создастся при запуске)') +
           '; свободно ' + c.free_mb + ' МБ' + (c.fs && c.fs !== '-' ? ' (' + c.fs + ')' : '') + ', можно до ' + c.max_mb + ' МБ.';
@@ -302,6 +325,7 @@ function cardDraw() {
       } else cs.typed = '';
       if (key !== 'Enter') return;
       if (it.k === 'on') { cs.on = !cs.on; cardDraw(); }
+      else if (it.k === 'src') { cs.sd = !cs.sd; cs.sel = 1; cardDraw(); }
       else if (it.k === 'mb') { var j = SIZES.indexOf(cs.mb); cs.mb = SIZES[(j + 1) % SIZES.length]; cs.typed = ''; cardDraw(); }
       else if (it.k === 'dir') browse(cs.dir);
       else if (it.k === 'name') {
@@ -318,10 +342,28 @@ function cardDraw() {
 }
 function cardSave(then) {
   if (busy) return;
+  if (cs.sd) {                   // the Nokia's microSD itself: no image path / size
+    busy = true;
+    show('Сохранение…');
+    card('source sd ' + (cs.on ? 1 : 0)).then(function () { return card('get'); }).then(function (out) {
+      busy = false;
+      cardLine = getLine(out, 'on='); cs.info = kv(cardLine);
+      if (then) { then(); return; }
+      cardDraw();
+      var c = cs.info;
+      show('Сохранено.' + (cs.on ? '\nКарта 4:\\ = microSD Nokia' + (c.sd === '1' ? ' (' + c.sd_mb + ' МБ).' : ': сейчас не вставлена.') +
+        '\nПока EL71 запущен, KaiOS её не видит.' : '\nКарта выключена: EL71 без 4:\\.'));
+    }, fail);
+    return;
+  }
   if (!(cs.mb >= 16 && cs.mb <= 2048)) { show('Размер: 16…2048 МБ', true); return; }
   busy = true;
   show('Сохранение…');
   card('set ' + (cs.on ? 1 : 0) + ' ' + cs.mb + ' ' + cardPath()).then(function (out) {
+    if (out.indexOf('ok') === 0 && (cs.info || {}).src === 'sd') return card('source image').then(function () { return card('get'); })
+      .then(function (o2) { return 'ok\n' + getLine(o2, 'on='); });
+    return out;
+  }).then(function (out) {
     busy = false;
     if (out.indexOf('ok') !== 0) { show(out.replace(/^error: /, 'Ошибка: '), true); return; }
     cardLine = getLine(out, 'on=');
@@ -416,11 +458,11 @@ function browseDir(dir) {
       onKey: function (key, it) {
         var up = function () { if (isRoot) browseRoots(); else browseDir(dir.slice(0, dir.lastIndexOf('/')) || '/'); };
         if (key === 'Back') { up(); return; }
-        if (key === 'SoftLeft' || (key === 'Enter' && it.k === 'here')) { cs.dir = dir; cs.sel = 2; cardDraw(); return; }
+        if (key === 'SoftLeft' || (key === 'Enter' && it.k === 'here')) { cs.dir = dir; cs.sel = 3; cardDraw(); return; }
         if (key !== 'Enter') return;
         if (it.k === 'up') up();
         else if (it.k === 'd') browseDir(dir + '/' + it.name);
-        else if (it.k === 'f') { cs.dir = dir; cs.name = it.name; cs.mb = it.mb; cs.sel = 3; cardDraw(); }
+        else if (it.k === 'f') { cs.dir = dir; cs.name = it.name; cs.mb = it.mb; cs.sel = 4; cardDraw(); }
       }
     });
   }, fail);

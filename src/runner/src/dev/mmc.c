@@ -19,7 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <linux/fs.h>
 #include <time.h>
 #include <unistd.h>
 #include "dev.h"
@@ -78,6 +80,7 @@ static struct {
     uint32_t dsrc_len;
     unsigned dcmd;
     bool dirty;
+    bool blk;                  /* raw block device (the Nokia's microSD, el71.sh card source sd): O_DIRECT|O_EXCL */
     htimer_t *flush_timer;
 } card = { .fd = -1 };
 
@@ -143,36 +146,84 @@ static void card_reset(void)
     card.dmode = D_NONE;
 }
 
+static void card_gone(const char *what, int err);
+static bool card_dead_errno(int e);
+
 static void card_flush(void *o)
 {
     if (card.fd >= 0 && card.dirty) {
-        if (fdatasync(card.fd) < 0) LOGW("mmc", "fdatasync %s: %s", card.path, strerror(errno));
+        if (fdatasync(card.fd) < 0) {
+            int e = errno;
+            LOGW("mmc", "fdatasync %s: %s", card.path, strerror(e));
+            if (card.blk && card_dead_errno(e)) { card_gone("flush", e); return; }
+        }
         card.dirty = false;
     }
 }
+
+/* the raw card failed (removed from the Nokia while EL71 runs, or dead): the slot becomes empty, so every later
+ * command times out as without a card; the firmware reports its own read/write errors.  Never fatal. */
+static void card_gone(const char *what, int err)
+{
+    if (card.fd < 0) return;
+    LOGE("mmc", "%s on %s: %s -> card removed (4:\\ gone until the next EL71 start)", what, card.path, strerror(err));
+    close(card.fd);
+    card.fd = -1;
+    card.dirty = false;
+    card.dmode = D_NONE;
+    st.errors++;
+}
+static bool card_dead_errno(int e) { return e == ENOMEDIUM || e == ENODEV || e == ENXIO || e == EIO; }
 
 int mmc_attach(const char *path)
 {
     if (card.fd >= 0) { card_flush(NULL); close(card.fd); card.fd = -1; }
     card.path = path;
+    card.blk = false;
     if (!path) return 0;
-    int fd = open(path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) { int e = errno; LOGE("mmc", "card image %s: %s (slot stays empty)", path, strerror(e)); return -e; }
     struct stat sb;
-    if (fstat(fd, &sb) < 0 || sb.st_size < (off_t)MMC_MIN_MB << 20) {
-        LOGE("mmc", "card image %s: too small (%lld bytes; at least %u MB), slot stays empty", path,
-             (long long)sb.st_size, MMC_MIN_MB);
+    if (stat(path, &sb) < 0) { int e = errno; LOGE("mmc", "card %s: %s (slot stays empty)", path, strerror(e)); return -e; }
+    uint64_t size = (uint64_t)sb.st_size;
+    int fd;
+    if (S_ISBLK(sb.st_mode)) {
+        /* raw card: O_EXCL = refused (EBUSY) while the card or one of its partitions is mounted (KaiOS/vold), and
+         * nobody can mount it while EL71 holds it; O_DIRECT = no page cache, errors (card pulled) seen at once */
+        fd = open(path, O_RDWR | O_EXCL | O_DIRECT | O_CLOEXEC);
+        if (fd < 0) {
+            int e = errno;
+            LOGE("mmc", "SD card %s: %s%s (slot stays empty)", path, strerror(e),
+                 e == EBUSY ? " - still mounted by KaiOS?" : "");
+            return -e;
+        }
+        if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
+            int e = errno; LOGE("mmc", "SD card %s: size: %s (slot stays empty)", path, strerror(e)); close(fd); return -e;
+        }
+        if (size > (uint64_t)MMC_MAX_MB << 20) {
+            LOGE("mmc", "SD card %s: %llu MB, EL71 handles at most %u MB (SDSC), slot stays empty", path,
+                 (unsigned long long)(size >> 20), MMC_MAX_MB);
+            close(fd);
+            return -EFBIG;
+        }
+        card.blk = true;
+    } else {
+        fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) { int e = errno; LOGE("mmc", "card image %s: %s (slot stays empty)", path, strerror(e)); return -e; }
+    }
+    if (size < (uint64_t)MMC_MIN_MB << 20) {
+        LOGE("mmc", "card %s: too small (%llu bytes; at least %u MB), slot stays empty", path,
+             (unsigned long long)size, MMC_MIN_MB);
         close(fd);
         return -EINVAL;
     }
     card.fd = fd;
-    card.size = (uint64_t)sb.st_size;
+    card.size = size;
     if (card.size > (uint64_t)MMC_MAX_MB << 20)
         LOGW("mmc", "card image %s: %llu MB, only the first %u MB are visible (SDSC limit)", path,
              (unsigned long long)(card.size >> 20), MMC_MAX_MB);
     card_make_regs();
     card_reset();
-    LOGI("mmc", "memory card 4:\\ = %s (%llu MB)", path, (unsigned long long)(card.size >> 20));
+    LOGI("mmc", "memory card 4:\\ = %s (%s, %llu MB)", path, card.blk ? "SD card of the Nokia, raw" : "image",
+         (unsigned long long)(card.size >> 20));
     return 0;
 }
 
@@ -373,7 +424,7 @@ static struct {
     bool irq, cmd_pending, read_armed, data_active, data_read;
     uint32_t dlen, dpos;
     htimer_t *cmd_timer;
-    uint8_t buf[65536];
+    uint8_t buf[65536] __attribute__((aligned(4096)));   /* O_DIRECT on a raw card */
 } mci;
 
 static void mci_update_irq(void)
@@ -398,12 +449,20 @@ static void mci_write_back(void)
     if (card.fd < 0 || card.dmode != D_WRITE) { mci.status |= MCI_STATUS_DATACRCFAIL; return; }
     uint32_t n = mci.dlen;
     if (card.daddr + n > card.size) n = card.daddr < card.size ? (uint32_t)(card.size - card.daddr) : 0;
-    ssize_t w = n ? pwrite(card.fd, mci.buf, n, (off_t)card.daddr) : 0;
-    if (w != (ssize_t)n) {
-        LOGE("mmc", "write %u bytes at %llu to %s: %s", n, (unsigned long long)card.daddr, card.path,
-             w < 0 ? strerror(errno) : "short write");
+    if (card.blk && ((card.daddr | n) & 511)) {
+        LOGE("mmc", "write %u bytes at %llu: not whole sectors (raw card), refused", n, (unsigned long long)card.daddr);
         mci.status |= MCI_STATUS_DATACRCFAIL;
         st.errors++;
+        n = 0;
+    }
+    ssize_t w = n ? pwrite(card.fd, mci.buf, n, (off_t)card.daddr) : 0;
+    if (w != (ssize_t)n) {
+        int e = w < 0 ? errno : EIO;
+        LOGE("mmc", "write %u bytes at %llu to %s: %s", n, (unsigned long long)card.daddr, card.path,
+             w < 0 ? strerror(e) : "short write");
+        mci.status |= MCI_STATUS_DATACRCFAIL;
+        st.errors++;
+        if (card.blk && card_dead_errno(e)) { card_gone("write", e); return; }
     }
     MLOG("W lba %llu x%u CMD%u", (unsigned long long)(card.daddr >> 9), mci.dlen >> 9, card.dcmd);
     card.daddr += mci.dlen;
@@ -437,13 +496,22 @@ static void mci_data_start(void)
         } else {
             uint32_t n = mci.dlen;
             if (card.daddr + n > card.size) n = card.daddr < card.size ? (uint32_t)(card.size - card.daddr) : 0;
+            if (card.blk && ((card.daddr | n) & 511)) {
+                LOGE("mmc", "read %u bytes at %llu: not whole sectors (raw card), refused", n,
+                     (unsigned long long)card.daddr);
+                n = 0;
+                mci.status |= MCI_STATUS_DATACRCFAIL;
+                st.errors++;
+            }
             ssize_t r = n ? pread(card.fd, mci.buf, n, (off_t)card.daddr) : 0;
             if (r < 0) {
+                int e = errno;
                 LOGE("mmc", "read %u bytes at %llu from %s: %s", n, (unsigned long long)card.daddr, card.path,
-                     strerror(errno));
+                     strerror(e));
                 mci.status |= MCI_STATUS_DATACRCFAIL;
                 st.errors++;
                 r = 0;
+                if (card.blk && card_dead_errno(e)) card_gone("read", e);
             }
             if ((uint32_t)r < mci.dlen) memset(mci.buf + r, 0, mci.dlen - (uint32_t)r);
             MLOG("R lba %llu x%u CMD%u", (unsigned long long)(card.daddr >> 9), mci.dlen >> 9, card.dcmd);
@@ -699,6 +767,11 @@ int mmc_format(const char *path, unsigned mb, int force)
     }
     if (clusters < 4085 || clusters > 65524) { LOGE("mmc", "%u MB: no FAT16 layout (%u clusters)", mb, clusters); return -EINVAL; }
 
+    struct stat sb;
+    if (stat(path, &sb) == 0 && !S_ISREG(sb.st_mode)) {   /* never a raw card (/dev/block/...): no truncate/unlink */
+        LOGE("mmc", "%s is not a regular file: not formatted", path);
+        return -EINVAL;
+    }
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | (force ? O_TRUNC : O_EXCL), 0644);
     if (fd < 0) { int e = errno; LOGE("mmc", "create %s: %s", path, strerror(e)); return -e; }
     int rc = 0;

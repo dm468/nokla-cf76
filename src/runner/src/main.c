@@ -83,6 +83,7 @@ static void usage(void)
             "  --bootmode[=PORT] flash mode (\"Режим прошивки\"): BROM serial boot + Chaos loader on tcp 127.0.0.1:PORT\n"
             "                    (default $EL71_CABLE or 2771) for siepatcher / V_Klay, on the working copy (bootmode.h)\n"
             "  --mmc FILE        memory card 4:\\ = raw disk image FILE (MBR + FAT16, <= 2 GB; see mmc.h)\n"
+            "                    or a raw block device (the Nokia's microSD /dev/block/mmcblk1, unmounted)\n"
             "  --mmc-format MB   with --mmc: create FILE as an empty formatted card of MB megabytes and exit\n"
             "                    (refuses an existing file; --mmc-format MB,force overwrites)\n"
             "  -v / -vv          debug / trace logging\n"

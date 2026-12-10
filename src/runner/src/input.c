@@ -13,6 +13,8 @@ static key_sink_fn key_sink;
 static switch_sink_fn sw_sink;
 static key_filter_fn key_filter;
 static xbox_hook_fn xbox_hook;
+static ovl_alive_fn ovl_alive;
+static int menu_route = -1;                  /* EKEY_MENU_OVL: route of the press (0 key, 1 overlay), -1 none */
 
 void input_set_sink(key_sink_fn fn) { key_sink = fn; }
 void input_set_key_filter(key_filter_fn fn) { key_filter = fn; }
@@ -20,6 +22,8 @@ key_filter_fn input_get_key_filter(void) { return key_filter; }
 void input_set_switch_sink(switch_sink_fn fn) { sw_sink = fn; }
 void input_set_xbox_hook(xbox_hook_fn fn) { xbox_hook = fn; }
 xbox_hook_fn input_get_xbox_hook(void) { return xbox_hook; }
+void input_set_ovl_alive(ovl_alive_fn fn) { ovl_alive = fn; }
+ovl_alive_fn input_get_ovl_alive(void) { return ovl_alive; }
 
 static void push(int kind, int code, int val)
 {
@@ -44,6 +48,17 @@ int input_poll(void)
         __atomic_store_n(&q_tail, t + 1, __ATOMIC_RELEASE);
         if (kind == 0) {
             if (code == EKEY_XBOX) { if (xbox_hook) xbox_hook(val); n++; continue; }   /* never the keypad model */
+            if (code == EKEY_MENU_OVL) {     /* Nokia Menu: overlay trigger, or the left soft key without a daemon */
+                if (val) {
+                    if (menu_route >= 0) { n++; continue; }                  /* second press without a release */
+                    menu_route = xbox_hook && ovl_alive && ovl_alive();
+                    LOGD("input", "Menu -> %s", menu_route ? "overlay" : "left soft key (no overlay daemon)");
+                } else if (menu_route < 0) { n++; continue; }                /* release of a press not seen */
+                int route = menu_route;
+                if (!val) menu_route = -1;
+                if (route) { xbox_hook(val); n++; continue; }
+                code = EKEY_MENU_FALLBACK;
+            }
             if (key_filter && key_filter(code, val)) { n++; continue; }   /* taken by the runner (thread F) */
             if (key_sink) key_sink(code, val);
             else LOGW("input", "key %03x %s dropped: no keypad model", code, val ? "down" : "up");
@@ -67,6 +82,7 @@ static const struct { const char *name; int code; } names[] = {
     { "#", EKEY_HASH }, { "HASH", EKEY_HASH },
     { "END_CALL", EKEY_END_CALL }, { "END", EKEY_END_CALL }, { "POWER", EKEY_END_CALL }, { "CAMERA", EKEY_CAMERA },
     { "PTT", EKEY_PTT }, { "VOL_UP", EKEY_VOL_UP }, { "VOL_DOWN", EKEY_VOL_DOWN }, { "XBOX", EKEY_XBOX },
+    { "MENU", EKEY_MENU_OVL },
 };
 
 int key_from_name(const char *name)

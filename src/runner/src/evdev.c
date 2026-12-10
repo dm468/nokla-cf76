@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -45,14 +46,40 @@ static const struct { uint16_t lin; int el71; const char *what; } map[] = {
     { KEY_OK, EKEY_NAV_CENTER, "OK (d-pad centre)" },
     { KEY_OPTION, EKEY_SOFT_LEFT, "left soft key" }, { KEY_INFO, EKEY_SOFT_RIGHT, "right soft key" },
     { KEY_SEND, EKEY_SEND, "green call" }, { KEY_POWER, EKEY_END_CALL, "red END/POWER" },
-    { KEY_BACK, EKEY_PLAY_PAUSE, "back (C)" }, { KEY_MENU, EKEY_MUSIC, "menu" },
+    { KEY_BACK, EKEY_PLAY_PAUSE, "back (C)" }, { KEY_MENU, EKEY_MENU_OVL, "menu (overlay trigger; left soft key without a daemon; EL71_MENU_KEY=music: MUSIC)" },
     { KEY_VOLUMEUP, EKEY_VOL_UP, "volume +" }, { KEY_VOLUMEDOWN, EKEY_VOL_DOWN, "volume -" },
     { KEY_PROG1, EKEY_CAMERA, "side key (PROG1)" },
     { KEY_HOMEPAGE, EKEY_XBOX, "Xbox button (test hook: evinj xbox; the Nokia has no such key)" },
 };
 
+/* the Nokia Menu key: EL71_MENU_KEY = overlay (default: input.h EKEY_MENU_OVL = the game overlay, or the left
+ * soft key while no overlay daemon polls), music (EKEY_MUSIC: the firmware's media app opens over anything; the
+ * old mapping), lsoft (always the left soft key).  Read at the first Menu press; tests: evdev_set_menu_key(). */
+static int menu_key = -1;
+
+int evdev_set_menu_key(const char *mode)
+{
+    if (!mode || !*mode || !strcasecmp(mode, "overlay") || !strcasecmp(mode, "ovl")) menu_key = EKEY_MENU_OVL;
+    else if (!strcasecmp(mode, "music") || !strcasecmp(mode, "media")) menu_key = EKEY_MUSIC;
+    else if (!strcasecmp(mode, "lsoft") || !strcasecmp(mode, "soft")) menu_key = EKEY_SOFT_LEFT;
+    else {
+        LOGW("evdev", "EL71_MENU_KEY=%s: unknown (overlay, music, lsoft); overlay", mode);
+        menu_key = EKEY_MENU_OVL;
+        return -1;
+    }
+    return 0;
+}
+
 int evdev_map_key(unsigned code)
 {
+    if (code == KEY_MENU) {
+        if (menu_key < 0) {
+            evdev_set_menu_key(getenv("EL71_MENU_KEY"));
+            LOGI("evdev", "Menu key -> %s", menu_key == EKEY_MUSIC ? "EL71 MUSIC (EL71_MENU_KEY=music)" :
+                 menu_key == EKEY_SOFT_LEFT ? "EL71 left soft key" : "game overlay (left soft key without a daemon)");
+        }
+        return menu_key;
+    }
     for (size_t i = 0; i < ARRAY_SIZE(map); i++)
         if (map[i].lin == code) return map[i].el71;
     return -1;

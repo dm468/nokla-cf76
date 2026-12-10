@@ -37,6 +37,9 @@ TEST(mmc_card)
     CHECK(fd >= 0);
     close(fd);
     CHECK(mmc_format(path, 32, 0) < 0);            /* exists: refused */
+    CHECK(mmc_format("/dev/null", 32, 1) < 0);     /* not a regular file (a raw card): never truncated/unlinked */
+    CHECK(mmc_attach("/dev/null") < 0);            /* char device: size 0 -> too small, slot stays empty */
+    CHECK(!mmc_card_present());
     CHECK_EQ(mmc_format(path, 32, 1), 0);
     CHECK_EQ(mmc_attach(path), 0);
     CHECK(mmc_card_present());

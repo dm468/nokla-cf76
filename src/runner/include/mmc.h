@@ -9,6 +9,10 @@
  * reads, after the response for writes; MASK0 = 0x45 (response) for data commands, the firmware then waits for the
  * DMA TC as well.  No card-detect interrupt on HW id 0x28: card presence = "the card answers at the boot scan".
  *
+ * --mmc may also name a raw block device (the Nokia's microSD, /dev/block/mmcblk1): opened O_EXCL (refused while
+ * mounted; KaiOS cannot mount it meanwhile) + O_DIRECT, size by BLKGETSIZE64 (<= 2 GB), whole-sector I/O only; an I/O
+ * error (card pulled out) empties the slot instead of failing.
+ *
  * The image is never read into RAM: pread/pwrite per transfer (<= 64 KB, DATALENGTH is 16 bit), fdatasync 2 s after
  * the last write and at exit.  Without --mmc the slot is empty (every command with response times out). */
 #pragma once

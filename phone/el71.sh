@@ -17,8 +17,9 @@
 #   hook-on|off    install / remove the boot hook that starts the helper daemon el71d (for the KaiOS app icon):
 #                  /data/local/service/updater/updater-daemon is renamed to updater-daemon.el71n-orig and replaced by
 #                  a 3-line script that starts el71d and execs the original.  hook-off puts the original back.
-#   card get|roots|ls DIR|set ON MB PATH|create [force]
-#                  memory card 4:\ (runner --mmc, dev/mmc.c): settings in $P/mmc.conf (MMC_ON, MMC_MB, MMC_PATH; default off,
+#   card get|roots|ls DIR|set ON MB PATH|create [force]|source [image|sd [ON]]|sd
+#                  memory card 4:\ (runner --mmc, dev/mmc.c): settings in $P/mmc.conf (MMC_ON, MMC_MB, MMC_PATH, MMC_SRC;
+#                  MMC_SRC=sd: the Nokia's own microSD itself, raw (sd.sh: KaiOS unmounts it while EL71 runs); default off,
 #                  256 MB, $P/mmc.img).  Image = raw disk (MBR + FAT16) created by el71run --mmc-format at the first start
 #                  (or 'card create').  Only paths under /data/ or a mounted /mnt/media_rw/<id> (microSD of the Nokia),
 #                  ending in .img, characters A-Z a-z 0-9 . _ - + /.  A missing folder / unmounted microSD at start: EL71
@@ -65,8 +66,9 @@ kaios() { echo "b2g=$(getprop init.svc.b2g) composer=$(getprop init.svc.vendor.h
 CONF=$P/mmc.conf
 conf_get() { sed -n "s/^$1=//p" $CONF 2>/dev/null | head -1; }
 card_load() {
-    MMC_ON=$(conf_get MMC_ON); MMC_MB=$(conf_get MMC_MB); MMC_PATH=$(conf_get MMC_PATH)
+    MMC_ON=$(conf_get MMC_ON); MMC_MB=$(conf_get MMC_MB); MMC_PATH=$(conf_get MMC_PATH); MMC_SRC=$(conf_get MMC_SRC)
     case "$MMC_ON" in 1) ;; *) MMC_ON=0 ;; esac
+    case "$MMC_SRC" in sd) ;; *) MMC_SRC=image ;; esac
     case "$MMC_MB" in ''|*[!0-9]*) MMC_MB=256 ;; esac
     [ -n "$MMC_PATH" ] || MMC_PATH=$P/mmc.img
 }
@@ -101,7 +103,12 @@ card_info() {
         [ -f "$MMC_PATH" ] && { EX=1; SZ=$(fsize_mb "$MMC_PATH"); }
         FR=$(free_mb "$D"); MX=$(max_mb "$D" "$MMC_PATH"); FS=$(fs_of "$D")
     fi
-    echo "on=$MMC_ON mb=$MMC_MB path=$MMC_PATH avail=$AV exists=$EX size_mb=$SZ free_mb=$FR max_mb=$MX fs=$FS"
+    echo "on=$MMC_ON mb=$MMC_MB path=$MMC_PATH avail=$AV exists=$EX size_mb=$SZ free_mb=$FR max_mb=$MX fs=$FS src=$MMC_SRC $(sd_info)"
+}
+# the Nokia's microSD (sd.sh info), keys prefixed sd_: sd=0 | sd=1 sd_dev=... sd_mb=... sd_mounted=0|1 sd_fs=...
+sd_info() { sh $P/sd.sh info 2>/dev/null | sed 's/ \([a-z]\)/ sd_\1/g'; }
+card_save() {  # ON MB PATH SRC
+    printf 'MMC_ON=%s\nMMC_MB=%s\nMMC_PATH=%s\nMMC_SRC=%s\n' "$1" "$2" "$3" "$4" > $CONF.tmp && mv -f $CONF.tmp $CONF
 }
 card_create() {  # [force]: image per mmc.conf
     card_load
@@ -123,6 +130,17 @@ card_create() {  # [force]: image per mmc.conf
 card_start_arg() {
     card_load
     if [ "$MMC_ON" != 1 ]; then echo "card off" > $OUT/card.txt; return; fi
+    if [ "$MMC_SRC" = sd ]; then
+        # raw microSD of the Nokia: runh.sh unmounts it from KaiOS (sd.sh release, after b2g stopped) and refuses to
+        # start if that fails; KaiOS mounts it again after EL71 (runh.sh restore / wd.sh / stop: sd.sh giveback)
+        SD=$(sh $P/sd.sh dev)
+        if [ -z "$SD" ]; then echo "card NOT inserted: no microSD in the Nokia (source sd)" > $OUT/card.txt; return; fi
+        SMB=$(( $(cat /sys/block/${SD##*/}/size) / 2048 ))
+        if [ $SMB -gt 2048 ]; then echo "card NOT used: microSD $SMB MB > 2048 MB (EL71 limit)" > $OUT/card.txt; return; fi
+        echo "card $SD (microSD of the Nokia, $SMB MB, raw)" > $OUT/card.txt
+        echo "--mmc $SD"
+        return
+    fi
     D=${MMC_PATH%/*}; AV=$(dir_state "$D")
     if [ "$AV" != ok ]; then echo "card NOT inserted: folder $D not available ($AV)" > $OUT/card.txt; return; fi
     if [ ! -f "$MMC_PATH" ]; then
@@ -138,7 +156,7 @@ start)
     # session limit in hours; 0 (default, user 2026-12-09) = no limit
     H=${2:-0}
     if [ "$H" -gt 0 ] 2>/dev/null; then TO=$((H * 3600)); else H=0; TO=315360000; fi
-    for f in el71run runh.sh wd.sh hle.tsv img/el71-native.bin img/patches.bin img/el71-native.bin.esn; do
+    for f in el71run runh.sh wd.sh sd.sh hle.tsv img/el71-native.bin img/patches.bin img/el71-native.bin.esn; do
         [ -f $P/$f ] || { echo "el71: $P/$f missing (run tools/el71-phone.sh install on the PC)"; exit 1; }
     done
     mkdir -p $OUT
@@ -188,7 +206,9 @@ start)
     # tests: EL71_WORK=FILE = another flash working copy (e.g. a copy of user.work in /data/local/tmp), so a test session
     # never writes the user's settings/files
     WORK=${EL71_WORK:-$P/user.work}
-    MIC=$MIC SND=$SND FB=1 EVDEV=1 OOM_ADJ=0 setsid nohup sh $P/runh.sh $NAME none $TO --flash-work $WORK --hw sys $MMCA $EL71_ARGS \
+    # raw microSD: runh.sh takes it from KaiOS after b2g is down (EL71_SDCARD=1)
+    case "$MMCA" in "--mmc /dev/block/"*) SDC=1 ;; *) SDC=0 ;; esac
+    EL71_SDCARD=$SDC MIC=$MIC SND=$SND FB=1 EVDEV=1 OOM_ADJ=0 setsid nohup sh $P/runh.sh $NAME none $TO --flash-work $WORK --hw sys $MMCA $EL71_ARGS \
         </dev/null >/dev/null 2>&1 &
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
         sleep 1
@@ -264,6 +284,8 @@ stop)
     if ! pgrep -f "runh.sh $NAME" >/dev/null && ! running; then
         [ "$(getprop init.svc.vendor.hwcomposer-2-1)" = running ] || { start vendor.hwcomposer-2-1; sleep 1; }
         [ "$(getprop init.svc.b2g)" = running ] || start b2g
+        # raw microSD still taken from KaiOS (runh.sh killed before its restore): mount it again
+        [ -f $OUT/sd.held ] && sh $P/sd.sh giveback $OUT >> $OUT/wrapper.log 2>&1
     fi
     echo el71n > /sys/power/wake_unlock 2>/dev/null
     echo "el71: stopped, $(kaios)"
@@ -315,9 +337,22 @@ card)
             MX=$(max_mb "${PTH%/*}")
             [ "$MB" -le "$MX" ] || { echo "error: $MB MB do not fit ($MX MB max here)"; exit 1; }
         fi
-        printf 'MMC_ON=%s\nMMC_MB=%s\nMMC_PATH=%s\n' "$ON" "$MB" "$PTH" > $CONF.tmp && mv -f $CONF.tmp $CONF
+        card_load; card_save "$ON" "$MB" "$PTH" "$MMC_SRC"
         echo "ok"; card_info
         ;;
+    source) # image (card image file, default) | sd (the Nokia's microSD itself, raw); next EL71 start
+        card_load
+        case "${3:-get}" in
+        image|sd)
+            ON=${4:-$MMC_ON}   # optional: card on/off in the same call (the sd source has no path/size to 'set')
+            case "$ON" in 0|1) ;; *) echo "error: card source image|sd [0|1]"; exit 1 ;; esac
+            card_save "$ON" "$MMC_MB" "$MMC_PATH" "$3"; MMC_SRC=$3; MMC_ON=$ON ;;
+        get) ;;
+        *) echo "error: card source [image|sd]"; exit 1 ;;
+        esac
+        echo "source $MMC_SRC on=$MMC_ON $(sd_info)"
+        ;;
+    sd) sh $P/sd.sh info ;;
     create)
         if running; then echo "error: EL71 is running (the image is in use)"; exit 1; fi
         card_create "${3:-}"
@@ -366,7 +401,7 @@ card)
         esac
         if [ -f $P/NO_CABLE ]; then echo "cable off"; else echo "cable auto"; fi
         ;;
-    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|dsp [on|off]|mem [on|off|set ELF JAVA]|cable [auto|off]|gsm [on|off]"; exit 1 ;;
+    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|source [image|sd]|sd|dsp [on|off]|mem [on|off|set ELF JAVA]|cable [auto|off]|gsm [on|off]"; exit 1 ;;
     esac
     ;;
 pad-pair)
@@ -393,5 +428,5 @@ hook-off)
     else echo "el71: boot hook not installed"; fi
     ;;
 *)
-    sed -n '2,24p' $0; exit 1 ;;
+    sed -n '2,26p' $0; exit 1 ;;
 esac

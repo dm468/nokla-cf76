@@ -143,6 +143,46 @@ TEST(ovl_trigger_grab_frame)
     CHECK_EQ(call(0x7FFu, 0, 0, 0), -RSVC_ENOSYS);
 }
 
+/* the Nokia Menu key (EKEY_MENU_OVL): the overlay trigger while a daemon polls, else the EL71 left soft key */
+TEST(ovl_menu_key)
+{
+    rsvc_ovl_test_reset();
+    rsvc_info_t *inf = P(REQ);
+    memset(inf, 0, sizeof *inf);
+    inf->size = sizeof *inf;
+    call(RSVC_PROBE, REQ, 0, 0);
+    CHECK_EQ(key_from_name("MENU"), EKEY_MENU_OVL);
+    input_set_sink(spy_sink);
+    sink_hits = 0;
+    paint(21);
+    /* no daemon polled: the left soft key, down and up */
+    key_event(EKEY_MENU_OVL, 1); key_event(EKEY_MENU_OVL, 0);
+    input_poll();
+    CHECK_EQ(sink_hits, 2);
+    CHECK_EQ(sink_last, EKEY_SOFT_LEFT);
+    CHECK_EQ(call(RSVC_OVL_POLL, 0, 0, 0), 0);              /* the press was not counted for the overlay */
+    /* daemon polling: open (counted; press and release never reach the keypad) */
+    sink_hits = 0;
+    key_event(EKEY_MENU_OVL, 1);
+    input_poll();
+    CHECK_EQ(call(RSVC_OVL_POLL, 0, 0, 0), 1);
+    CHECK_EQ(call(RSVC_OVL_GRAB, 1, 0, 0), 0);
+    key_event(EKEY_MENU_OVL, 0);
+    input_poll();
+    CHECK_EQ(sink_hits, 0);
+    /* while open: Menu again = close */
+    key_event(EKEY_MENU_OVL, 1); key_event(EKEY_MENU_OVL, 0);
+    input_poll();
+    CHECK_EQ(sink_hits, 0);
+    CHECK_EQ(call(RSVC_OVL_POLL, 0, 0, 0), 1);
+    CHECK_EQ(call(RSVC_OVL_GRAB, 0, 0, 0), 0);
+    /* a stray release without its press: dropped */
+    key_event(EKEY_MENU_OVL, 0);
+    input_poll();
+    CHECK_EQ(sink_hits, 0);
+    keypad_attach();
+}
+
 TEST(ovl_volume)
 {
     rsvc_ovl_test_reset();

@@ -30,6 +30,12 @@ enum el71_key {
      * input_poll() hands it to the Xbox hook (thread F).  Sources: dev/btpad.c (always, even with the pad's EL71 keys
      * off), pad.map "BUTTON=XBOX", evdev KEY_HOMEPAGE (test hook: evinj "xbox"), scenario "key XBOX". */
     EKEY_XBOX = 0x200,
+    /* not an EL71 key either: the Nokia's Menu key (evdev KEY_MENU, scenario "key MENU").  input_poll() decides at
+     * the press: an overlay daemon polled within 5 s (the alive hook) -> the Xbox hook, exactly like EKEY_XBOX (opens
+     * and closes the overlay); else the EL71 left soft key (the release follows the press).  EL71_MENU_KEY=music in
+     * evdev.c sends EKEY_MUSIC instead (the old mapping: the firmware's media app on top of anything). */
+    EKEY_MENU_OVL = 0x201,
+    EKEY_MENU_FALLBACK = EKEY_SOFT_LEFT,
 };
 
 void key_event(int code, int down);          /* any thread */
@@ -53,4 +59,8 @@ int key_from_name(const char *name);
 
 typedef void (*xbox_hook_fn)(int down);
 void input_set_xbox_hook(xbox_hook_fn fn);   /* dev/rsvc_ovl.c */
-xbox_hook_fn input_get_xbox_hook(void);      /* tests: save / restore */         /* "NAV_UP", "1", "SOFT_LEFT"... -> code, -1 if unknown */
+xbox_hook_fn input_get_xbox_hook(void);      /* tests: save / restore */
+/* nonzero = an overlay daemon is polling (EKEY_MENU_OVL goes to the Xbox hook); dev/rsvc_ovl.c */
+typedef int (*ovl_alive_fn)(void);
+void input_set_ovl_alive(ovl_alive_fn fn);
+ovl_alive_fn input_get_ovl_alive(void);      /* tests */         /* "NAV_UP", "1", "SOFT_LEFT"... -> code, -1 if unknown */

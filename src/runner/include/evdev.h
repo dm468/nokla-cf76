@@ -33,6 +33,7 @@ void evdev_init(void);            /* main.c after ipc_init(); no-op without --ev
 /* --- exposed for tests (tests/test_evdev.c) --- */
 enum { EVR_KEYS = 1, EVR_FLIP = 2 };            /* role bits of a device */
 int  evdev_map_key(unsigned linux_code);        /* Linux KEY_* -> EL71 key (input.h), -1 = not mapped */
+int  evdev_set_menu_key(const char *mode);     /* Menu key mode (EL71_MENU_KEY): overlay|music|lsoft; NULL = overlay; -1 bad */
 int  evdev_role_for_name(const char *name, int *grab);   /* 0 = not ours */
 /* feed one EV_KEY event of a device with ROLE at time now_ns; returns 1 if the emergency exit fired */
 int  evdev_feed(int role, unsigned code, int value, uint64_t now_ns);

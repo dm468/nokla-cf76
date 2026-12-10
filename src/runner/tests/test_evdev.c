@@ -33,6 +33,16 @@ TEST(evdev_map)
     CHECK_EQ(evdev_map_key(KEY_VOLUMEUP), EKEY_VOL_UP);
     CHECK_EQ(evdev_map_key(249), -1);
     CHECK_EQ(evdev_map_key(KEY_A), -1);
+    /* Menu: the overlay trigger by default (EL71_MENU_KEY), music = the old EL71 MUSIC key, lsoft */
+    CHECK_EQ(evdev_set_menu_key(NULL), 0);
+    CHECK_EQ(evdev_map_key(KEY_MENU), EKEY_MENU_OVL);
+    CHECK_EQ(evdev_set_menu_key("music"), 0);
+    CHECK_EQ(evdev_map_key(KEY_MENU), EKEY_MUSIC);
+    CHECK_EQ(evdev_set_menu_key("lsoft"), 0);
+    CHECK_EQ(evdev_map_key(KEY_MENU), EKEY_SOFT_LEFT);
+    CHECK_EQ(evdev_set_menu_key("bogus"), -1);
+    CHECK_EQ(evdev_map_key(KEY_MENU), EKEY_MENU_OVL);
+    CHECK_EQ(evdev_map_key(KEY_BACK), EKEY_PLAY_PAUSE);
     int g = -1;
     CHECK_EQ(evdev_role_for_name("matrix_keypad", &g), EVR_KEYS); CHECK_EQ(g, 1);
     CHECK_EQ(evdev_role_for_name("qpnp_pon", &g), EVR_KEYS); CHECK_EQ(g, 1);
