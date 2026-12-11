@@ -38,16 +38,13 @@ typedef struct mmc_stats {
 } mmc_stats_t;
 const mmc_stats_t *mmc_get_stats(void);
 bool mmc_card_present(void);
-int mmc_card_kind(void);
-/* raw card only: flush + close the device (PATH = its path) / open it again (-errno: the slot stays empty) */
-int mmc_suspend(char *path, unsigned n);
-int mmc_resume(void);            /* 0 no card, 1 image file, 2 raw block device (the Nokia's microSD) */
+int mmc_card_kind(void);         /* 0 no card, 1 image file, 2 raw block device (the Nokia's microSD) */
 /* tests: insert (path) or remove (NULL) the card before the firmware scans */
 int mmc_attach(const char *path);
 
 
 /* the FAT partition of a raw disk (image file or block device): first MBR entry, or the whole disk when sector 0 is a
- * FAT boot sector (rsvc_ovl.c); a loop device over DEV at OFF (node made in /dev, LO_FLAGS_AUTOCLEAR).  0 or -errno */
+ * FAT boot sector (mmc_fs.c); a loop device over DEV at OFF (node made in /dev, LO_FLAGS_AUTOCLEAR).  0 or -errno */
 int mmc_part_find(const char *dev, uint64_t *off, uint64_t *size);
 int mmc_loop_attach(const char *dev, uint64_t off, uint64_t size, char *node, unsigned n, int *lfd_out);
 /* drive 4:\ as Linux files (mmc_fs.h): true while the card's blocks belong to the kernel's vfat, not the firmware */

@@ -19,6 +19,11 @@
 extern const char *modem_opt;
 
 enum { MODEM_SIM_UNKNOWN, MODEM_SIM_ABSENT, MODEM_SIM_PIN, MODEM_SIM_PUK, MODEM_SIM_READY, MODEM_SIM_ERROR };
+/* data registration type, from NAS GET_SERVING_SYSTEM: no PS attach -> NONE; else by the serving radio interface
+ * (LTE -> 4G, UMTS/TD-SCDMA -> 3G, GSM -> E if the cell's data capabilities list EDGE, else G), the data
+ * capability list when no radio interface is given */
+enum { MODEM_DATA_NONE, MODEM_DATA_G, MODEM_DATA_E, MODEM_DATA_3G, MODEM_DATA_4G };
+int qmi_data_type(int ps_attach, const uint8_t *rif, unsigned n_rif, const uint8_t *caps, unsigned n_caps);
 enum { MODEM_REG_NONE, MODEM_REG_HOME, MODEM_REG_SEARCHING, MODEM_REG_DENIED, MODEM_REG_UNKNOWN, MODEM_REG_ROAMING };
 
 typedef struct modem_status {
@@ -27,6 +32,8 @@ typedef struct modem_status {
     int pin_retries;
     int reg;                  /* MODEM_REG_* (CS domain) */
     int rat;                  /* QMI radio interface: 4 GSM, 5 UMTS, 8 LTE, 0 none */
+    int ps;                   /* QMI ps_attach_state: 0 unknown, 1 attached, 2 detached */
+    int data;                 /* MODEM_DATA_*: data registration type (status-bar icon, src/gsm/netrat.c) */
     unsigned mcc, mnc, mnc_len;
     char spn[33];             /* operator names (NAS GET_PLMN_NAME, GSM default alphabet/ASCII only) */
     char short_name[33], long_name[33];
@@ -103,6 +110,7 @@ int modem_sms_ack(uint32_t tid, bool ok, unsigned rp_cause);
 /* call audio through the Nokia's own voice path (src/gsm/voicepath.c, tools/phone/voice.sh); the bridge switches it
  * on while a call it may control (--modem ...,calls) is up */
 void modem_voice_path(bool on);
+void modem_voice_path_wait_off(int ms);   /* runner exit: block until call audio is really off */
 
 /* ---- QMI message helpers (pure functions, unit-tested in tests/test_modem.c) ---- */
 const uint8_t *qmi_tlv(const uint8_t *p, size_t n, uint8_t type, unsigned *len);

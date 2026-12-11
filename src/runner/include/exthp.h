@@ -17,5 +17,7 @@ static inline bool exthp_owns(uint32_t p) { return p - exthp_lo[0] < exthp_sz[0]
 
 /* swi.c: serve swilib number `num` (r0..r3 = args); true -> r0/pc already set (pc = ret, Thumb per `thumb`) */
 bool exthp_swi(cpu_regs_t *r, uint32_t num, uint32_t ret, bool thumb);
+/* free bytes of the ext heap (0 when off): what an ELF's GetFreeRamAvail returns; rsvc OVL_INFO (thread F) */
+uint32_t exthp_free(void);
 /* swi.c: svc 2 site inside the firmware free (A0092DA0) with r4 = ptr-12 -> free it and return from A0092D84 */
 bool exthp_fw_free_sexit(cpu_regs_t *r, uint32_t site);

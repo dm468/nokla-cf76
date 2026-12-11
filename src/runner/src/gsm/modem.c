@@ -84,17 +84,46 @@ int qmi_parse_sig_info(const uint8_t *p, size_t n, modem_status_t *s)
     return 0;
 }
 
-/* NAS GET_SERVING_SYSTEM (0x24) response */
+/* data registration type (modem.h): ps_attach 1 = attached; rif = QMI radio interfaces (4 GSM, 5 UMTS, 8 LTE,
+ * 9 TD-SCDMA); caps = data service capabilities (1 GPRS, 2 EDGE, 3 HSDPA, 4 HSUPA, 5 WCDMA, 9 GSM, 11 LTE,
+ * 12 HSDPA+, 13 DC-HSDPA+) */
+int qmi_data_type(int ps_attach, const uint8_t *rif, unsigned n_rif, const uint8_t *caps, unsigned n_caps)
+{
+    if (ps_attach != 1) return MODEM_DATA_NONE;
+    bool lte = false, umts = false, gsm = false, c_lte = false, c_3g = false, c_edge = false, c_gprs = false;
+    for (unsigned i = 0; i < n_rif; i++) {
+        lte |= rif[i] == 8;
+        umts |= rif[i] == 5 || rif[i] == 9;
+        gsm |= rif[i] == 4;
+    }
+    for (unsigned i = 0; i < n_caps; i++) {
+        c_lte |= caps[i] == 11;
+        c_3g |= caps[i] == 3 || caps[i] == 4 || caps[i] == 5 || caps[i] == 12 || caps[i] == 13;
+        c_edge |= caps[i] == 2;
+        c_gprs |= caps[i] == 1;
+    }
+    if (lte) return MODEM_DATA_4G;
+    if (umts) return MODEM_DATA_3G;
+    if (gsm) return c_edge ? MODEM_DATA_E : MODEM_DATA_G;
+    return c_lte ? MODEM_DATA_4G : c_3g ? MODEM_DATA_3G : c_edge ? MODEM_DATA_E : c_gprs ? MODEM_DATA_G : MODEM_DATA_NONE;
+}
+
+/* NAS GET_SERVING_SYSTEM (0x24) response: TLV 01 {reg, cs_attach, ps_attach, network, n, radio_if[n]},
+ * TLV 11 data service capabilities {n, cap[n]} */
 void qmi_parse_serving_system(const uint8_t *p, size_t n, modem_status_t *s)
 {
-    unsigned l;
-    const uint8_t *v = qmi_tlv(p, n, 0x01, &l);
+    unsigned l, lc = 0;
+    const uint8_t *v = qmi_tlv(p, n, 0x01, &l), *c = qmi_tlv(p, n, 0x11, &lc);
+    if (c && (lc < 1 || 1u + c[0] > lc)) c = NULL;
     if (v && l >= 5) {
         /* registration_state: 0 not registered, 1 registered, 2 searching, 3 denied, 4 unknown */
         s->reg = v[0] == 1 ? MODEM_REG_HOME : v[0] == 2 ? MODEM_REG_SEARCHING : v[0] == 3 ? MODEM_REG_DENIED :
                  v[0] == 0 ? MODEM_REG_NONE : MODEM_REG_UNKNOWN;
         if (s->reg == MODEM_REG_HOME && v[1] != 1) s->reg = MODEM_REG_SEARCHING;   /* CS not attached */
         s->rat = v[4] && l >= 6 ? v[5] : 0;
+        s->ps = v[2];
+        unsigned nr = v[4] <= l - 5 ? v[4] : l - 5;
+        s->data = qmi_data_type(v[2], v + 5, nr, c ? c + 1 : NULL, c ? c[0] : 0);
     }
     /* roaming indicator: 0 = roaming ON, 1 = OFF */
     if ((v = qmi_tlv(p, n, 0x10, &l)) && l >= 1 && v[0] == 0 && s->reg == MODEM_REG_HOME) s->reg = MODEM_REG_ROAMING;
@@ -395,6 +424,9 @@ static void poll_send(int svc, uint16_t msg, const uint8_t *tlv, unsigned len)
 static void status_changed(const modem_status_t *old)
 {
     modem_status_t *s = &M.st;
+    if (old->ps != s->ps || old->data != s->data || old->rat != s->rat)
+        LOGI("modem", "data: ps_attach %d, radio if %d -> %s", s->ps, s->rat,
+             (const char *[]){ "none", "G", "E", "3G", "4G" }[s->data >= 0 && s->data <= 4 ? s->data : 0]);
     if (old->reg != s->reg || old->mcc != s->mcc || old->mnc != s->mnc || old->bars != s->bars || old->sim != s->sim ||
         strcmp(old->long_name, s->long_name) || strcmp(old->spn, s->spn)) {
         modem_event_t e = { .kind = ME_STATUS };
@@ -807,7 +839,7 @@ static void *modem_thread(void *arg)
         /* call audio (Nokia voice path) only for calls this bridge may control */
         if (M.calls && voice_want != voice_on) { voice_on = voice_want; modem_voice_path(voice_on); }
     }
-    if (voice_on) modem_voice_path(false);
+    if (voice_on) { modem_voice_path(false); modem_voice_path_wait_off(3000); }
     return NULL;
 }
 

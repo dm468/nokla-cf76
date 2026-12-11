@@ -74,7 +74,7 @@ typedef int32_t (*rsvc_fn)(uint32_t op, uint32_t a1, uint32_t a2, uint32_t a3);
 #define RSVC_F_PAD     (1u << 5)  /* gamepad (0x600): a bonded BLE gamepad is configured on this Nokia */
 #define RSVC_F_OVL     (1u << 6)  /* game overlay (0x700): Xbox-button trigger, screenshots, screen recording */
 #define RSVC_F_PADMODE (1u << 7)  /* gamepad mode switch (0x602: direct / key emulation) */
-#define RSVC_F_OVLPEND (1u << 8)  /* OVL_INFO fills pend_shots / pend_videos */
+#define RSVC_F_OVLPEND (1u << 8)  /* retired 2026-12-11 (still set by rsvc.c): the files go to the card directly now */
 
 typedef struct {
     uint32_t size;          /* in: sizeof(rsvc_info_t) (the runner writes at most this much) */
@@ -307,43 +307,35 @@ typedef struct {
  * SHOT RSVC_SHOT_FROZEN saves exactly that frame, FRAME copies it for the overlay's background.
  * GRAB 1 while the overlay is open: the gamepad's EL71 keys are on even if a game switched them off (KEYS 0), and
  * PAD_STATE reports no buttons / centred sticks to the game; renewed by every POLL, it ends 3 s after the last one.
- * Files: the host folder EL71_OVL_DIR, default /data/media/0/EL71 (= /sdcard/EL71: KaiOS gallery / video
- * player, USB storage) when /data/media/0 exists, else "<elfdata>/EL71"; Screenshots/ and Videos/ inside it.
- * Names EL71_YYYYMMDD_HHMMSS.png / .avi (local time; _2, _3... on a clash). */
+ * Files (2026-12-11): straight onto the memory card when 4:\ is Linux files (mmc_fs.h, EL71_MMC_FS, the default):
+ * 4:\Pictures\ (screenshots) and 4:\Videos\ (recordings), the firmware's own folders - its file manager sees a new
+ * file at the next listing.  Otherwise (no card, EL71_MMC_FS=0, EL71_OVL_CARD=0) the host folder EL71_OVL_DIR,
+ * default /data/media/0/EL71 (= /sdcard/EL71) when /data/media/0 exists, else "<elfdata>/EL71", with Screenshots/
+ * and Videos/ inside it (sd.sh moveshots moves those onto the microSD after EL71 exits).  INFO .files_to says which.
+ * Names EL71_YYYYMMDD_HHMMSS.png / .avi (local time; _2, _3... on a clash).
+ * Retired (-ENOSYS, numbers not reused): 0x703 SHOT_READ, 0x708 PEND, 0x709 PEND_READ, 0x70A PEND_DONE,
+ * 0x70B CARD_WRITE (the "copy to the card" flow of the overlay before 2026-12-11). */
 #define RSVC_OVL_POLL      0x700u   /* a1 = 0.  r0 = Xbox-button presses since the last POLL (then reset) */
 #define RSVC_OVL_GRAB      0x701u   /* a1 = 1 overlay open / 0 closed.  r0 = 0 */
-#define RSVC_OVL_SHOT      0x702u   /* a1 = rsvc_ovl_file_t * (out, or 0), a2 = RSVC_SHOT_*.  PNG 240x320.  r0 = 0 */
-#define RSVC_OVL_SHOT_READ 0x703u   /* a1 = buf, a2 = len, a3 = offset: bytes of the last screenshot's file (to
-                                       copy it onto the EL71 card).  r0 = bytes (0 = end) / -ENOENT none */
+#define RSVC_OVL_SHOT      0x702u   /* a1 = rsvc_ovl_file_t * (out, or 0), a2 = RSVC_SHOT_*.  PNG 240x320.  r0 = 0 /
+                                       -ENOSPC (< 2 MB free) / -EIO.  .dir = "4:\Pictures" on the card, else the
+                                       host folder */
 #define RSVC_OVL_REC       0x704u   /* a1 = 1 start / 0 stop, a2 = time limit in s (0 = default 600, max 3600),
                                        a3 = rsvc_ovl_file_t * (out, or 0).  r0 = 0 / -EALREADY / -ENOSPC (less
-                                       than 200 MB free) / -EIO.  Start writes AVI (MJPEG 20 fps + PCM) */
+                                       than EL71_REC_MINFREE_MB free: default 20 MB on the card, 200 MB on the
+                                       Nokia) / -EIO.  Start writes AVI (MJPEG 20 fps + PCM); a recording stops by
+                                       itself at the time limit or when the space runs out (INFO .rec_end) */
 #define RSVC_OVL_INFO      0x705u   /* a1 = rsvc_ovl_info_t *.  r0 = 0 */
 #define RSVC_OVL_FRAME     0x706u   /* a1 = buf (240*320 RGB565, 153600 bytes), a2 = RSVC_OVLF_*: the frame frozen
                                        at the last press.  r0 = 0 */
 #define RSVC_OVL_VOLUME    0x707u   /* a1 = int32 steps of 3 dB (0 = query): the runner's master volume on top of
                                        everything EL71 plays (not in recordings).  r0 = dB: 0 full .. -45, -99 = mute */
-
-#define RSVC_OVL_PEND      0x708u   /* a1 = index, a2 = rsvc_ovl_pend_t * (out, or 0).  The files waiting in the overlay
-                                       folder for the memory card (Screenshots/ *.png, then Videos/ *.avi, each by
-                                       name; a running recording is not listed).  r0 = how many there are; the
-                                       entry is filled when index < r0.  -ENOSYS on runners before 2026-12-11 */
-#define RSVC_OVL_PEND_READ 0x709u   /* a1 = rsvc_ovl_pend_t * (in: kind, name, off), a2 = buf, a3 = len (<= 64 KB):
-                                       bytes of a waiting file (the overlay copies it onto 4:\ through the firmware's
-                                       file system).  r0 = bytes (0 = end) / -ENOENT / -EINVAL bad name */
-#define RSVC_OVL_PEND_DONE 0x70Au   /* a1 = rsvc_ovl_pend_t * (in: kind, name, bytes = what was written to 4:\): the
-                                       file is on the card now, the Nokia copy is deleted if its size == bytes.
-                                       r0 = 0 / -EINVAL size differs or bad name / -ENOENT / -EBUSY recording */
-
-#define RSVC_OVL_CARD_WRITE 0x70Bu  /* a1 = rsvc_ovl_cardw_t * (out).  The runner writes every waiting file itself onto
-                                       the card's FAT (EL71/Screenshots, EL71/Videos; kernel vfat in a private mount
-                                       of DEVp1 or a loop device at the MBR partition; raw microSD or image; the
-                                       firmware stopped meanwhile)
-                                       and deletes the Nokia copies.  The caller must have unmounted drive 4 in the
-                                       firmware first (MMC FS message 0x18, slot not mounted) and mounts it again
-                                       afterwards (0x17): the firmware then reads the new FAT / directories.
-                                       r0 = 0 (see the struct) / -EINVAL no card / -EIO device / -ENODEV the
-                                       kernel could not mount it (nothing written) */
+#define RSVC_OVL_PAD_PAIR  0x70Cu   /* a1 = seconds (10..600): look for a gamepad in pairing mode and pair it (the
+                                       runner's own BLE pairing, pad.bond; replaces the stored pad when one pairs);
+                                       0 = stop looking; RSVC_PAIR_FORGET = delete the stored pad (disconnects it).
+                                       r0 = 0 / -ENODEV no gamepad support (EL71_PAD=0, no Bluetooth).  Progress:
+                                       INFO .pad_pair_s, .pad_bonded, .pad_state */
+#define RSVC_PAIR_FORGET 0xFFFFFFFFu
 
 #define RSVC_SHOT_FROZEN 0u         /* the frame at the last Xbox-button press (the screen under the overlay) */
 #define RSVC_SHOT_NOW    1u         /* the panel right now */
@@ -353,13 +345,14 @@ typedef struct {
     uint32_t size;              /* in: sizeof(rsvc_ovl_file_t) */
     uint32_t bytes;             /* out: file size so far */
     char name[48];              /* out: file name, 0-terminated */
-    char dir[96];               /* out: host folder */
+    char dir[96];               /* out: folder: "4:\Pictures" / "4:\Videos" (on the card) or the host folder */
 } rsvc_ovl_file_t;
 
 #define RSVC_REC_OFF     0
 #define RSVC_REC_ON      1
 typedef struct {
-    uint32_t size;              /* in: sizeof(rsvc_ovl_info_t) */
+    uint32_t size;              /* in: sizeof(rsvc_ovl_info_t); out: the runner's size (fields past the caller's
+                                   size are not written; check .size before using fields added later) */
     uint32_t rec;               /* out: RSVC_REC_* */
     uint32_t rec_ms;            /* out: length of the current / last recording */
     uint32_t rec_frames;        /* out: video frames written */
@@ -368,41 +361,33 @@ typedef struct {
     int32_t rec_end;            /* out: why the last one ended: 0 STOP, -ETIMEDOUT limit, -ENOSPC disk, -EIO */
     uint32_t fps_x10;           /* out: panel frames per second x10 in the 2 s before the last press */
     uint32_t host_mem_kb;       /* out: Nokia MemAvailable */
-    uint32_t disk_free_mb;      /* out: free space in the overlay folder */
+    uint32_t disk_free_mb;      /* out: free space where new files go (.files_to) */
     int32_t pad_battery;        /* out: % or -1 */
     uint32_t pad_state;         /* out: RSVC_PAD_ST_* */
     int32_t volume_db;          /* out: as VOLUME */
     uint32_t audio;             /* out: 1 = the recording has a sound track (the EL71 mix) */
     uint32_t presses;           /* out: Xbox-button presses since the start */
-    uint32_t pend_shots;        /* out (RSVC_F_OVLPEND): .png files in the overlay folder's Screenshots/ = not yet
-                                   moved to the microSD (el71.sh / sd.sh moveshots does it after EL71 exits) */
-    uint32_t pend_videos;       /* out (RSVC_F_OVLPEND): .avi files in Videos/ (a running recording counts) */
+    uint32_t retired0[2];       /* were pend_shots / pend_videos (before 2026-12-11): 0 */
     uint32_t card;              /* out: what 4:\ is: RSVC_CARD_NONE (0, older runners too), _IMAGE, _SD (the Nokia's
-                                   microSD itself, raw passthrough) */
+                                   microSD) */
     uint32_t reserved[2];
+    /* 2026-12-11 (present when .size >= sizeof this struct) */
+    uint32_t files_to;          /* out: RSVC_FILES_* where SHOT / REC write now */
+    int32_t battery;            /* out: Nokia battery % (0..100) or -1 unknown */
+    uint32_t charging;          /* out: 1 charger connected */
+    uint32_t pad_pair_s;        /* out: seconds left of a pairing search (PAD_PAIR), 0 none */
+    uint32_t pad_bonded;        /* out: 1 a gamepad is paired (pad.bond) */
+    uint32_t ext_free_kb;       /* out: free KB of the runner's extra ELF heap (exthp, EL71_EXTHEAP_MB; 0 off) = what
+                                   an ELF's GetFreeRamAvail returns when it is on (SieHelper etc.) */
+    uint32_t ext_size_kb;       /* out: its size, 0 = off (the firmware's own heap: its GetFreeRamAvail A0092F9B) */
+    uint32_t reserved2[1];
 } rsvc_ovl_info_t;
 
 #define RSVC_CARD_NONE   0
 #define RSVC_CARD_IMAGE  1
 #define RSVC_CARD_SD     2
 
-#define RSVC_PEND_SHOT   0u         /* Screenshots/ *.png */
-#define RSVC_PEND_VIDEO  1u         /* Videos/ *.avi */
-typedef struct {
-    uint32_t size;              /* in: sizeof(rsvc_ovl_pend_t) */
-    uint32_t kind;              /* out (PEND) / in (READ, DONE): RSVC_PEND_* */
-    uint32_t bytes;             /* out (PEND): file size; in (DONE): bytes written to the card */
-    uint32_t off;               /* in (READ): file offset */
-    char name[48];              /* out (PEND) / in: file name (EL71_....png/.avi), 0-terminated */
-} rsvc_ovl_pend_t;
-
-typedef struct {
-    uint32_t size;              /* in: sizeof(rsvc_ovl_cardw_t) */
-    uint32_t files;             /* out: files written (and deleted on the Nokia) */
-    uint32_t failed;            /* out: files not written (stay on the Nokia) */
-    uint32_t kb;                /* out: KB written */
-    uint32_t ms;                /* out: time the firmware was stopped */
-    int32_t err;                /* out: first error (-errno) or 0; -ENOSPC = card full */
-} rsvc_ovl_cardw_t;
+#define RSVC_FILES_HOST  0          /* the Nokia's folder (EL71_OVL_DIR / /sdcard/EL71) */
+#define RSVC_FILES_CARD  1          /* the memory card 4:\ (Pictures\, Videos\) */
 
 #endif

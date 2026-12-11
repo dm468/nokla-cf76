@@ -36,6 +36,8 @@
 #include "mmc.h"
 #include "simcard.h"
 #include "modem.h"
+#include "rtpatch.h"
+#include "crash.h"
 
 static void usage(void)
 {
@@ -81,11 +83,15 @@ static void usage(void)
             "  --sync-irq-only   deliver IRQs only at safe points (no async SIGRTMIN entry; bisecting R1)\n"
             "  --bootmode[=PORT] flash mode (\"Режим прошивки\"): BROM serial boot + Chaos loader on tcp 127.0.0.1:PORT\n"
             "                    (default $EL71_CABLE or 2771) for siepatcher / V_Klay, on the working copy (bootmode.h)\n"
+            "  --rtpatch-check LIST  dry run of the runtime patches ($EL71_PATCHES, rtpatch.h): LIST = comma-separated VKP\n"
+            "                    names in $EL71_PATCHES/vkp or '-' (= enabled.txt); status lines on stdout, nothing written\n"
             "  --mmc FILE        memory card 4:\\ = raw disk image FILE (MBR + FAT16/FAT32, <= 32 GB; > 2 GB = SDHC; see mmc.h)\n"
             "                    or a raw block device (the Nokia's microSD /dev/block/mmcblk1, unmounted)\n"
             "  --mmc-format MB   with --mmc: create FILE as an empty formatted card of MB megabytes and exit\n"
             "                    (FAT16 up to 2048 MB; FAT32 above, sparse file)\n"
             "                    (refuses an existing file; --mmc-format MB,force overwrites)\n"
+            "  --crash-screen[=S] on a firmware crash: report + screen with Restart (exit 75) / Exit; Exit after S s\n"
+            "                    without a key (default 60; crash.h; env EL71_CRASH_SCREEN=S, EL71_HANG_S, EL71_CRASH_TEST)\n"
             "  -v / -vv          debug / trace logging\n"
             "  --list-devices    print registered devices and exit\n");
     exit(1);
@@ -123,11 +129,13 @@ int main(int argc, char **argv)
         { "import", 1, 0, 0x1301 },
         { "bootmode", 2, 0, 0x1501 },
         { "mmc", 1, 0, 0x1601 }, { "mmc-format", 1, 0, 0x1602 },
+        { "rtpatch-check", 1, 0, 0x1901 },
+        { "crash-screen", 2, 0, 0x1A01 },
         { "sim", 1, 0, 0x1801 }, { "modem", 1, 0, 0x1802 }, { "cell", 1, 0, 0x1803 },
         { 0, 0, 0, 0 },
     };
     int verbose = 0, list = 0, c, prof_hz = 0, prof_start_s = 0;
-    const char *sites_path = NULL, *mmc_fmt = NULL, *sim_opt = NULL;
+    const char *sites_path = NULL, *mmc_fmt = NULL, *sim_opt = NULL, *rtp_check_list = NULL;
     while ((c = getopt_long(argc, argv, "v", lo, NULL)) != -1) {
         switch (c) {
         case 'i': g_opts.image = optarg; break;
@@ -172,6 +180,8 @@ int main(int argc, char **argv)
         case 0x1601: mmc_opt_path = optarg; break;
         case 0x1602: mmc_fmt = optarg; break;
         case 0x1801: sim_opt = optarg; break;
+        case 0x1901: rtp_check_list = optarg; break;
+        case 0x1A01: crash_opt_screen = optarg ? atoi(optarg) : 60; if (crash_opt_screen <= 0) crash_opt_screen = 0; break;
         case 0x1802: modem_opt = optarg; break;
         case 0x1803: LOGW("main", "--cell %s ignored: the virtual cell was removed (GSM runs at the RR SAP, docs/GSM-HLE.md)", optarg); break;
         default: usage();
@@ -188,6 +198,16 @@ int main(int argc, char **argv)
         return rc ? 1 : 0;
     }
     if (!g_opts.image && !list) usage();
+    if (rtp_check_list) {                            /* app: dry run of the runtime patches, nothing written */
+        static char wdef[1024], pdef[1024];
+        snprintf(wdef, sizeof wdef, "%s.work", g_opts.image);
+        const char *sl = strrchr(g_opts.image, '/');
+        snprintf(pdef, sizeof pdef, "%.*spatches.bin", sl ? (int)(sl - g_opts.image + 1) : 0, g_opts.image);
+        int rc = rtp_check(flash_opt_work ? flash_opt_work : wdef, sites_path ? sites_path : pdef, g_opts.image,
+                           rtp_check_list);
+        log_flush();
+        return rc;
+    }
     mic_init();
     personality(ADDR_NO_RANDOMIZE);   /* repeatable layout for children; our own layout is checked below */
     signal(SIGINT, on_term);
@@ -201,8 +221,12 @@ int main(int argc, char **argv)
         if (access(def, R_OK) == 0) sites_path = def;
     }
     const char *work = g_opts.image && !list ? flash_prepare_image(g_opts.image) : g_opts.image;
-    if (bootmode_opt && g_opts.image && !list) bootmode_run(work, sites_path);   /* flash mode: never returns */
+    if (bootmode_opt && g_opts.image && !list) {
+        rtp_startup(flash_work_path(), sites_path, g_opts.image, false);   /* V_Klay sees the image without them */
+        bootmode_run(work, sites_path);              /* flash mode: never returns */
+    }
     if (g_opts.image && !list) fv_startup(flash_work_path(), sites_path);   /* check code written by the flash mode */
+    if (g_opts.image && !list) rtp_startup(flash_work_path(), sites_path, g_opts.image, true);   /* app «Патчи» */
     mem_init(work);                                  /* maps the working copy */
     hle_init();
     if (g_opts.hle_tsv) {
@@ -210,7 +234,7 @@ int main(int argc, char **argv)
     } else if (access("patches/hle.tsv", R_OK) == 0) hle_load_tsv("patches/hle.tsv");
     else LOGW("main", "no HLE table (--hle): image HLE entries will stop at the first call");
     if (sites_path) { if (trap_load_sites(sites_path) < 0) die("cannot load trap sites %s", sites_path); }
-    if (g_opts.image && !list) fv_register_sites();
+    if (g_opts.image && !list) { fv_register_sites(); rtp_register_sites(); }
     else LOGW("main", "no trap-site table (--sites patches.bin): udf sites are reported by imm only");
     fb_init();          /* before the devices: opening fb0 powers the panel on (~160 ms + first PAN ~85 ms) */
     dev_init_all();
@@ -225,6 +249,7 @@ int main(int argc, char **argv)
     if (!mem_readable(g_opts.entry & ~1u, 4)) die("entry %08x is not mapped", g_opts.entry);
     if (g_opts.seccomp) trap_install_seccomp();
     if (prof_hz) prof_start((unsigned)prof_hz, (unsigned)prof_start_s);
+    crash_init();       /* after seccomp is fine (no guest-range syscalls); before the guest: crash screen, hang watchdog */
 
     cpu_regs_t r;
     memset(&r, 0, sizeof r);

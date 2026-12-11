@@ -67,7 +67,15 @@ install)
     $A push "$ROOT/tools/phone/wd.sh" $P/wd.sh >/dev/null &&
     $A push "$ROOT/tools/phone/snd.sh" $P/snd.sh >/dev/null &&
     $A push "$ROOT/tools/phone/sd.sh" $P/sd.sh >/dev/null &&
-    $A push "$ROOT/tools/phone/el71.sh" $P/el71.sh >/dev/null || exit 1
+    $A push "$ROOT/tools/phone/el71.sh" $P/el71.sh >/dev/null &&
+    $A push "$ROOT/tools/phone/patches.sh" $P/patches.sh >/dev/null || exit 1
+    # function names for the crash screen (runner crash.c; tools/mksyms.py), next to hle.tsv; optional
+    [ -f "$ROOT/patches/syms.tsv" ] && { $A push "$ROOT/patches/syms.tsv" $P/syms.tsv >/dev/null || exit 1; }
+    # firmware patches from the app (runner rtpatch.c): HLE'd function bodies of this image, CA bundle for curl
+    NR=$(mktemp) && python3 "$ROOT/tools/rtp-native.py" "${HLETSV:-$ROOT/patches/hle.tsv}" "$NR" &&
+        $A push "$NR" $P/img/native-ranges.tsv >/dev/null; rm -f "$NR"
+    $A shell "mkdir -p $P/patches/vkp"
+    [ -f /etc/ssl/certs/ca-certificates.crt ] && $A push /etc/ssl/certs/ca-certificates.crt $P/patches/cacert.pem >/dev/null
     # camera: Nokia camera frames for the EL71 camera (runner dev/camera.c starts $P/camgrab while the EL71 camera runs)
     if [ -f "$ROOT/tools/camgrab/camgrab" ]; then $A push "$ROOT/tools/camgrab/camgrab" $P/camgrab >/dev/null && $A shell "chmod 755 $P/camgrab" || exit 1; fi
     # General MIDI SoundFont for the runner's host MIDI synthesizer (dev/midi_synth.c; 5.7 MB, pushed when it differs)
@@ -77,7 +85,7 @@ install)
     fi
     # sound is always on and the microphone on by default (user 2026-12-07: no switches): old flag files go
     $A shell "rm -f $P/NO_SOUND $P/NO_MIC /data/local/tmp/el71n/NO_SOUND"
-    $A shell "chmod 755 $P/el71run $P/runh.sh $P/wd.sh $P/sd.sh $P/el71.sh; chmod 700 $P" || exit 1
+    $A shell "chmod 755 $P/el71run $P/runh.sh $P/wd.sh $P/sd.sh $P/el71.sh $P/patches.sh; chmod 700 $P" || exit 1
     # migrate the working copy of the earlier M2-T6 draft (if any)
     $A shell "[ -f $P/user.work ] || [ ! -f /data/local/tmp/el71n/img/user.work ] || { cp /data/local/tmp/el71n/img/user.work $P/user.work; cp /data/local/tmp/el71n/img/user.work.meta $P/user.work.meta 2>/dev/null; cp /data/local/tmp/el71n/img/user.work.efa $P/user.work.efa 2>/dev/null; echo 'el71-phone: user.work taken over from /data/local/tmp/el71n/img'; }"
     # api-daemon remote service El71 (root api-daemon spawns it for the app; it runs el71.sh via su)
@@ -91,7 +99,7 @@ install)
     $A shell "[ -f $P/el71.sh ] && sh $P/el71.sh hook-off >/dev/null; pkill -x el71d; rm -f $P/el71d $P/token $P/el71d.log"
     TMP=$(mktemp -d)
     cp "$ROOT"/tools/kaios-app/* "$ROOT/tools/el71-svc/dist/el71_service.js" "$TMP"/
-    (cd "$TMP" && zip -q -X -r application.zip manifest.webmanifest index.html app.js el71_service.js icon56.png icon112.png) || exit 1
+    (cd "$TMP" && zip -q -X -r application.zip manifest.webmanifest index.html app.js patches.js el71_service.js icon56.png icon112.png) || exit 1
     $A push "$TMP/application.zip" /data/local/tmp/el71-app.zip >/dev/null || exit 1
     rm -rf "$TMP"
     echo "el71-phone: installing the KaiOS app"

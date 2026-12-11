@@ -1,7 +1,9 @@
 #!/system/bin/sh
 # sd.sh info|dev|release OUTDIR|giveback OUTDIR [WAIT_S] — the Nokia's own microSD as EL71's memory card 4:\ in raw
 # passthrough (el71.sh card source sd; runner --mmc /dev/block/mmcblkN, dev/mmc.c opens it O_EXCL|O_DIRECT).
-#   moveshots overlay shots/videos from /data/media/0/EL71 onto the mounted microSD (EL71/...), record in out/moved.txt
+#   moveshots overlay shots/videos left on the Nokia (/data/media/0/EL71: only when the runner could not write them onto
+#             the card itself - no card, EL71_MMC_FS=0) onto the mounted microSD, into the folders the overlay uses
+#             directly (Pictures, Videos: what EL71 shows); record in out/moved.txt
 #   info      one line: sd=0 | sd=1 dev=/dev/block/mmcblk1 mb=960 mounted=0|1 vols=public:179,65 fs=vfat
 #   dev       the whole-card block device of the SD slot (sysfs type SD), nothing when no card
 #   release   KaiOS must not have the card mounted while EL71 uses it: every vold volume of the card is unmounted
@@ -36,8 +38,9 @@ sd_mounted() {
     done
 }
 cmd=${1:-info}
-# overlay screenshots/videos (runner rsvc_ovl) go to internal storage /data/media/0/EL71 (the card may be EL71's raw
-# device meanwhile); when the Nokia's microSD is mounted in KaiOS it is /sdcard, so move them onto it (MP/EL71/...).
+# overlay screenshots/videos (runner rsvc_ovl) go straight onto the card (4:\Pictures, 4:\Videos) in FS mode; only
+# without that (no card, EL71_MMC_FS=0) they stay in internal storage /data/media/0/EL71: when the Nokia's microSD is
+# mounted in KaiOS again, move them onto it (MP/Pictures, MP/Videos).
 # Each move that moved something appends "t=EPOCH n=N shots=S videos=V" to OUT/moved.txt (OUT = out/ next to this
 # script; last 20 lines kept): the KaiOS app EL71 reads it (el71.sh card moved) and shows a notification.
 case "$0" in */*) MOVED_LOG=${0%/*}/out/moved.txt ;; *) MOVED_LOG=./out/moved.txt ;; esac
@@ -51,10 +54,11 @@ move_shots() {
         for sub in Screenshots Videos; do
             SRC=/data/media/0/EL71/$sub
             [ -d $SRC ] || continue
+            DST=$MP/Pictures; [ $sub = Videos ] && DST=$MP/Videos
             for f in $SRC/EL71_*; do
                 [ -f "$f" ] || continue
-                mkdir -p "$MP/EL71/$sub" && cp "$f" "$MP/EL71/$sub/" && cmp -s "$f" "$MP/EL71/$sub/${f##*/}" &&
-                    rm -f "$f" && echo "sd: moved ${f##*/} -> $MP/EL71/$sub" &&
+                mkdir -p "$DST" && cp "$f" "$DST/" && cmp -s "$f" "$DST/${f##*/}" &&
+                    rm -f "$f" && echo "sd: moved ${f##*/} -> $DST" &&
                     if [ $sub = Videos ]; then NV=$((NV + 1)); else NS=$((NS + 1)); fi
             done
         done
@@ -65,7 +69,7 @@ move_shots() {
         mkdir -p "${MOVED_LOG%/*}"
         { tail -19 "$MOVED_LOG" 2>/dev/null; echo "t=$(date +%s) n=$((NS + NV)) shots=$NS videos=$NV"; } > "$MOVED_LOG.new" &&
             mv -f "$MOVED_LOG.new" "$MOVED_LOG"
-        echo "sd: $((NS + NV)) files moved to the microSD (EL71/Screenshots, EL71/Videos)"
+        echo "sd: $((NS + NV)) files moved to the microSD (Pictures, Videos)"
     fi
 }
 

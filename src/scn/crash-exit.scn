@@ -1,0 +1,6 @@
+# crash screen (src/crash.c): like crash-screen.scn, but the right soft key = Exit (runner exits with the crash code)
+wait 40
+shot crash
+key RSOFT
+wait 10
+quit 1

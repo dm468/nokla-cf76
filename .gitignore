@@ -20,3 +20,4 @@ src/fw/*.bin
 !phone/el71-native.bin.esn
 *.work
 .~lock.*#
+src/elf/sdbench/build/

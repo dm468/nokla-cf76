@@ -88,7 +88,6 @@ static struct {
     uint32_t dsrc_len;
     unsigned dcmd;
     bool dirty;
-    bool suspended;            /* closed for a moment (mmc_suspend) */
     bool blk;                  /* raw block device (the Nokia's microSD, el71.sh card source sd): O_DIRECT|O_EXCL */
     bool fsmode;               /* 4:\ = Linux files (mmc_fs.c): fd is read-only, only for the size; no block I/O */
     htimer_t *flush_timer;
@@ -96,38 +95,9 @@ static struct {
 
 bool mmc_card_present(void) { return card.fd >= 0; }
 bool mmc_fs_mode(void) { return card.fsmode && card.fd >= 0; }
-int mmc_card_kind(void) { return card.fd < 0 && !card.suspended ? 0 : card.blk ? 2 : 1; }
+int mmc_card_kind(void) { return card.fd < 0 ? 0 : card.blk ? 2 : 1; }
 
 static void card_flush(void *o);
-/* the overlay writes files straight onto the card (raw device or image) (rsvc_ovl.c card_write, on thread F: the firmware does not run
- * meanwhile): the device is flushed and closed so the kernel can mount it, then opened again.  The card's own state
- * (selected, RCA) stays as it was, the firmware never sees a change. */
-int mmc_suspend(char *path, unsigned n)
-{
-    if (card.fd < 0 || card.fsmode) return -EINVAL;
-    card_flush(NULL);
-    if (card.fd < 0) return -EIO;       /* the flush found the card dead */
-    htimer_stop(card.flush_timer);
-    close(card.fd);
-    card.fd = -1;
-    card.suspended = true;
-    snprintf(path, n, "%s", card.path);
-    return 0;
-}
-int mmc_resume(void)
-{
-    if (!card.suspended) return 0;
-    card.suspended = false;
-    int fd = open(card.path, card.blk ? O_RDWR | O_EXCL | O_DIRECT | O_CLOEXEC : O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        int e = errno;
-        LOGE("mmc", "card %s: open again: %s -> card removed (4:\\ gone until the next EL71 start)", card.path, strerror(e));
-        st.errors++;
-        return -e;
-    }
-    card.fd = fd;
-    return 0;
-}
 
 static uint8_t crc7(const uint8_t *d, int n)
 {
@@ -240,7 +210,6 @@ int mmc_attach(const char *path)
     if (card.fsmode) { mmc_fs_stop(); card.fsmode = false; }
     card.path = path;
     card.blk = false;
-    card.suspended = false;
     if (!path) return 0;
     struct stat sb;
     if (stat(path, &sb) < 0) { int e = errno; LOGE("mmc", "card %s: %s (slot stays empty)", path, strerror(e)); return -e; }

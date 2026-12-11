@@ -44,3 +44,8 @@
 #EL71_MMC_FS=0
 # log every 4:\ file operation of the firmware (debug)
 #EL71_MMC_FS_LOG=1
+
+# Status bar: network data type of the Nokia modem next to the EL71 signal bars (GPRS / EDGE = EL71's own
+# labels, 3G / 4G = the same label style; nothing without a data (PS) attach).  Shows only while "GPRS" is on in
+# the EL71 settings.  Default on; 0 = off (EL71 shows no data type, as before)
+#EL71_NETICON=0

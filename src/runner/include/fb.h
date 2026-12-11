@@ -60,3 +60,6 @@ int fb_bl_from_pmic(uint8_t light_ctl, uint8_t pwm, int bl_max);
 void fb_user_activity(void);
 /* the backlight value to apply (exposed for tests): want = firmware's level, on_level = its last switch-on level */
 int fb_bl_effective(int want, int on_level, uint64_t now_ns, uint64_t activity_ns, uint64_t hold_ns);
+/* crash screen (crash.c): 1 = backlight on at least at the firmware's usual display level, whatever the firmware
+ * last set (it may have dimmed or switched it off); the flip still turns the panel off */
+void fb_crash_light(int on);

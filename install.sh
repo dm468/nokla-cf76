@@ -53,19 +53,21 @@ install)
     $A shell "command -v appscmd >/dev/null && [ -d $SVC ]" ||
         { echo "install.sh: appscmd or $SVC missing (KaiOS 3.1 jailbreak needed, see README.md)" >&2; exit 1; }
     if $A shell "pgrep -f [e]l71n/el71run >/dev/null"; then echo "install.sh: EL71 is running, stop it first" >&2; exit 1; fi
-    for f in el71run el71-native.bin el71-native.bin.esn patches.bin hle.tsv el71.sh runh.sh wd.sh sd.sh snd.sh voice.sh camgrab gpugl \
-             TimGM6mb.sf2 el71-svc-daemon el71-app.zip el71.conf.example; do
+    for f in el71run el71-native.bin el71-native.bin.esn patches.bin hle.tsv native-ranges.tsv syms.tsv el71.sh runh.sh wd.sh sd.sh \
+             snd.sh voice.sh patches.sh camgrab gpugl TimGM6mb.sf2 el71-svc-daemon el71-app.zip el71.conf.example; do
         [ -f "$PH/$f" ] || { echo "install.sh: $PH/$f missing" >&2; exit 1; }
     done
-    $A shell "mkdir -p $P/img $P/out" || exit 1
+    $A shell "mkdir -p $P/img $P/out $P/patches/vkp" || exit 1
     push_if_changed "$PH/el71-native.bin" $P/img/el71-native.bin &&
     push_if_changed "$PH/patches.bin" $P/img/patches.bin &&
     push_if_changed "$PH/el71-native.bin.esn" $P/img/el71-native.bin.esn &&
     push_if_changed "$PH/el71run" $P/el71run &&
     push_if_changed "$PH/hle.tsv" $P/hle.tsv &&
+    push_if_changed "$PH/native-ranges.tsv" $P/img/native-ranges.tsv &&
+    push_if_changed "$PH/syms.tsv" $P/syms.tsv &&
     push_if_changed "$PH/TimGM6mb.sf2" $P/TimGM6mb.sf2 &&
     push_if_changed "$PH/gpugl" $P/gpugl || exit 1
-    for f in el71.sh runh.sh wd.sh sd.sh snd.sh voice.sh camgrab el71.conf.example; do $A push "$PH/$f" $P/$f >/dev/null || exit 1; done
+    for f in el71.sh runh.sh wd.sh sd.sh snd.sh voice.sh patches.sh camgrab el71.conf.example; do $A push "$PH/$f" $P/$f >/dev/null || exit 1; done
     # EL71's flash working copy (settings, files): el71run creates $P/user.work from the image at the first start and
     # carries EL71's own writes over when the image changes.  FORCE_FLASH=1: set it aside, the next start is clean.
     if $A shell "[ -f $P/user.work ]"; then
@@ -78,11 +80,14 @@ install)
     else
         echo "install.sh: EL71's flash working copy is created at the first start"
     fi
+    # firmware patches from the app (patches.sh): curl on the Nokia uses the system CA store; the PC's CA bundle goes
+    # along as a fallback (patches/cacert.pem) when there is one
+    [ -f /etc/ssl/certs/ca-certificates.crt ] && push_if_changed /etc/ssl/certs/ca-certificates.crt $P/patches/cacert.pem
     # own Bluetooth address (Siemens OUI 00:0D:41 + random) instead of the one in the flash EEPROM
     $A shell "[ -s $P/BT_ADDR ]" || {
         B=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n' | tr a-f A-F | sed 's/\(..\)\(..\)\(..\)/\1:\2:\3/')
         $A shell "echo 00:0D:41:$B > $P/BT_ADDR"; echo "install.sh: Bluetooth address 00:0D:41:$B"; }
-    $A shell "chmod 755 $P/el71run $P/runh.sh $P/wd.sh $P/sd.sh $P/el71.sh $P/snd.sh $P/camgrab $P/gpugl; chmod 700 $P" || exit 1
+    $A shell "chmod 755 $P/el71run $P/runh.sh $P/wd.sh $P/sd.sh $P/el71.sh $P/snd.sh $P/patches.sh $P/camgrab $P/gpugl; chmod 700 $P" || exit 1
     # api-daemon remote service El71 (root api-daemon spawns it for the app; it runs el71.sh via su)
     $A push "$PH/el71-svc-daemon" /data/local/tmp/el71-svc-daemon >/dev/null || exit 1
     NEW=$($A shell "R=$SVC; [ -f \$R/remote_services.toml.orig ] || cp -p \$R/remote_services.toml \$R/remote_services.toml.orig

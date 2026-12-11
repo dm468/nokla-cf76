@@ -1,0 +1,8 @@
+# crash screen (src/crash.c) on the PC: run with a forced crash, e.g.
+#   EL71_CRASH_TEST=sexit@30 tools/run-pc.sh crash-screen -- --crash-screen=40
+# the screen comes up at ~30 s; shot, then the left soft key = Restart (runner exit 75)
+wait 40
+shot crash
+key LSOFT
+wait 10
+quit 1

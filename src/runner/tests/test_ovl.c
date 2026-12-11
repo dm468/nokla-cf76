@@ -1,7 +1,8 @@
 /* tests/test_ovl.c — the game overlay services (dev/rsvc_ovl.c, rsvc 0x700): Xbox-button trigger through the input
  * queue (never the keypad model), frozen frame, grab, screenshot PNG (decoded with rsvc_inflate and compared),
- * SHOT_READ, FRAME dimming, master volume steps, screen recording (AVI structure, MJPEG frames, sound track length,
- * free-space refusal), the JPEG encoder's tables.  `make test TESTS=ovl` */
+ * FRAME dimming, master volume steps, screen recording (AVI structure, MJPEG frames, sound track length,
+ * free-space refusal), files straight onto 4:\\ in Linux file mode (Pictures, Videos) or the Nokia folder, retired
+ * ops, PAD_PAIR without a pad, the JPEG encoder's tables.  `make test TESTS=ovl` */
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include "input.h"
 #include "jpeg_enc.h"
 #include "rsvc.h"
+#include "mmc_fs.h"
 
 #define REQ  0xA8C00000u
 #define BUF  0xA8C10000u               /* 512 KB */
@@ -223,7 +225,8 @@ TEST(ovl_screenshot)
 {
     rsvc_ovl_test_reset();
     setup_dir();
-    CHECK_EQ(call(RSVC_OVL_SHOT_READ, BUF, 100, 0), -RSVC_ENOENT);
+    CHECK_EQ(call(0x703, BUF, 100, 0), -RSVC_ENOSYS);            /* retired: SHOT_READ */
+    for (uint32_t op = 0x708; op <= 0x70B; op++) CHECK_EQ(call(op, 0, 0, 0), -RSVC_ENOSYS);   /* PEND*, CARD_WRITE */
     CHECK_EQ(call(RSVC_OVL_POLL, 0, 0, 0), 0);
     paint(11);
     key_event(EKEY_XBOX, 1);
@@ -246,16 +249,6 @@ TEST(ovl_screenshot)
     static uint16_t want[LCD_W * LCD_H];
     for (int y = 0; y < LCD_H; y++) for (int x = 0; x < LCD_W; x++) want[y * LCD_W + x] = (uint16_t)(x * 31 + y * 7 + 11);
     CHECK_EQ(b ? png_check(b, n, want) : -1, 0);
-    /* SHOT_READ returns the file in pieces */
-    uint8_t *g = P(BUF);
-    uint32_t got = 0;
-    for (;;) {
-        int32_t k = call(RSVC_OVL_SHOT_READ, BUF + got, 50000, got);
-        if (k <= 0) { CHECK_EQ(k, 0); break; }
-        got += (uint32_t)k;
-    }
-    CHECK_EQ(got, n);
-    CHECK(b && !memcmp(g, b, n));
     free(b);
     /* the current frame; a second shot in the same second gets another name */
     char first[48];
@@ -267,68 +260,26 @@ TEST(ovl_screenshot)
     for (int y = 0; y < LCD_H; y++) for (int x = 0; x < LCD_W; x++) want[y * LCD_W + x] = (uint16_t)(x * 31 + y * 7 + 12);
     CHECK_EQ(b ? png_check(b, n, want) : -1, 0);
     free(b);
-    {                                                       /* two shots waiting for the microSD */
+    {                                                       /* no card in Linux file mode: the Nokia folder */
         rsvc_ovl_info_t *in = P(REQ + 0x400);
         memset(in, 0, sizeof *in);
         in->size = sizeof *in;
         CHECK_EQ(call(RSVC_OVL_INFO, REQ + 0x400, 0, 0), 0);
-        CHECK_EQ(in->pend_shots, 2);
-        CHECK_EQ(in->pend_videos, 0);
-        rsvc_info_t *pi = P(REQ + 0x800);
-        memset(pi, 0, sizeof *pi);
-        pi->size = sizeof *pi;
-        call(RSVC_PROBE, REQ + 0x800, 0, 0);
-        CHECK(pi->features & RSVC_F_OVLPEND);
-    }
-    {                                                       /* PEND: list, read, done (the overlay's copy to 4:\\) */
-        rsvc_ovl_pend_t *pe = P(REQ + 0xC00);
-        memset(pe, 0, sizeof *pe);
-        pe->size = sizeof *pe;
-        CHECK_EQ(call(RSVC_OVL_PEND, 0, 0, 0), 2);
-        CHECK_EQ(call(RSVC_OVL_PEND, 5, REQ + 0xC00, 0), 2);
-        CHECK_EQ(pe->name[0], 0);                           /* past the end: not filled */
-        CHECK_EQ(call(RSVC_OVL_PEND, 1, REQ + 0xC00, 0), 2);
-        CHECK_EQ(pe->kind, RSVC_PEND_SHOT);
-        CHECK(!strcmp(pe->name, fi->name));                 /* sorted: the second shot */
-        CHECK_EQ(call(RSVC_OVL_PEND, 0, REQ + 0xC00, 0), 2);
-        CHECK(!strcmp(pe->name, first));
-        snprintf(path, sizeof path, "%s/Screenshots/%s", tmpdir, first);
-        b = read_file(path, &n);
-        CHECK(b != NULL);
-        CHECK_EQ(pe->bytes, n);
-        uint32_t got2 = 0;
-        for (;;) {
-            pe->off = got2;
-            int32_t k = call(RSVC_OVL_PEND_READ, REQ + 0xC00, BUF + got2, 30000);
-            if (k <= 0) { CHECK_EQ(k, 0); break; }
-            got2 += (uint32_t)k;
-        }
-        CHECK_EQ(got2, n);
-        CHECK(b && !memcmp(P(BUF), b, n));
-        free(b);
-        pe->bytes = (uint32_t)n - 1;
-        CHECK_EQ(call(RSVC_OVL_PEND_DONE, REQ + 0xC00, 0, 0), -RSVC_EINVAL);
-        pe->bytes = (uint32_t)n;
-        CHECK_EQ(call(RSVC_OVL_PEND_DONE, REQ + 0xC00, 0, 0), 0);
-        CHECK(access(path, F_OK) != 0);
-        CHECK_EQ(call(RSVC_OVL_PEND_DONE, REQ + 0xC00, 0, 0), -RSVC_ENOENT);
-        CHECK_EQ(call(RSVC_OVL_PEND, 0, 0, 0), 1);
-        snprintf(pe->name, sizeof pe->name, "../x.png");
-        CHECK_EQ(call(RSVC_OVL_PEND_READ, REQ + 0xC00, BUF, 100), -RSVC_EINVAL);
-        snprintf(pe->name, sizeof pe->name, "%s", fi->name);
-        pe->kind = RSVC_PEND_VIDEO;                         /* wrong kind for a .png */
-        CHECK_EQ(call(RSVC_OVL_PEND_READ, REQ + 0xC00, BUF, 100), -RSVC_EINVAL);
-        rsvc_ovl_info_t *in = P(REQ + 0x400);
+        CHECK_EQ(in->size, sizeof *in);
+        CHECK_EQ(in->files_to, RSVC_FILES_HOST);
+        CHECK(in->disk_free_mb > 0);
+        CHECK(in->battery >= -1 && in->battery <= 100);
+        CHECK_EQ(in->retired0[0], 0);
+        CHECK_EQ(in->pad_pair_s, 0);
+        CHECK_EQ(in->ext_size_kb, 0);                       /* no ext heap in the tests */
+        CHECK_EQ(in->ext_free_kb, 0);
+        CHECK_EQ(call(RSVC_OVL_PAD_PAIR, 60, 0, 0), -RSVC_ENODEV);   /* no gamepad support in the tests */
+        CHECK_EQ(call(RSVC_OVL_PAD_PAIR, RSVC_PAIR_FORGET, 0, 0), -RSVC_ENODEV);
+        /* an older ELF's smaller struct: nothing written past its size */
+        memset(in, 0xEE, sizeof *in);
+        in->size = 19 * 4;
         CHECK_EQ(call(RSVC_OVL_INFO, REQ + 0x400, 0, 0), 0);
-        CHECK_EQ(in->pend_shots, 1);
-        CHECK(in->card <= RSVC_CARD_SD);
-        if (in->card != RSVC_CARD_SD) {                     /* CARD_WRITE: only with the raw microSD */
-            rsvc_ovl_cardw_t *cw = P(REQ + 0x1000);
-            memset(cw, 0, sizeof *cw);
-            cw->size = sizeof *cw;
-            CHECK_EQ(call(RSVC_OVL_CARD_WRITE, REQ + 0x1000, 0, 0), -RSVC_EINVAL);
-            CHECK_EQ(call(RSVC_OVL_CARD_WRITE, 0x1000, 0, 0), -RSVC_EFAULT);
-        }
+        CHECK_EQ(in->files_to, 0xEEEEEEEEu);
     }
     CHECK_EQ(call(RSVC_OVL_SHOT, REQ, 7, 0), -RSVC_EINVAL);
     CHECK_EQ(call(RSVC_OVL_SHOT, 0x1000, RSVC_SHOT_NOW, 0), -RSVC_EFAULT);
@@ -409,6 +360,59 @@ TEST(ovl_record_avi)
         free(b);
     }
     unsetenv("EL71_REC_MINFREE_MB");
+    cleanup_dir();
+    unsetenv("EL71_OVL_DIR");
+    rsvc_ovl_test_reset();
+}
+
+/* 4:\\ in Linux file mode (mmc_fs_test_attach: a host folder as the card): shots -> Pictures, videos -> Videos */
+TEST(ovl_files_to_card)
+{
+    rsvc_ovl_test_reset();
+    setup_dir();
+    char card[200], path[320];
+    snprintf(card, sizeof card, "%s/card", tmpdir);
+    mkdir(card, 0700);
+    CHECK_EQ(mmc_fs_test_attach(card), 0);
+    rsvc_ovl_info_t *in = P(REQ + 0x400);
+    memset(in, 0, sizeof *in);
+    in->size = sizeof *in;
+    CHECK_EQ(call(RSVC_OVL_INFO, REQ + 0x400, 0, 0), 0);
+    CHECK_EQ(in->files_to, RSVC_FILES_CARD);
+    rsvc_ovl_file_t *fi = P(REQ);
+    memset(fi, 0, sizeof *fi);
+    fi->size = sizeof *fi;
+    paint(41);
+    CHECK_EQ(call(RSVC_OVL_SHOT, REQ, RSVC_SHOT_NOW, 0), 0);
+    CHECK(!strcmp(fi->dir, "4:\\Pictures"));
+    snprintf(path, sizeof path, "%s/Pictures/%s", card, fi->name);
+    struct stat sb;
+    CHECK(!stat(path, &sb) && (uint32_t)sb.st_size == fi->bytes && sb.st_size > 100);
+    snprintf(path, sizeof path, "%s/Screenshots", tmpdir);
+    CHECK(access(path, F_OK) != 0);                         /* nothing on the Nokia */
+    setenv("EL71_REC_MINFREE_MB", "0", 1);
+    CHECK_EQ(call(RSVC_OVL_REC, 1, 0, REQ), 0);
+    CHECK(!strcmp(fi->dir, "4:\\Videos"));
+    char name[48];
+    snprintf(name, sizeof name, "%s", fi->name);
+    sleep_ms(300);
+    CHECK_EQ(call(RSVC_OVL_REC, 0, 0, REQ), 0);
+    snprintf(path, sizeof path, "%s/Videos/%s", card, name);
+    CHECK(!stat(path, &sb) && sb.st_size > 326);
+    /* the card full (the free space below the limit): refused, nothing made */
+    setenv("EL71_REC_MINFREE_MB", "100000000", 1);
+    CHECK_EQ(call(RSVC_OVL_REC, 1, 0, 0), -RSVC_ENOSPC);
+    unsetenv("EL71_REC_MINFREE_MB");
+    /* EL71_OVL_CARD=0: the Nokia folder even with the card */
+    setenv("EL71_OVL_CARD", "0", 1);
+    CHECK_EQ(call(RSVC_OVL_SHOT, REQ, RSVC_SHOT_NOW, 0), 0);
+    CHECK(!strcmp(fi->dir, tmpdir));
+    snprintf(path, sizeof path, "%s/Screenshots/%s", tmpdir, fi->name);
+    CHECK(access(path, F_OK) == 0);
+    unsetenv("EL71_OVL_CARD");
+    mmc_fs_test_attach(NULL);
+    CHECK_EQ(call(RSVC_OVL_INFO, REQ + 0x400, 0, 0), 0);
+    CHECK_EQ(in->files_to, RSVC_FILES_HOST);
     cleanup_dir();
     unsetenv("EL71_OVL_DIR");
     rsvc_ovl_test_reset();

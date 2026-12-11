@@ -21,6 +21,7 @@
 #include "simcard.h"
 #include "gsmhle.h"
 #include "sublcd.h"
+#include "netrat.h"
 
 #define MM        0x4064
 #define RR        0x4065
@@ -290,6 +291,7 @@ void gsmrr_tick(void)
         if (gsmnet_take_dl(m, &len, &sapi)) route_dl(m, len, sapi);
     }
     if (R.ticks % 217) return;
+    netrat_tick();                                         /* status-bar data type (G/E/3G/4G), src/gsm/netrat.c */
     modem_status_t st;
     modem_get_status(&st);
     static gsmrr_sig_t sig;

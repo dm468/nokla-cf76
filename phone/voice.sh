@@ -7,8 +7,9 @@
 # "handset" (earpiece), "speaker" and "handset-mic" (adc1).
 #   on [handset|speaker]  call routes on (default earpiece)
 #   route handset|speaker EL71 hands-free switched during the call (earpiece <-> loudspeaker)
-#   vol N handset|speaker EL71 in-call volume: digital volume of the active path (84 = 0 dB), clamped here too
-#                         (earpiece 76..90, loudspeaker 66..84)
+#   vol N handset|speaker EL71 in-call volume: digital volume of the active path (RX1 earpiece / RX3 loudspeaker,
+#                         1 dB a unit, 84 = 0 dB), clamped here to 66..96; the runner maps EL71's 5 bars to
+#                         earpiece 76..92 / loudspeaker 82..94 (voicepath.c).  "off" puts both back to 84.
 #   off                   all call routes off, defaults of the XML back, the runner's own speaker route restored
 # VOICE_DRYRUN=1: print the tinymix settings instead of setting them (tests without sound).
 # No ACDB calibration is sent (the HAL would): volume/echo cancelling may differ from KaiOS.  Live calls: 2026-12-09.
@@ -37,7 +38,7 @@ loudspeaker() {
     set_ 'RX1 MIX1 INP1' ZERO
     set_ 'MI2S_RX Channels' One
     set_ 'RX3 MIX1 INP1' RX1
-    set_ 'RX3 Digital Volume' 78
+    set_ 'RX3 Digital Volume' 88
     set_ 'SPK' Switch
 }
 
@@ -66,13 +67,8 @@ route)
 vol)
     v=$2
     case "$v" in ''|*[!0-9]*) echo "voice.sh vol N handset|speaker"; exit 1 ;; esac
-    if [ "$3" = speaker ]; then
-        [ $v -lt 66 ] && v=66; [ $v -gt 84 ] && v=84
-        set_ 'RX3 Digital Volume' $v
-    else
-        [ $v -lt 76 ] && v=76; [ $v -gt 90 ] && v=90
-        set_ 'RX1 Digital Volume' $v
-    fi
+    [ $v -lt 66 ] && v=66; [ $v -gt 96 ] && v=96
+    if [ "$3" = speaker ]; then set_ 'RX3 Digital Volume' $v; else set_ 'RX1 Digital Volume' $v; fi
     ;;
 off)
     set_ 'IIR1 INP1 MUX' ZERO

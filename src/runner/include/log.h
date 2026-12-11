@@ -23,6 +23,7 @@ bool log_once(uint64_t key);                  /* global set; true on first sight
 
 /* Fatal stop: logs, runs exit hooks (counter dump, png...), exits with code 2. */
 void die(const char *fmt, ...) PRINTF(1, 2) NORETURN;
+extern void (*die_hook)(const char *msg);   /* crash.c (crash screen); may not return */
 
 /* Exit hooks run by die() and normal exit (LIFO).  Used for "top-50 trap PCs", last frame PNG, etc. */
 void at_exit_hook(void (*fn)(void));

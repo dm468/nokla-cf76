@@ -11,6 +11,14 @@ EL71 запускается на Nokia как приложение: пока о�
 после выхода KaiOS возвращается сам. Работают звонки, SMS и USSD через SIM и модем Nokia (свой GSM-стек EL71
 поверх модема, без эмуляции радиочасти), браузер через сеть Nokia, звук, камера (при «Premium» — полный кадр 5 Мп),
 Bluetooth, карта памяти 4:\ (файлы прямо на разделе FAT образа или microSD), Java, эльфы, геймпад Xbox.
+
+- Строка состояния: тип данных модема Nokia (GPRS / EDGE / 3G / 4G) рядом с полосками сигнала; громкость разговора
+  клавишами EL71 в трубке и на громкой связи.
+- Падение прошивки — экран «EL71 crashed» с причиной и отчётом: Restart (EL71 заново, без KaiOS) или Exit.
+- Патчи прошивки из приложения: список .vkp с GitHub (siemens-mobile-hacks/patches) с галочками, применяются при
+  следующем запуске EL71, снимаются снятием галочки.
+- Игровой оверлей: меню по-английски, снимки и видео сразу на карту (4:\Pictures, 4:\Videos), яркость, сопряжение пада.
+
 Настройки — файл `el71.conf` на телефоне (образец `el71.conf.example`). Шуточное имя «NOKLA CF76» видно в приветствии,
 в *#06# и в ответах AT-команд.
 
@@ -41,12 +49,15 @@ phone/                то, что ставится в /data/local/el71n:
   el71run               раннер
   el71-native.bin       образ флеша EL71 sw45 (+ patches.bin, hle.tsv, ключи el71-native.bin.esn); рабочую копию
                         user.work (настройки и файлы EL71) раннер делает из него при первом запуске
+  native-ranges.tsv     функции, подменённые раннером (для патчей из приложения; tools/rtp-native.py из hle.tsv)
+  syms.tsv              имена функций прошивки для экрана падения
   *.sh                  скрипты запуска на телефоне
   el71.conf.example     образец настроек (копируется в el71.conf)
   camgrab, gpugl        помощники: камера Nokia, GPU для эльфов
   TimGM6mb.sf2          SoundFont для MIDI
   el71-svc-daemon, el71-app.zip   служба api-daemon и приложение KaiOS «EL71»
-phone/elf/            необязательный игровой оверлей (эльф для 4:\ZBin\Daemons), ставится вручную
+phone/elf/            ставятся вручную: el71ovl_ELKA.elf — необязательный игровой оверлей (в 4:\ZBin\Daemons);
+                      sdbench_ELKA.elf — тест скорости карты 4:\ и памяти 0:\ (запускать как эльф)
 src/                  исходники
 ```
 
@@ -66,13 +77,16 @@ tools/el71-svc/build.sh setup && tools/el71-svc/build.sh   # tools/el71-svc/dist
 tools/camgrab/build.sh
 tools/gpugl/build.sh
 cmake -B elf/overlay/build -S elf/overlay -DSDK_PATH=…/sdk && cmake --build elf/overlay/build   # оверлей
+cmake -B elf/sdbench/build -S elf/sdbench -DSDK_PATH=…/sdk && cmake --build elf/sdbench/build   # SD Bench
+python3 tools/rtp-native.py build/hle.tsv build/native-ranges.tsv
 patches/nokla/build.sh ОБРАЗ_БЕЗ_NOKLA      # VKP «NOKLA CF76» (готовый: patches/nokla_EL71v45.vkp)
 ```
 
 - Нужны свой фуллфлеш EL71 sw45 (считать V_Klay/siepatcher) и стоковый sw45; в репозиторий они не входят. ESN/IMEI
   своего фуллфлеша — файл `el71-native.bin.esn` (формат pmb887x-emu: `ESN=`, `IMEI=`, `BKEY/SKEY/HASH`).
-- Свой `phone/`: `runner/el71run`, `build/el71-native.bin`, `build/patches.bin`, `build/hle.tsv`, свой `.esn`,
-  `tools/phone/*.sh` и `el71.conf.example`, `tools/camgrab/camgrab`, `tools/gpugl/gpugl`,
+- Свой `phone/`: `runner/el71run`, `build/el71-native.bin`, `build/patches.bin`, `build/hle.tsv`,
+  `build/native-ranges.tsv`, `patches/syms.tsv`, свой `.esn`, `tools/phone/*.sh` и `el71.conf.example`,
+  `tools/camgrab/camgrab`, `tools/gpugl/gpugl`,
   `tools/el71-svc/dist/daemon` (как `el71-svc-daemon`), zip из `tools/kaios-app/*` + `el71_service.js` (как
   `el71-app.zip`), SoundFont.
 - `netfw/` (интернет через сеть Nokia) собирается только в дереве проекта bt-pan; готовый патч —

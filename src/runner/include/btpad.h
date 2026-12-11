@@ -110,6 +110,8 @@ typedef struct {
     uint64_t last_ns;          /* CLOCK_MONOTONIC of the last report (0 none) */
     uint32_t age_ms;           /* since the last report (0xFFFFFFFF none) */
     bool keys;                 /* EL71 keys from the pad on */
+    unsigned pair_left_s;      /* seconds left of a pairing search (0 none) */
+    bool bonded;               /* a pad is paired (bond loaded) */
 } btpad_snapshot_t;
 void btpad_snapshot(btpad_snapshot_t *o);
 /* rsvc: an ELF reads the pad raw -> no EL71 keys meanwhile; off lasts while touch() comes at least every 3 s */
@@ -117,6 +119,11 @@ void btpad_keys_enable(bool on);
 void btpad_keys_touch(void);
 /* rsvc 0x701 (overlay open): EL71 keys from the pad on regardless of btpad_keys_enable(false) */
 void btpad_keys_force(bool on);
+/* rsvc 0x70C (the overlay's "Pair gamepad", any thread; done at the next btpad_tick, like the PAD_PAIR file):
+ * secs > 0 = look for a pad in pairing mode for secs (10..600) s, 0 = stop looking.  0 / -1 not enabled */
+int  btpad_pair_request(unsigned secs);
+/* forget the paired pad: pad.bond deleted, the link dropped, idle until the next pairing.  0 / -1 not enabled */
+int  btpad_forget(void);
 
 /* exposed for tests */
 void btpad_aes128(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);   /* FIPS-197, MSB-first bytes */

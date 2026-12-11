@@ -77,6 +77,22 @@ int input_poll(void)
     return n;
 }
 
+/* crash screen (crash.c, thread F): key events go to fn (no filter, no keypad model, Xbox/Menu as their own codes),
+ * switches (flip) to the switch sink as usual, so the slider pin and the panel follow the flip */
+int input_poll_keys(void (*fn)(int code, int down))
+{
+    int n = 0;
+    while (q_tail != __atomic_load_n(&q_head, __ATOMIC_ACQUIRE)) {
+        unsigned t = q_tail;
+        int kind = q[t % QLEN].kind, code = q[t % QLEN].code, val = q[t % QLEN].val;
+        __atomic_store_n(&q_tail, t + 1, __ATOMIC_RELEASE);
+        if (kind == 0) { if (fn) fn(code, val); }
+        else if (sw_sink) sw_sink(code, val);
+        n++;
+    }
+    return n;
+}
+
 static const struct { const char *name; int code; } names[] = {
     { "NAV_UP", EKEY_NAV_UP }, { "UP", EKEY_NAV_UP }, { "NAV_DOWN", EKEY_NAV_DOWN }, { "DOWN", EKEY_NAV_DOWN },
     { "NAV_LEFT", EKEY_NAV_LEFT }, { "LEFT", EKEY_NAV_LEFT }, { "NAV_RIGHT", EKEY_NAV_RIGHT }, { "RIGHT", EKEY_NAV_RIGHT },

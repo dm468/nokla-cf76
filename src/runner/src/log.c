@@ -111,12 +111,20 @@ void runner_exit(int code)
     _exit(code);
 }
 
+void (*die_hook)(const char *msg);
+
 void die(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
+    char msg[200];
+    va_list ap2;
+    va_copy(ap2, ap);
+    vsnprintf(msg, sizeof msg, fmt, ap2);
+    va_end(ap2);
     log_vmsg(LOG_ERR, "FATAL", fmt, ap);
     va_end(ap);
+    if (die_hook) die_hook(msg);      /* crash.c: crash screen (thread F, guest started); returns if not taken */
     runner_exit(2);
 }
 

@@ -23,6 +23,7 @@
  * Report: <work>.patchscan.txt.  EL71_PATCHSCAN=0 skips the scan (flashlog kept).  A finding that cannot be handled
  * (address outside the flash image) stops the start with a clear message. */
 #pragma once
+#include <stdio.h>
 #include "el71.h"
 #include "trap.h"
 
@@ -36,6 +37,12 @@ unsigned fv_nusersites(void);
 /* normal start: before mem_init (edits the working copy file) / after trap_load_sites (registers the sites) */
 void fv_startup(const char *work, const char *patches_bin);
 void fv_register_sites(void);
+
+/* runtime patches (rtpatch.h): the safety scan over bytes in memory (buf = [buf_lo, buf_hi)), findings in [lo, hi)
+ * +-16 bytes; mkimage edit at a flash address (1 + its old / new byte and kind, 0 none; needs fv_load) */
+unsigned fv_scan_mem(const uint8_t *buf, uint32_t buf_lo, uint32_t buf_hi, uint32_t lo, uint32_t hi, FILE *rep,
+                     trap_site_t *out, unsigned max);
+int  fv_edit_at(uint32_t a, uint8_t *oldb, uint8_t *newb, unsigned *kind);
 
 /* scanner core (tests): classify one ARM word like mkimage classify_arm: 0 none, -1 svc, else site kind */
 int  fv_classify_arm(uint32_t w);

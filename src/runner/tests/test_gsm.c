@@ -300,15 +300,73 @@ TEST(gsm_simcard_adn_import)
 }
 
 int voice_volume_for_level(int level, bool speaker);
+int voice_volume_bar(int level);
 TEST(gsm_call_volume_map)
 {
-    CHECK_EQ(voice_volume_for_level(9, false), 84);      /* the call's default level = 0 dB */
-    CHECK_EQ(voice_volume_for_level(13, false), 87);
-    CHECK_EQ(voice_volume_for_level(2, false), 79);
-    CHECK_EQ(voice_volume_for_level(31, false), 90);     /* earpiece never above +6 dB */
-    CHECK_EQ(voice_volume_for_level(1, false), 78);
-    CHECK_EQ(voice_volume_for_level(17, true), 84);      /* loudspeaker never above 0 dB digital */
-    CHECK_EQ(voice_volume_for_level(9, true), 78);
+    /* EL71's 5 bars = levels 2 / 5 / 9 / 13 / 16 (cmd 52 earpiece, cmd 40 hands-free; PC runs 2026-12-11) */
+    static const int lv[5] = { 2, 5, 9, 13, 16 };
+    static const int ear[5] = { 76, 80, 84, 88, 92 }, spk[5] = { 82, 85, 88, 91, 94 };
+    for (int i = 0; i < 5; i++) {
+        CHECK_EQ(voice_volume_bar(lv[i]), i);
+        CHECK_EQ(voice_volume_for_level(lv[i], false), ear[i]);
+        CHECK_EQ(voice_volume_for_level(lv[i], true), spk[i]);
+    }
+    CHECK_EQ(voice_volume_for_level(9, false), 84);      /* a call starts at level 9: earpiece 0 dB as before */
+    /* every bar is louder than the one below, on both devices; the full range is used */
+    for (int l = 1; l < 31; l++) {
+        CHECK(voice_volume_for_level(l + 1, false) >= voice_volume_for_level(l, false));
+        CHECK(voice_volume_for_level(l + 1, true) >= voice_volume_for_level(l, true));
+    }
+    CHECK_EQ(voice_volume_for_level(16, false) - voice_volume_for_level(2, false), 16);
+    /* loudspeaker at max: above the stock codec setting (RX3 84) — our calls have no ACDB volume step */
+    CHECK(voice_volume_for_level(16, true) >= 84 + 6);
+    /* out-of-range levels stay inside the tables; voice.sh clamps to 66..96 as well */
+    CHECK_EQ(voice_volume_for_level(1, false), 76);
+    CHECK_EQ(voice_volume_for_level(17, true), 94);
+    CHECK_EQ(voice_volume_for_level(31, true), 94);
+    CHECK_EQ(voice_volume_for_level(0, true), 82);
+}
+
+/* EL71's DSP audio commands -> call audio state (dev/dsp_audio.c filters, gsm/voicepath.c): the earpiece level comes
+ * in cmd 52, the hands-free level only in cmd 40 (sequences from the PC runs of 2026-12-11, EL71_DSPA_CMDLOG) */
+void dsp_audio_cmd(int pipe, int16_t cmd, const uint16_t *par);
+void voice_path_wanted(bool *hf, int *ear, int *spk);
+void modem_voice_path(bool on);
+TEST(gsm_call_volume_commands)
+{
+    bool hf; int ear, spk;
+    static const uint16_t handset[6] = { 0x0060, 0x8004, 0, 0x0023, 0x4000, 0x0042 };
+    static const uint16_t handsfree[6] = { 0x0060, 0x8004, 0, 0x0023, 0x4a80, 0x0022 };
+    dsp_audio_cmd(1, 37, handset);
+    dsp_audio_cmd(1, 52, (const uint16_t[6]){ 0x0003, 0x00ff, 0x0180, 0x0005, 0, 0 });
+    dsp_audio_cmd(1, 40, (const uint16_t[6]){ 0x2d41, 0x2ab8, 0x0010, 0x0005, 0, 0 });   /* earpiece: ignored */
+    voice_path_wanted(&hf, &ear, &spk);
+    CHECK(!hf);
+    CHECK_EQ(ear, 5);
+    int spk0 = spk;
+    CHECK(spk0 != 2);
+    dsp_audio_cmd(1, 37, handsfree);                                                    /* Options -> Handsfree */
+    dsp_audio_cmd(1, 40, (const uint16_t[6]){ 0x2666, 0, 0x0010, 0x0009, 0, 0 });
+    voice_path_wanted(&hf, &ear, &spk);
+    CHECK(hf);
+    CHECK_EQ(spk, 9);
+    dsp_audio_cmd(1, 40, (const uint16_t[6]){ 0x2666, 0, 0x0010, 0x0002, 0, 0 });       /* volume dialog: 1 bar */
+    dsp_audio_cmd(1, 40, (const uint16_t[6]){ 0x4000, 0, 0x0010, 0x000d, 0x1010, 0x0659 }); /* a tone: ignored */
+    dsp_audio_cmd(1, 40, (const uint16_t[6]){ 0, 0, 0x0010, 0x0001, 0, 0 });            /* "off": ignored */
+    voice_path_wanted(&hf, &ear, &spk);
+    CHECK_EQ(spk, 2);
+    CHECK_EQ(ear, 5);                                                                   /* kept for the switch back */
+    dsp_audio_cmd(1, 37, handset);
+    dsp_audio_cmd(1, 52, (const uint16_t[6]){ 0x0003, 0x0000, 0x0180, 0x0010, 0, 0 });
+    voice_path_wanted(&hf, &ear, &spk);
+    CHECK(!hf);
+    CHECK_EQ(ear, 16);
+    CHECK_EQ(spk, 2);
+    /* hands-free left on at the end of a call: the next call starts on the earpiece */
+    dsp_audio_cmd(1, 37, handsfree);
+    modem_voice_path(false);
+    voice_path_wanted(&hf, &ear, &spk);
+    CHECK(!hf);
 }
 
 /* type of number through the cell (src/gsm/vnet.inc, gsmnet.c): '+' <-> BCD TON 0x91, else 0x81 unchanged, any

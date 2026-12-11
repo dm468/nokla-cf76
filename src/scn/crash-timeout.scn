@@ -1,0 +1,5 @@
+# crash screen (src/crash.c): no key; the runner exits with the crash code after the --crash-screen=S timeout
+wait 40
+shot crash
+wait 120
+quit 1

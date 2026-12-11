@@ -40,6 +40,7 @@ enum el71_key {
 
 void key_event(int code, int down);          /* any thread */
 int  input_poll(void);                       /* thread F: deliver queued events to the sink; returns count */
+int  input_poll_keys(void (*fn)(int code, int down));   /* crash screen: keys to fn, switches to their sink */
 
 typedef void (*key_sink_fn)(int code, int down);
 void input_set_sink(key_sink_fn fn);         /* keypad model */

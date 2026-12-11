@@ -262,3 +262,23 @@ it is weaker than §4.
 * Removed with the old path (2026-12-11): `runner/src/gsm/vdsp.c`, `include/vdsp.h`, `tests/test_tpu_order.c`,
   hle.tsv row 286, the TPU INT0/INT1 ordering in `dev/tpu.c`, the vdsp calls in `dev/baseband.c`, `main.c` (`--cell`
   now ignored), `dev/pm.c` (lean ticks are the default now), `dev/memtrim.c`; `--cell on` in `tools/phone/el71.sh`.
+
+### 8.5 Status-bar data type (G/E/3G/4G, 2026-12-11; `runner/src/gsm/netrat.c`)
+* Modem: NAS GET_SERVING_SYSTEM (already polled every 5 s) TLV 0x01 `ps_attach_state` (1 = attached) + radio
+  interfaces, TLV 0x11 data service capabilities. `qmi_data_type()`: no PS attach → none; LTE → 4G; UMTS/TD-SCDMA
+  → 3G; GSM → E if the cell lists EDGE (cap 2), else G. Hold filter: a new type is shown after 6 one-second
+  updates (two polls must agree).
+* G/E = the firmware's own indicator: the signal icon (FUN_a05c244a) picks its picture table by the GAPI state block
+  A8EF81D8 (+2 IsGPRS, +4 EDGE) and IsGPRSEnabled (EL71 setting). The block is written only by FUN_a0d84a10, from
+  the GAPI process 40BD message 0x25 {state, edge}; the host sends that message (src GMM 40C5) whenever the block
+  differs from the wanted state.
+* 3G/4G: state 1 + the "attached" picture tables A8F59504/1C/34 (6 levels, line none/1/2) pointed at 12 dynamic
+  pictures 0x4EAB..0x4EB6 (GetPITaddr dynamic range 0x4E20+i, table A8E90174; the firmware uses slot 0 only): the
+  firmware's own "GPRS" pictures of each level (picture table A1B01958, RLE 0x88) with the label redrawn as "3G"/"4G"
+  (same box x30..51 y7..15, same font), RGB565 in a host page at 0x0F020000. Stock ids are restored when leaving
+  3G/4G. No image change, no VKP.
+* Not used, recorded: patch 8440 (in the user's full flash: the iconbar builder calls the ELF-icon walker A0069620
+  via A05C2652) would allow an extra iconbar icon (tried: works, hle row on A0069620, but the icon sits apart from
+  the GPRS/EDGE label, mkimage must allow a hook on user-patch code); 7403 Pictures add-on and 10988 need ElfPack
+  code that is not in the base.
+* `EL71_NETICON=0` off; PC test knob `EL71_NETICON_FAKE="0:G,60:3G,80:4G"` (seconds since start: type).

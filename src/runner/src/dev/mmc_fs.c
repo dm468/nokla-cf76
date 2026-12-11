@@ -51,6 +51,9 @@
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <linux/msdos_fs.h>
+#include <linux/fs.h>
+#include <linux/loop.h>
+#include <sys/sysmacros.h>
 #include "dev.h"
 #include "hle.h"
 #include "log.h"
@@ -1322,3 +1325,61 @@ int mmc_fs_test_attach(const char *dir)
 static int fs_init(void) { cont_bind(); return 0; }
 static void fs_fini(void) { mmc_fs_stop(); }
 EL71_DEVICE(mmc_fs, .init = fs_init, .fini = fs_fini, .prio = 30);
+
+/* ---------------------------------------------------------------- partition helpers (mmc.h; moved here from
+ * rsvc_ovl.c 2026-12-11 with the overlay's card-copy code gone) */
+/* the FAT partition of a raw disk (card image file or a block device without partition nodes): its first MBR entry
+ * (or the whole disk when sector 0 is a FAT boot sector itself) */
+int mmc_part_find(const char *dev, uint64_t *off, uint64_t *size)
+{
+    uint8_t s0[512];
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    ssize_t k = pread(fd, s0, 512, 0);
+    struct stat sb;
+    uint64_t total = 0;
+    if (!fstat(fd, &sb)) total = S_ISBLK(sb.st_mode) ? 0 : (uint64_t)sb.st_size;
+    if (!total) { uint64_t b = 0; if (!ioctl(fd, BLKGETSIZE64, &b)) total = b; }
+    close(fd);
+    if (k != 512 || s0[510] != 0x55 || s0[511] != 0xAA) return -EINVAL;
+    const uint8_t *pe = s0 + 446;
+    uint32_t st = pe[8] | pe[9] << 8 | pe[10] << 16 | (uint32_t)pe[11] << 24;
+    uint32_t ns = pe[12] | pe[13] << 8 | pe[14] << 16 | (uint32_t)pe[15] << 24;
+    uint8_t t = pe[4];
+    if ((t == 0x01 || t == 0x04 || t == 0x06 || t == 0x0B || t == 0x0C || t == 0x0E) && st && ns &&
+        ((uint64_t)st + ns) * 512 <= total) {
+        *off = (uint64_t)st * 512;
+        *size = (uint64_t)ns * 512;
+        return 0;
+    }
+    if (!memcmp(s0 + 54, "FAT", 3) || !memcmp(s0 + 82, "FAT32", 5)) { *off = 0; *size = total; return 0; }
+    return -EINVAL;
+}
+
+/* a loop device over DEV at OFF (child only; auto-cleared at the umount).  Node made in /dev (tmpfs). */
+int mmc_loop_attach(const char *dev, uint64_t off, uint64_t size, char *node, unsigned n, int *lfd_out)
+{
+    int c = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
+    if (c < 0) return -errno;
+    int nr = ioctl(c, LOOP_CTL_GET_FREE);
+    close(c);
+    if (nr < 0) return -errno;
+    snprintf(node, n, "/dev/el71-cardw-loop%d", nr);
+    unlink(node);
+    if (mknod(node, S_IFBLK | 0600, makedev(7, nr))) return -errno;
+    int lfd = open(node, O_RDWR | O_CLOEXEC), ffd = open(dev, O_RDWR | O_CLOEXEC);
+    int e = 0;
+    if (lfd < 0 || ffd < 0 || ioctl(lfd, LOOP_SET_FD, ffd)) e = -errno;
+    if (ffd >= 0) close(ffd);
+    if (!e) {
+        struct loop_info64 li;
+        memset(&li, 0, sizeof li);
+        li.lo_offset = off;
+        li.lo_sizelimit = size;
+        li.lo_flags = LO_FLAGS_AUTOCLEAR;
+        if (ioctl(lfd, LOOP_SET_STATUS64, &li)) { e = -errno; ioctl(lfd, LOOP_CLR_FD, 0); }
+    }
+    if (e) { if (lfd >= 0) close(lfd); unlink(node); return e; }
+    *lfd_out = lfd;
+    return 0;
+}

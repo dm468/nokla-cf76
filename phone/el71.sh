@@ -16,6 +16,7 @@
 #                  bond $P/pad.bond; the pad then reconnects by itself: Xbox button)
 #   hook-off       remove the boot hook of old versions (helper daemon el71d in updater-daemon; the app now uses the
 #                  api-daemon service El71): puts updater-daemon.el71n-orig back.
+#   card patch ARGS  firmware patches for EL71 (app «Патчи», tools/phone/patches.sh; runner rtpatch.h)
 #   card get|moved|roots|ls DIR|set ON MB PATH|create [force]|source [image|sd [ON]]|sd
 #                  memory card 4:\ (runner --mmc, dev/mmc.c): settings in $P/mmc.conf (MMC_ON, MMC_MB, MMC_PATH, MMC_SRC;
 #                  MMC_SRC=sd: the Nokia's own microSD itself, raw (sd.sh: KaiOS unmounts it while EL71 runs); default off,
@@ -226,6 +227,9 @@ start)
     # tests: EL71_WORK=FILE = another flash working copy (e.g. a copy of user.work in /data/local/tmp), so a test session
     # never writes the user's settings/files
     WORK=${EL71_WORK:-$P/user.work}
+    # firmware patches ticked in the app (patches.sh, runner rtpatch.c): applied to the working copy at every start,
+    # an unticked one is undone at the next start; no $P/patches/enabled.txt = none
+    export EL71_PATCHES=${EL71_PATCHES:-$P/patches}
     # raw microSD: runh.sh takes it from KaiOS after b2g is down (EL71_SDCARD=1)
     case "$MMCA" in "--mmc /dev/block/"*) SDC=1 ;; *) SDC=0 ;; esac
     EL71_SDCARD=$SDC MIC=$MIC SND=$SND FB=1 EVDEV=1 OOM_ADJ=0 setsid nohup sh $P/runh.sh $NAME none $TO --flash-work $WORK --hw sys $MMCA $EL71_ARGS \
@@ -327,6 +331,11 @@ card)
     mkdir -p $OUT
     case "${2:-get}" in
     get) card_info ;;
+    patch)          # firmware patches (app «Патчи»): patches.sh ARGS (refresh|state|index|hdr|compat|on|off|status|check)
+        shift 2
+        [ -f $P/patches.sh ] || { echo "error: $P/patches.sh missing"; exit 1; }
+        EL71_WORK=${EL71_WORK:-} sh $P/patches.sh "$@"
+        ;;
     moved)          # overlay files moved to the Nokia's microSD after EL71 (sd.sh moveshots): the last line of out/moved.txt
         tail -1 $P/out/moved.txt 2>/dev/null || true ;;
     roots)
@@ -423,7 +432,7 @@ card)
         esac
         if [ -f $P/NO_CABLE ]; then echo "cable off"; else echo "cable auto"; fi
         ;;
-    *) echo "error: card get|roots|ls DIR|set ON MB PATH|create [force]|source [image|sd]|sd|dsp [on|off]|mem [on|off|set ELF JAVA]|cable [auto|off]|gsm [on|off]"; exit 1 ;;
+    *) echo "error: card get|patch ...|roots|ls DIR|set ON MB PATH|create [force]|source [image|sd]|sd|dsp [on|off]|mem [on|off|set ELF JAVA]|cable [auto|off]|gsm [on|off]"; exit 1 ;;
     esac
     ;;
 pad-pair)

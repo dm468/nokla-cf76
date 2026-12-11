@@ -290,9 +290,10 @@ static bool is_known(uint32_t a)
     return false;
 }
 
+static unsigned scan_loops(FILE *rep, uint32_t lo, uint32_t hi, trap_site_t *out, unsigned max);
+
 static unsigned scan_range(int fd, FILE *rep, uint32_t lo, uint32_t hi, trap_site_t *out, unsigned max)
 {
-    unsigned n = 0;
     lo = (lo - 16) & ~3u;
     hi = (hi + 19) & ~3u;
     if (lo < FLASH_BASE) lo = FLASH_BASE;
@@ -302,6 +303,48 @@ static unsigned scan_range(int fd, FILE *rep, uint32_t lo, uint32_t hi, trap_sit
     free(img);
     img = malloc(img_hi - img_lo);
     if (pread(fd, img, img_hi - img_lo, img_lo - FLASH_BASE) != (ssize_t)(img_hi - img_lo)) memset(img, 0xFF, img_hi - img_lo);
+    return scan_loops(rep, lo, hi, out, max);
+}
+
+/* runtime patches (rtpatch.c): the same scan over bytes in memory; buf holds [buf_lo, buf_hi) */
+unsigned fv_scan_mem(const uint8_t *buf, uint32_t buf_lo, uint32_t buf_hi, uint32_t lo, uint32_t hi, FILE *rep,
+                     trap_site_t *out, unsigned max)
+{
+    uint8_t *save = img;
+    uint32_t slo = img_lo, shi = img_hi;
+    img = (uint8_t *)buf;
+    img_lo = buf_lo;
+    img_hi = buf_hi;
+    lo = (lo - 16) & ~3u;
+    hi = (hi + 19) & ~3u;
+    if (lo < buf_lo) lo = buf_lo;
+    if (hi > buf_hi) hi = buf_hi;
+    static FILE *devnull;
+    if (!rep && !devnull) devnull = fopen("/dev/null", "w");
+    unsigned n = scan_loops(rep ? rep : devnull, lo, hi, out, max);
+    img = save;
+    img_lo = slo;
+    img_hi = shi;
+    return n;
+}
+
+/* mkimage edit (patches.bin) covering flash address a: 1 + its old / new byte and kind there, 0 none */
+int fv_edit_at(uint32_t a, uint8_t *oldb, uint8_t *newb, unsigned *kind)
+{
+    uint32_t off = a - FLASH_BASE;
+    for (unsigned i = first_edit(off); i < nE && E[i].off <= off; i++)
+        if (off < E[i].off + E[i].len) {
+            *oldb = E[i].old[off - E[i].off];
+            *newb = E[i].new[off - E[i].off];
+            *kind = E[i].kind;
+            return 1;
+        }
+    return 0;
+}
+
+static unsigned scan_loops(FILE *rep, uint32_t lo, uint32_t hi, trap_site_t *out, unsigned max)
+{
+    unsigned n = 0;
     for (uint32_t a = lo; a < hi && n < max; a += 4) {
         uint32_t w = r32(a);
         int k = fv_classify_arm(w), am = armish(a);

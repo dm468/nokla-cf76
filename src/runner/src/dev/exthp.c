@@ -225,6 +225,8 @@ static void hle_ext_mfree(cpu_regs_t *r)
     if (p && exthp_owns(p)) ext_free(p, r->r[14]);
     else if (p) tail(r, FW_MFREE);               /* a firmware-heap block (or the ext heap is off) */
 }
+uint32_t exthp_free(void) { return exthp_size ? free_bytes : 0; }
+
 HLE_STUB("exthp_malloc", hle_ext_malloc, 0);
 HLE_STUB("exthp_mfree", hle_ext_mfree, 0);
 HLE_STUB("exthp_calloc", hle_ext_calloc, 0);

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "test.h"
 #include "btpad.h"
@@ -207,6 +208,57 @@ TEST(btpad_pairing)
     unsetenv("EL71_PAD_BOND");
     unsetenv("EL71_PAD_PAIRFILE");
     unsetenv("EL71_PAD_RL");
+}
+
+/* the overlay's "Pair gamepad" item (rsvc 0x70C): pairing search on request, stop, forget the stored pad */
+static uint64_t mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+TEST(btpad_overlay_pair_forget)
+{
+    char bp[64];
+    snprintf(bp, sizeof bp, "/tmp/btpad-test-ovl-%d.bond", (int)getpid());
+    FILE *f = fopen(bp, "w");
+    if (f) { fprintf(f, "name=Xbox Wireless Controller\naddr=02:11:22:33:44:55\ntype=0\nltk=00112233445566778899aabbccddeeff\n"); fclose(f); }
+    setenv("EL71_PAD_BOND", bp, 1);
+    setenv("EL71_PAD_RL", "0", 1);
+    setenv("EL71_PAD_PAIRFILE", "/nonexistent/PAD_PAIR", 1);
+    unsetenv("EL71_PAD_CONF"); unsetenv("EL71_PAD"); unsetenv("EL71_PAD_PAIR");
+    CHECK_EQ(btpad_init(&tio), 1);
+    btpad_test_reset();
+    btpad_snapshot_t s;
+    btpad_snapshot(&s);
+    int bonded0 = s.bonded;
+    nsent = nacl = 0;
+    btpad_start();
+    CHECK_EQ(cc(0x0C01, 0), 1); CHECK_EQ(cc(0x0C6D, 0), 1);
+    { uint8_t e[9] = { 0x0E, 7, 1, 0x02, 0x20, 0, 64, 0, 4 }; ev(e, 9); }
+    { uint8_t e[12] = { 0x0E, 10, 1, 0x09, 0x10, 0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02 }; ev(e, 12); }
+    if (last_op() == 0x200D) CHECK_EQ(cs(0x200D, 0), 1);   /* the stored pad: LE Create Connection pending */
+    CHECK_EQ(btpad_pair_request(30), 0);
+    btpad_tick(mono());
+    if (last_op() == 0x200E) { CHECK_EQ(cc(0x200E, 0), 1); btpad_tick(mono() + 600000000ull); }
+    CHECK_EQ(last_op(), 0x200B);                         /* pairing scan parameters */
+    CHECK_EQ(cc(0x200B, 0), 1);
+    CHECK_EQ(last_op(), 0x200C);
+    CHECK_EQ(sent[nsent - 1][3], 1);
+    CHECK_EQ(cc(0x200C, 0), 1);
+    btpad_snapshot(&s);
+    CHECK(s.pair_left_s >= 25 && s.pair_left_s <= 31);
+    CHECK_EQ(btpad_pair_request(0), 0);                   /* stop looking */
+    btpad_tick(mono());
+    CHECK_EQ(last_op(), 0x200C);
+    CHECK_EQ(sent[nsent - 1][3], 0);
+    CHECK_EQ(cc(0x200C, 0), 1);
+    btpad_snapshot(&s);
+    CHECK_EQ(s.pair_left_s, 0);
+    CHECK_EQ(btpad_forget(), 0);                          /* forget: bond file gone, nothing stored */
+    btpad_tick(mono());
+    btpad_snapshot(&s);
+    CHECK_EQ(s.bonded, 0);
+    CHECK(access(bp, F_OK) != 0);
+    (void)bonded0;
+    btpad_fini();
+    unlink(bp);
+    unsetenv("EL71_PAD_BOND"); unsetenv("EL71_PAD_PAIRFILE"); unsetenv("EL71_PAD_RL");
 }
 
 /* rsvc 0x600 through the runner services entry */

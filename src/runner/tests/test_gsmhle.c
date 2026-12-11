@@ -4,6 +4,7 @@
 #include "test.h"
 #include "gsmhle.h"
 #include "modem.h"
+#include "netrat.h"
 
 TEST(gsmhle_replaced_processes)
 {
@@ -105,4 +106,65 @@ TEST(gsmhle_qmi_sig_info)
     CHECK_EQ(qmi_parse_sig_info(g, sizeof g, &s2), 1);
     CHECK_EQ(s2.rssi_dbm, -75);
     CHECK_EQ(s2.bars, 4);
+}
+
+TEST(netrat_qmi_data_type)
+{
+    static const uint8_t gsm[] = { 4 }, umts[] = { 5 }, lte[] = { 8 }, tds[] = { 9 };
+    static const uint8_t c_gprs[] = { 1, 9 }, c_edge[] = { 1, 2, 9 }, c_hs[] = { 5, 3, 4 }, c_lte[] = { 11 };
+    CHECK_EQ(qmi_data_type(2, lte, 1, c_lte, 1), MODEM_DATA_NONE);          /* detached */
+    CHECK_EQ(qmi_data_type(0, gsm, 1, c_gprs, 2), MODEM_DATA_NONE);         /* unknown */
+    CHECK_EQ(qmi_data_type(1, gsm, 1, c_gprs, 2), MODEM_DATA_G);
+    CHECK_EQ(qmi_data_type(1, gsm, 1, NULL, 0), MODEM_DATA_G);
+    CHECK_EQ(qmi_data_type(1, gsm, 1, c_edge, 3), MODEM_DATA_E);
+    CHECK_EQ(qmi_data_type(1, umts, 1, c_hs, 3), MODEM_DATA_3G);
+    CHECK_EQ(qmi_data_type(1, tds, 1, NULL, 0), MODEM_DATA_3G);
+    CHECK_EQ(qmi_data_type(1, lte, 1, c_lte, 1), MODEM_DATA_4G);
+    CHECK_EQ(qmi_data_type(1, NULL, 0, c_hs, 3), MODEM_DATA_3G);             /* no radio interface: by capability */
+    CHECK_EQ(qmi_data_type(1, NULL, 0, NULL, 0), MODEM_DATA_NONE);
+}
+
+TEST(netrat_serving_system)
+{
+    /* NAS GET_SERVING_SYSTEM response: result, TLV 01 {registered, cs attached, ps attached, 3GPP, 1 x LTE},
+     * TLV 11 {1, LTE} */
+    static const uint8_t lte[] = { 0x02, 0x04, 0x00, 0, 0, 0, 0,
+                                   0x01, 0x06, 0x00, 1, 1, 1, 2, 1, 8,
+                                   0x11, 0x02, 0x00, 1, 11 };
+    modem_status_t st = { 0 };
+    qmi_parse_serving_system(lte, sizeof lte, &st);
+    CHECK_EQ(st.reg, MODEM_REG_HOME); CHECK_EQ(st.rat, 8); CHECK_EQ(st.ps, 1); CHECK_EQ(st.data, MODEM_DATA_4G);
+    /* GSM, EDGE cell, PS detached -> none; attached -> E */
+    uint8_t g[] = { 0x02, 0x04, 0x00, 0, 0, 0, 0,
+                    0x01, 0x06, 0x00, 1, 1, 2, 2, 1, 4,
+                    0x11, 0x04, 0x00, 3, 1, 2, 9 };
+    qmi_parse_serving_system(g, sizeof g, &st);
+    CHECK_EQ(st.ps, 2); CHECK_EQ(st.data, MODEM_DATA_NONE);
+    g[12] = 1;
+    qmi_parse_serving_system(g, sizeof g, &st);
+    CHECK_EQ(st.data, MODEM_DATA_E);
+    g[21] = 9;                                                            /* no EDGE in the list: G */
+    qmi_parse_serving_system(g, sizeof g, &st);
+    CHECK_EQ(st.data, MODEM_DATA_G);
+    /* malformed capability TLV (count beyond the TLV): ignored, GSM -> G */
+    uint8_t bad[] = { 0x02, 0x04, 0x00, 0, 0, 0, 0, 0x01, 0x06, 0x00, 1, 1, 1, 2, 1, 4, 0x11, 0x02, 0x00, 5, 2 };
+    qmi_parse_serving_system(bad, sizeof bad, &st);
+    CHECK_EQ(st.data, MODEM_DATA_G);
+}
+
+TEST(netrat_hold_filter)
+{
+    netrat_filter_t f = { 0 };
+    CHECK_EQ(netrat_filter_step(&f, MODEM_DATA_4G), MODEM_DATA_4G);         /* first reading as is */
+    /* a short drop to 3G (less than NETRAT_HOLD_S updates) is not shown */
+    for (int i = 0; i < NETRAT_HOLD_S - 1; i++) CHECK_EQ(netrat_filter_step(&f, MODEM_DATA_3G), MODEM_DATA_4G);
+    CHECK_EQ(netrat_filter_step(&f, MODEM_DATA_4G), MODEM_DATA_4G);
+    /* alternating readings never settle */
+    for (int i = 0; i < 20; i++) CHECK_EQ(netrat_filter_step(&f, i & 1 ? MODEM_DATA_G : MODEM_DATA_NONE), MODEM_DATA_4G);
+    /* a lasting change: shown after NETRAT_HOLD_S updates */
+    int v = 0;
+    for (int i = 0; i < NETRAT_HOLD_S; i++) v = netrat_filter_step(&f, MODEM_DATA_E);
+    CHECK_EQ(v, MODEM_DATA_E);
+    for (int i = 0; i < NETRAT_HOLD_S - 1; i++) CHECK_EQ(netrat_filter_step(&f, MODEM_DATA_NONE), MODEM_DATA_E);
+    CHECK_EQ(netrat_filter_step(&f, MODEM_DATA_NONE), MODEM_DATA_NONE);
 }

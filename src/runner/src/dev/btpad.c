@@ -776,6 +776,9 @@ static void sig_in(const uint8_t *d, unsigned n)
 
 /* ---------------------------------------------------------------- bond store (own pairing) */
 static char bond_path[256], pair_file[256];
+#define REQ_CANCEL 0xFFFFFFFFu
+static volatile unsigned req_pair;          /* overlay: seconds, or REQ_CANCEL */
+static volatile bool req_forget;
 
 static void put_hex(FILE *f, const char *k, const uint8_t *b, unsigned n)
 {
@@ -1306,8 +1309,10 @@ void btpad_tick(uint64_t t)
         inflight = 0;
     }
     if (ls == L_RETRY && t >= retry_at) begin();
-    /* pairing request from outside (el71.sh pad-pair): the file PAD_PAIR (seconds, default 60), polled every 2 s */
+    /* pairing request from outside (el71.sh pad-pair): the file PAD_PAIR (seconds, default 60), polled every 2 s;
+     * or from the overlay (btpad_pair_request / btpad_forget: flags set from another thread) */
     static uint64_t poll_at;
+    unsigned req = 0;
     if (pair_file[0] && t >= poll_at) {
         poll_at = t + 2000000000ull;
         FILE *f = fopen(pair_file, "r");
@@ -1317,11 +1322,44 @@ void btpad_tick(uint64_t t)
             fclose(f);
             unlink(pair_file);
             LOGI("pad", "pairing requested (%s, %u s)", pair_file, secs);
-            pair_until = t + secs * 1000000000ull;
-            if (ls == L_CONNECTING) { cmd_q(0x200E, NULL, 0); set_state(L_RETRY); retry_at = t + 500000000ull; }
-            else if (h != NOH) { uint8_t d[3] = { (uint8_t)h, (uint8_t)(h >> 8), 0x13 }; cmd_q(0x0406, d, 3); }
-            else if (ls == L_IDLE || ls == L_RETRY) begin();
+            req = secs;
         }
+    }
+    if (req_forget) {
+        req_forget = false;
+        LOGI("pad", "forget the gamepad (overlay): %s%s deleted", bond_path[0] ? bond_path : "(no bond file)",
+             cfg.found ? "" : " (none stored)");
+        if (bond_path[0]) unlink(bond_path);
+        memset(&cfg, 0, sizeof cfg);
+        if (ls == L_PAIRSCAN) scan_set(false);
+        pair_until = 0;
+        if (ls == L_CONNECTING) { cmd_q(0x200E, NULL, 0); set_state(L_IDLE); }
+        else if (h != NOH) { uint8_t d[3] = { (uint8_t)h, (uint8_t)(h >> 8), 0x13 }; cmd_q(0x0406, d, 3); }
+        else if (ls == L_RETRY || ls == L_PAIRCONN) set_state(L_IDLE);
+    }
+    if (req_pair) {
+        unsigned secs = req_pair;
+        req_pair = 0;
+        if (secs == REQ_CANCEL) {
+            if (ls == L_PAIRSCAN) {
+                LOGI("pad", "PAIRING: search stopped (overlay)");
+                scan_set(false);
+                pair_until = 0;
+                if (btpad_bond_load(bond_path)) LOGI("pad", "back to the stored bond");
+                set_state(L_RETRY);
+                retry_at = t + 300000000ull;
+            }
+        } else {
+            LOGI("pad", "pairing requested (overlay, %u s)", secs);
+            req = secs;
+        }
+    }
+    if (req) {
+        pair_until = t + req * 1000000000ull;
+        if (ls == L_PAIRSCAN) LOGI("pad", "PAIRING: already looking, now for %u s", req);
+        else if (ls == L_CONNECTING) { cmd_q(0x200E, NULL, 0); set_state(L_RETRY); retry_at = t + 500000000ull; }
+        else if (h != NOH) { uint8_t d[3] = { (uint8_t)h, (uint8_t)(h >> 8), 0x13 }; cmd_q(0x0406, d, 3); }
+        else if (ls == L_IDLE || ls == L_RETRY) begin();
     }
     if (ls == L_PAIRSCAN && t >= pair_until) {
         LOGW("pad", "PAIRING: no gamepad in pairing mode found (%llu adverts seen)", (unsigned long long)nadv);
@@ -1416,6 +1454,21 @@ int btpad_init(const btpad_io_t *o)
 
 bool btpad_enabled(void) { return enabled; }
 
+int btpad_pair_request(unsigned secs)
+{
+    if (!enabled) return -1;
+    if (secs && (secs < 10 || secs > 600)) secs = 60;
+    req_pair = secs ? secs : REQ_CANCEL;
+    return 0;
+}
+
+int btpad_forget(void)
+{
+    if (!enabled) return -1;
+    req_forget = true;
+    return 0;
+}
+
 void btpad_start(void)
 {
     if (!enabled) return;
@@ -1445,6 +1498,9 @@ void btpad_snapshot(btpad_snapshot_t *o)
     o->age_ms = snap.last_ns ? (uint32_t)((t - snap.last_ns) / 1000000u) : 0xFFFFFFFFu;
     if (keys_off_until && t > keys_off_until) { keys_on = true; keys_off_until = 0; }
     o->keys = keys_on;
+    o->pair_left_s = (ls == L_PAIRSCAN || ls == L_PAIRCONN || ls == L_PAIRING) && pair_until > t
+                   ? (unsigned)((pair_until - t + 999999999ull) / 1000000000ull) : ls == L_PAIRCONN || ls == L_PAIRING;
+    o->bonded = cfg.found;
     if (!enabled) o->state = PAD_ST_OFF;
     pthread_mutex_unlock(&mu);
 }

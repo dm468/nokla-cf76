@@ -2,6 +2,7 @@
 // memory card 4:\ (card(args) -> el71.sh card ...: image file + size + on/off, folder browser over /data/local/el71n,
 // the Nokia's internal storage and a mounted microSD), "Кабель: авто/выкл" = the EL71 data cable (card('cable auto|off'),
 // flag NO_CABLE: авто = plugged only while a PC program is connected to it, выкл = never; a plugged cable locks the vibra),
+// "Патчи прошивки" (patches.js: VKP from GitHub, ticked ones applied by the runner at the next start),
 // "DSP: замена/настоящий" (card('dsp on|off'), flag DSP_LLE) and "Доп. ОЗУ: вкл/выкл" (card('mem on|off'), flag NO_EXTHEAP).  All calls go to the api-daemon remote service "El71" (root,
 // /data/local/service/api-daemon/remote/El71, installed by tools/el71-phone.sh install) — the way OStore calls
 // Sideload.  KaiOS stops while EL71 runs; exit = switch EL71 off (hold the red key), KaiOS comes back by itself.
@@ -96,6 +97,7 @@ function render() {
 function go(s) { scr = s; if (scr.sel >= scr.items.length) scr.sel = 0; render(); }
 
 // ---- main
+var patchOn = 0;      // ticked firmware patches (patches.js, card('patch status'))
 var mainSel = 0, cardLine = '', cableMode = '', dspMode = '', gsmMode = '', memMode = '', memElf = 86, memJava = 0;   // sound always on, microphone on (no switches: user 2026-12-07)
 function mainScreen() {
   var c = kv(cardLine);
@@ -107,7 +109,8 @@ function mainScreen() {
             { t: 'Кабель: ' + (cableMode === 'off' ? 'выкл' : 'авто'), k: 'cable' },
             { t: 'Связь (SIM Nokia): ' + (gsmMode === 'off' ? 'выкл' : 'вкл'), k: 'gsm' },
             { t: 'DSP: ' + (dspMode === 'on' ? 'настоящий' : 'замена'), k: 'dsp' },
-            { t: 'Доп. ОЗУ: ' + (memMode === 'off' ? 'выкл' : 'эльфам ' + memElf + ', Java ' + memJava + ' МБ'), k: 'mem' }],
+            { t: 'Доп. ОЗУ: ' + (memMode === 'off' ? 'выкл' : 'эльфам ' + memElf + ', Java ' + memJava + ' МБ'), k: 'mem' },
+            { t: 'Патчи прошивки' + (patchOn ? ': включено ' + patchOn : ''), k: 'patch' }],
     onSel: function (it) {
       mainSel = scr.sel;
       if (busy) return;
@@ -118,12 +121,15 @@ function mainScreen() {
         'С кабелем EL71 не вибрирует.' + NEXT);
       else if (it.k === 'gsm') show('Звонки, SMS, USSD через SIM Nokia. Пока EL71 запущен, их получает он, а не KaiOS.' + NEXT);
       else if (it.k === 'dsp') show('Звук. замена — свой MIDI, мало CPU; настоящий — эмуляция DSP, родной звук, ~75 % ядра.' + NEXT);
+      else if (it.k === 'patch') show('Патчи (VKP) с GitHub siemens-mobile-hacks для EL71v45: отметьте нужные, они применятся ' +
+        'при следующем запуске EL71.\nOK — список.');
       else if (it.k === 'mem') show('ОЗУ сверх 16 МБ: эльфам и Java (вместе до 86, Java до 45 МБ).\nOK — настроить (со след. запуска).');
       else show('Диск 4:\\ EL71: файл-образ или сама microSD Nokia.\nOK — настройки.');
     },
     onKey: function (key, it) {
       if (key === 'Enter') {
         if (it.k === 'card') cardScreen();
+        else if (it.k === 'patch') pm.open();
         else if (it.k === 'mem') memScreen();
         else if (it.k === 'cable' || it.k === 'dsp' || it.k === 'gsm') {
           if (busy) return;
@@ -161,7 +167,9 @@ function refreshCard() {
     .then(function () { return card('dsp'); })
     .then(parseModes, function () {})
     .then(function () { return card('mem'); })
-    .then(parseModes, function () {});
+    .then(parseModes, function () {})
+    .then(function () { return card('patch status'); })
+    .then(function (out) { var m = /^enabled (\d+)/m.exec(out || ''); patchOn = m ? +m[1] : 0; }, function () {});
 }
 function parseModes(out) {
   var m;
@@ -473,6 +481,7 @@ function browseDir(dir) {
 
 // ------------------------------------------------------------------ keys
 window.addEventListener('keydown', function (e) {
+  if (typeof pm !== 'undefined' && pm.active) { pm.key(e); return; }   // «Патчи прошивки» screen (patches.js)
   var key = e.key;
   if (key === 'SoftRight' || key === 'Backspace' || key === 'GoBack') key = 'Back';
   if (!scr) return;

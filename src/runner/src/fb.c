@@ -135,10 +135,19 @@ static void kbl_apply(int on)
     fb.kbl_set = v;
 }
 
+static volatile int crash_light;        /* crash screen up (crash.c): backlight on whatever the firmware set */
+
+void fb_crash_light(int on) { crash_light = on; }
+
 static void bl_apply(void)
 {
     int v = fb_blanked || bl_hold ? 0
           : fb_bl_effective(fb.bl_want, bl_on_level, host_now_ns(), pad_activity_ns, pad_light_hold_ns);
+    if (crash_light && !fb_blanked && !bl_hold) {
+        int c = fb_bl_from_pmic(LC_MASTER_EN | LC_PWM1_EN, PWM_DEFAULT, fb_opt_bl_max);
+        if (bl_on_level > c) c = bl_on_level;
+        if (v < c) v = c;
+    }
     kbl_apply(v > 0);
     if (fb.blfd < 0 || v == fb.bl_set) return;
     char b[16];

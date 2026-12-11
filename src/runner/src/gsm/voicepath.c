@@ -14,6 +14,7 @@
 #include <spawn.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <time.h>
 #include <sound/asound.h>
 #include "log.h"
 #include "modem.h"
@@ -74,23 +75,38 @@ static void route(const char *what, const char *arg, const char *arg2)
     if (posix_spawn(&p, "/system/bin/sh", NULL, NULL, argv, environ) == 0) waitpid(p, NULL, 0);
 }
 
-/* EL71 in-call speech volume (DSP AFE_REG_UPDATE level: 2 / 5 / 9 / 13 / 17 seen for the 5 steps of the volume
- * dialog) -> codec digital volume (84 = 0 dB): +-3 dB per step around 0 dB, earpiece 76..90, loudspeaker 66..84
- * (the speaker never above 0 dB digital) */
+/* EL71 in-call speech volume -> codec digital volume (RX1 earpiece / RX3 loudspeaker, 1 dB a unit, 84 = 0 dB).
+ * EL71's volume dialog has 5 bars; the firmware sends level 2 / 5 / 9 / 13 / 16 for them (PC runs 2026-12-11,
+ * EL71_DSPA_CMDLOG: earpiece in DSP cmd 52 p3, hands-free in DSP cmd 40 p3; a call starts at 9).  Other levels go
+ * to the nearest bar.
+ * Earpiece: 4 dB a bar, -8..+8 dB (EAR PA +6 dB as the HAL's "handset" path).
+ * Loudspeaker: 3 dB a bar, -2..+10 dB.  Stock KaiOS hands-free = RX3 84 + the ADSP voice volume step from the ACDB
+ * calibration (HAL "Voice Rx Gain", index 5 at max); our calls run without ACDB calibration (dmesg: "No cal data",
+ * "voice volume failed"), so the level lives in the codec gain.  Above 0 dB the codec only clips at digital full
+ * scale, the level of media playback at 84: no louder than the loudspeaker already plays music. */
+static const unsigned char vol_ear[5] = { 76, 80, 84, 88, 92 };
+static const unsigned char vol_spk[5] = { 82, 85, 88, 91, 94 };
+
+int voice_volume_bar(int level)
+{
+    return level <= 3 ? 0 : level <= 7 ? 1 : level <= 11 ? 2 : level <= 14 ? 3 : 4;
+}
+
 int voice_volume_for_level(int level, bool speaker)
 {
-    int v = 84 + (level - 9) * 3 / 4;
-    int lo = speaker ? 66 : 76, hi = speaker ? 84 : 90;
-    if (speaker) v -= 6;
-    return v < lo ? lo : v > hi ? hi : v;
+    return (speaker ? vol_spk : vol_ear)[voice_volume_bar(level)];
 }
 
 /* one worker applies the wanted state in order: call audio on/off (modem thread), hands-free and volume (thread F,
  * from the DSP commands of EL71's audio path) — the script runs ~50 ms, never on thread F */
 static pthread_mutex_t vmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vcv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t vdone = PTHREAD_COND_INITIALIZER;   /* the worker finished a pass */
 static bool want_on, want_hf, have_on, have_hf, started;
-static int want_level = 9, have_vol = -1;
+/* EL71 keeps one volume per device and sends it again at each hands-free switch; we keep both too, so a switch
+ * applies the right one even when the firmware's resend comes a moment after the route */
+static int want_level_ear = 9, want_level_spk = 9, have_vol = -1;
+#define WANT_LEVEL(hf) ((hf) ? want_level_spk : want_level_ear)
 
 static void apply_on(bool on, bool hf)
 {
@@ -114,10 +130,11 @@ static void *voice_worker(void *arg)
     (void)arg;
     pthread_mutex_lock(&vmu);
     for (;;) {
-        while (want_on == have_on && (!have_on || (want_hf == have_hf && voice_volume_for_level(want_level, want_hf) == have_vol)))
+        while (want_on == have_on &&
+               (!have_on || (want_hf == have_hf && voice_volume_for_level(WANT_LEVEL(want_hf), want_hf) == have_vol)))
             pthread_cond_wait(&vcv, &vmu);
         bool on = want_on, hf = want_hf;
-        int level = want_level;
+        int level = WANT_LEVEL(hf);
         pthread_mutex_unlock(&vmu);
         if (on != have_on) {
             apply_on(on, hf);
@@ -141,6 +158,7 @@ static void *voice_worker(void *arg)
             }
         }
         pthread_mutex_lock(&vmu);
+        pthread_cond_broadcast(&vdone);
     }
     return NULL;
 }
@@ -157,8 +175,36 @@ static void voice_kick(void)
 void modem_voice_path(bool on)
 {
     pthread_mutex_lock(&vmu);
+    /* EL71 starts every call on the earpiece (cmd 37 handset at connect): a hands-free left on by the last call
+     * must not put the next call's ringback on the loudspeaker (phone 2026-12-11) */
+    if (!on && want_hf) LOGI("voice", "call audio off: hands-free reset to earpiece");
+    if (!on) want_hf = false;
     want_on = on;
     voice_kick();
+    pthread_mutex_unlock(&vmu);
+}
+
+/* tests: the wanted state (hands-free, earpiece level, hands-free level) */
+void voice_path_wanted(bool *hf, int *ear, int *spk)
+{
+    pthread_mutex_lock(&vmu);
+    *hf = want_hf, *ear = want_level_ear, *spk = want_level_spk;
+    pthread_mutex_unlock(&vmu);
+}
+
+/* runner exit (modem thread, before modem_fini returns): wait until "voice.sh off" has run, so a stop during a call
+ * leaves no call route or raised gain behind for KaiOS (the worker is a detached thread, the process would end
+ * under it) */
+void modem_voice_path_wait_off(int ms)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_sec += ms / 1000;
+    t.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (t.tv_nsec >= 1000000000L) { t.tv_sec++; t.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&vmu);
+    while (started && (want_on || have_on))
+        if (pthread_cond_timedwait(&vdone, &vmu, &t) == ETIMEDOUT) { LOGW("voice", "call audio off: timed out"); break; }
     pthread_mutex_unlock(&vmu);
 }
 
@@ -172,11 +218,24 @@ void gsm_audio_handsfree(bool on)
     pthread_mutex_unlock(&vmu);
 }
 
+/* earpiece volume: DSP cmd 52 {0003 .. .. level} (EL71 sends it for the handset only) */
 void gsm_speech_volume(int level)
 {
     pthread_mutex_lock(&vmu);
-    if (want_level != level) LOGI("voice", "EL71 speech volume level %d", level);
-    want_level = level;
+    if (want_level_ear != level) LOGI("voice", "EL71 speech volume level %d (earpiece)", level);
+    want_level_ear = level;
     if (started || want_on) voice_kick();
+    pthread_mutex_unlock(&vmu);
+}
+
+/* hands-free volume: with hands-free on EL71 sends no cmd 52, only cmd 40 {gain gain 0010 level 0000 0000} (the
+ * real phone's loudspeaker amp level goes to the PASIC); taken only while hands-free is on — the same command also
+ * follows the earpiece volume, and carries tones and the media player's level outside calls */
+void gsm_speech_volume_cmd40(int level)
+{
+    pthread_mutex_lock(&vmu);
+    if (want_hf && want_level_spk != level) LOGI("voice", "EL71 speech volume level %d (hands-free)", level);
+    if (want_hf) want_level_spk = level;
+    if (want_hf && (started || want_on)) voice_kick();
     pthread_mutex_unlock(&vmu);
 }

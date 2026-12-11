@@ -20,6 +20,7 @@
 #include "hle.h"
 #include "gbsdiag.h"
 #include "baseband.h"
+#include "crash.h"
 
 void (*trap_fatal_hook)(cpu_regs_t *r, const char *what);
 
@@ -200,9 +201,9 @@ bool guest_fatal(cpu_regs_t *r, const char *what, bool allow_continue)
     log_guest_state(LOG_ERR, "guest", r);
     gbs_pool_census(LOG_ERR);
     dsp_audio_fatal_dump(LOG_ERR);
-    if (trap_fatal_hook) { trap_fatal_hook(r, what); return false; }
-    if (allow_continue && g_opts.sexit_warn) { LOGW("guest", "--sexit=warn: continuing"); return true; }
-    runner_exit(3);
+    if (trap_fatal_hook) { crash_capture(r, what, 3); trap_fatal_hook(r, what); return false; }
+    if (allow_continue && g_opts.sexit_warn) { crash_hint(CK_NONE, 0, false); LOGW("guest", "--sexit=warn: continuing"); return true; }
+    crash_stop(r, what, 3);       /* crash report + crash screen (--crash-screen), then exit 3 or restart */
 }
 
 uint32_t itcm_exec_target(uint32_t pc)
@@ -217,7 +218,10 @@ static NORETURN void host_crash(int sig, const cpu_regs_t *r, uint32_t addr)
     LOGE("trap", "RUNNER BUG: signal %d (%s) in host code pc=%08x lr=%08x addr=%08x", sig, strsignal(sig), r->r[15],
          r->r[14], addr);
     log_guest_state(LOG_ERR, "trap", r);
-    runner_exit(4);
+    char what[120];
+    snprintf(what, sizeof what, "RUNNER BUG: signal %d (%s) in host code, addr=%08x", sig, strsignal(sig), addr);
+    crash_hint(CK_RUNNER, addr, true);
+    crash_stop(r, what, 4);
 }
 
 static cpu_regs_t *ctx_regs(void *ctx) { return (cpu_regs_t *)&((ucontext_t *)ctx)->uc_mcontext.arm_r0; }
@@ -247,6 +251,7 @@ static void on_segv(int sig, siginfo_t *si, void *ctx)
             r->r[15] = t;
             return;
         }
+        crash_hint(CK_PREFETCH_ABORT, pc, true);
         guest_fatal(r, "execution in ITCM outside the copied ranges", false);
         return;
     }
@@ -265,6 +270,7 @@ static void on_segv(int sig, siginfo_t *si, void *ctx)
     if (is_exec) {
         char what[96];
         snprintf(what, sizeof what, "jump to unmapped address %08x", addr);
+        crash_hint(CK_PREFETCH_ABORT, addr, true);
         guest_fatal(r, what, false);
         return;
     }
@@ -272,6 +278,7 @@ static void on_segv(int sig, siginfo_t *si, void *ctx)
     if (rc == DEC_OK) return;
     char what[96];
     snprintf(what, sizeof what, rc == DEC_UNSUPPORTED ? "unsupported faulting insn, addr=%08x" : "wild access to %08x", addr);
+    crash_hint(rc == DEC_UNSUPPORTED ? CK_UNDEF : CK_DATA_ABORT, addr, true);
     guest_fatal(r, what, false);
 }
 
@@ -283,6 +290,7 @@ static void on_ill(int sig, siginfo_t *si, void *ctx)
     if (host_pc(pc)) host_crash(sig, r, (uint32_t)(uintptr_t)si->si_addr);
     bool thumb = r->cpsr & CPSR_T;
     if (!mem_readable(pc, thumb ? 2 : 4) && !(pc >= VMWIN_BASE && pc < VMWIN_BASE + VMWIN_SIZE)) {
+        crash_hint(CK_PREFETCH_ABORT, pc, true);
         guest_fatal(r, "SIGILL at unreadable pc", false);
         return;
     }
@@ -320,6 +328,7 @@ static void on_ill(int sig, siginfo_t *si, void *ctx)
                      thumb ? 4 : 8, site->orig, site->arg, (site->flags & SITEF_DEAD) ? ", DEAD: inside an HLE'd body" : "",
                      (site->flags & SITEF_PATCHSCAN) ? ", user patch" : "");
         else snprintf(what, sizeof what, "HLE-SExit: udf #0x%x (no site entry) r0=%08x", imm, r->r[0]);
+        crash_hint(site && site->kind != SITE_SVC_SEXIT ? CK_UNDEF : CK_SEXIT, 0, false);
         if (guest_fatal(r, what, !site || site->kind == SITE_SVC_SEXIT)) r->r[15] += isz;
         return;
     }
@@ -334,6 +343,7 @@ static void on_ill(int sig, siginfo_t *si, void *ctx)
     snprintf(what, sizeof what, "%s %s%s(signal %d)", cp ? "unhandled coprocessor op" : "unknown instruction",
              cp ? ((insn >> 8 & 15) == 15 ? "CP15 " : (insn >> 8 & 15) == 14 ? "CP14 " : "") : "",
              cp ? ((insn & (1u << 20)) ? "MRC " : "MCR ") : "", sig);
+    crash_hint(CK_UNDEF, 0, false);
     guest_fatal(r, what, false);
 }
 
@@ -382,6 +392,7 @@ static void on_bus(int sig, siginfo_t *si, void *ctx)
     if (host_pc(r->r[15])) host_crash(sig, r, addr);
     char what[96];
     snprintf(what, sizeof what, "data abort (SIGBUS, misaligned?) addr=%08x", addr);
+    crash_hint(CK_DATA_ABORT, addr, true);
     guest_fatal(r, what, false);
 }
 
@@ -422,6 +433,7 @@ static void on_sys(int sig, siginfo_t *si, void *ctx)
     char what[128];
     snprintf(what, sizeof what, "missed svc @%08x (syscall %d, r7=%u): add the site to mkimage", at, si->si_syscall, r->r[7]);
     r->r[15] = at;
+    crash_hint(CK_MISSED_SVC, 0, false);
     if (guest_fatal(r, what, true)) { r->r[15] = at + (thumb ? 2 : 4); r->r[0] = 0; }
 }
 
