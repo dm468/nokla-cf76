@@ -120,6 +120,7 @@ static void pmic_irq_update(void)
     gpio_set_input(PIN_PMIC_INT, pending);
 }
 
+void pm_activity(const char *why);
 static void charger_event(int on)
 {
     pmic_set_reg(PM_CHARGE_STATUS, on ? 0x9F : 0x00);       /* ((raw >> 5) + 1) * 200 = 1000 mA */
@@ -460,6 +461,7 @@ static void *hw_thread(void *arg)
             int c = read_online();
             if (c != hw.chg) {
                 LOGI("hw", "sysfs: charger %s", c ? "plugged" : "unplugged");
+                pm_activity("charger");          /* dev/pm.c: stay up until EL71 has shown it */
                 read_battery();                                /* level too, it often jumps with the charger */
             }
         }

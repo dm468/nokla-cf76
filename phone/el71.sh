@@ -203,11 +203,12 @@ start)
     [ -f $P/NO_CABLE ] && export EL71_CABLE_PLUG=off
     # Bluetooth (dev/btuart.c): EL71's BT stack on the Nokia controller (/dev/smd3+smd2); EL71_BT=off disables
     export EL71_BT=${EL71_BT:-smd}
-    # power (runner dev/pm.c): with the file $P/SUSPEND the runner owns the "el71n" wakelock taken above and keeps it
-    # only while EL71 is busy (screen lit, sound, call, BT link, cable, 180 s after the start, 10 s after a key /
-    # modem message / RTC alarm), so the Nokia may suspend while EL71 idles with the screen off.  Without the file the
-    # wakelock stays for the whole session (as before).
-    [ -f $P/SUSPEND ] && export EL71_SUSPEND=1
+    # power (runner dev/pm.c, default on): the runner owns the "el71n" wakelock taken above and keeps it only while
+    # EL71 is busy (screen lit, sound, call, BT link, cable, 180 s after the start, 15 s after a key / flip / modem
+    # indication / RTC alarm / charger plug), so the Nokia suspends while EL71 idles with the screen off.
+    # EL71_SUSPEND=0 in el71.conf (or the file $P/NO_SUSPEND): the wakelock stays for the whole session (as before).
+    [ -f $P/NO_SUSPEND ] && EL71_SUSPEND=0
+    export EL71_SUSPEND=${EL71_SUSPEND:-1}
     # own BD address instead of the EL71's (EEPROM address of the original EL71): file $P/BT_ADDR
     # (xx:xx:xx:xx:xx:xx, written once 2026-12-07; survives reboots) or EL71_BT_ADDR
     [ -z "${EL71_BT_ADDR:-}" ] && [ -f $P/BT_ADDR ] && EL71_BT_ADDR=$(cat $P/BT_ADDR)

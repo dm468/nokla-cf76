@@ -13,6 +13,9 @@
 #include "decode.h"
 #include "pmb_mod.h"
 
+void sublcd_sms(void);          /* sublcd.c: wake the outer display like a key (no-op without --fb) */
+void pm_activity(const char *why);   /* dev/pm.c */
+
 #define FRTC 32768u
 #define ISNC_ENABLES  (RTC_ISNC_T14IE | RTC_ISNC_RTC0IE | RTC_ISNC_RTC1IE | RTC_ISNC_RTC2IE | RTC_ISNC_RTC3IE | RTC_ISNC_ALARMIE)
 #define ISNC_REQUESTS (RTC_ISNC_T14IR | RTC_ISNC_RTC0IR | RTC_ISNC_RTC1IR | RTC_ISNC_RTC2IR | RTC_ISNC_RTC3IR | RTC_ISNC_ALARMIR)
@@ -52,7 +55,14 @@ static void inc_counter(void)
         else { v++; carry = false; }
         rtc.cnt = (rtc.cnt & ~(m << sh[i])) | (v << sh[i]);
     }
-    if (alarm) raised |= RTC_ISNC_ALARMIR;
+    if (alarm) {
+        raised |= RTC_ISNC_ALARMIR;
+        /* the EL71 alarm clock / organizer rings now: light the outer display too (flip closed: without sound and
+         * vibration the alarm was invisible, phone test 2026-12-11), and keep the system up while it rings */
+        LOGI("rtc", "ALARM compare matched (CNT %u)", rtc.cnt);
+        sublcd_sms();
+        pm_activity("rtc alarm match");
+    }
     if (raised) raise_req(raised);
 }
 
@@ -173,8 +183,16 @@ static void rtc_write(void *o, uint32_t off, uint32_t val, unsigned size)
     case RTC_T14: rtc.t14 = v; break;
     case RTC_CNT: rtc.cnt = v; LOGD("rtc", "CNT <- %u pc=%08x", v, bus_cur_pc); break;
     case RTC_REL: rtc.rel = v; break;
-    case RTC_ISNC: rtc.isnc = (v & ISNC_ENABLES) | (rtc.isnc & v & ISNC_REQUESTS); break;
-    case RTC_ALARM: rtc.alarm = v; break;
+    case RTC_ISNC:
+        if ((v ^ rtc.isnc) & RTC_ISNC_ALARMIE)
+            LOGI("rtc", "ALARM interrupt %s (alarm %u, CNT %u) pc=%08x", v & RTC_ISNC_ALARMIE ? "enabled" : "disabled", rtc.alarm,
+                 rtc.cnt, bus_cur_pc);
+        rtc.isnc = (v & ISNC_ENABLES) | (rtc.isnc & v & ISNC_REQUESTS);
+        break;
+    case RTC_ALARM:
+        if (v != rtc.alarm) LOGI("rtc", "ALARM <- %u (CNT %u, in %lld s) pc=%08x", v, rtc.cnt, (long long)v - rtc.cnt, bus_cur_pc);
+        rtc.alarm = v;
+        break;
     case RTC_ISNRC: rtc.isnc &= ~((v & ISNRC_REQUESTS) << 1); break;
     case RTC_SRC: pmod_src_set(&rtc.src, v); break;
     default: if (log_once(0x5254431000000000ull | a)) LOGW("rtc", "write unknown +%02x <- %08x pc=%08x", a, v, bus_cur_pc);

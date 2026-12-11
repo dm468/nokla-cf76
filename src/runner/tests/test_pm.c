@@ -6,7 +6,18 @@
 #include "timers.h"
 #include "cpu_regs.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+
 void rtc_add_suspended_ns(uint64_t ns);
+int pm_test_init(void);
+void pm_test_tick(void);
+int pm_test_held(void);
+bool pm_enabled(void);
+void pm_activity(const char *why);
 int64_t rtc_alarm_in_s(void);
 
 static int posted_runs;
@@ -63,4 +74,71 @@ TEST(pm_rtc_suspend_catchup)
     rtc_wr(RTC_ISNC, 0);
     rtc_wr(RTC_ISNC, isnc0);
     rtc_wr(RTC_CNT, c0);
+}
+
+/* wakelock accounting of dev/pm.c against a fake /sys/power: idle -> released, wake event -> timed "<WL>_evt" lock at
+ * once, then the session lock is held while the event window lasts; at the end of the window released again */
+static void rdfile(const char *dir, const char *f, char *buf, int len)
+{
+    char p[256];
+    snprintf(p, sizeof p, "%s/%s", dir, f);
+    int fd = open(p, O_RDONLY);
+    int n = fd >= 0 ? (int)read(fd, buf, (size_t)len - 1) : 0;
+    if (fd >= 0) close(fd);
+    buf[n > 0 ? n : 0] = 0;
+}
+static void clrfile(const char *dir, const char *f)
+{
+    char p[256];
+    snprintf(p, sizeof p, "%s/%s", dir, f);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+TEST(pm_wakelock_accounting)
+{
+    if (pm_enabled()) return;                       /* already running (not expected in unit tests) */
+    char dir[] = "/tmp/el71-pmtest-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    clrfile(dir, "wake_lock");
+    clrfile(dir, "wake_unlock");
+    setenv("EL71_PM_SYSFS", dir, 1);
+    setenv("EL71_SUSPEND", "1", 1);
+    setenv("EL71_PM_WL", "el71t", 1);
+    setenv("EL71_PM_BOOT_S", "0", 1);
+    setenv("EL71_PM_GRACE_S", "0", 1);
+    setenv("EL71_PM_EVENT_S", "1", 1);
+    setenv("EL71_PM_NO_UEVENT", "1", 1);
+    setenv("EL71_PM_AUTOSLEEP", "0", 1);
+    setenv("EL71_PM_WIFI_FILTER", "0", 1);
+    CHECK_EQ(pm_test_init(), 0);
+    CHECK(pm_enabled());
+    char b[128];
+    /* init ran one tick: EL71 idle (no screen, sound, call, link, cable) -> released */
+    CHECK_EQ(pm_test_held(), 0);
+    rdfile(dir, "wake_unlock", b, sizeof b);
+    CHECK(!strncmp(b, "el71t", 5));
+    /* a wake event: timed lock "<WL>_evt <ns>" at once, then held by the next tick */
+    clrfile(dir, "wake_lock");
+    pm_activity("test");
+    rdfile(dir, "wake_lock", b, sizeof b);
+    CHECK(!strcmp(b, "el71t_evt 1000000000"));
+    clrfile(dir, "wake_lock");
+    pm_test_tick();
+    CHECK_EQ(pm_test_held(), 1);
+    rdfile(dir, "wake_lock", b, sizeof b);
+    CHECK(!strcmp(b, "el71t"));
+    /* event window (1 s) over, grace 0: released */
+    clrfile(dir, "wake_unlock");
+    uint64_t t0 = host_now_ns();
+    while (host_now_ns() - t0 < 1100000000ull) usleep(50000);   /* (usleep may end early on a signal) */
+    pm_test_tick();
+    CHECK_EQ(pm_test_held(), 0);
+    rdfile(dir, "wake_unlock", b, sizeof b);
+    CHECK(!strcmp(b, "el71t"));
+    unsetenv("EL71_SUSPEND");
+    unsetenv("EL71_PM_SYSFS");
+    char cmd[128];
+    snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+    CHECK_EQ(system(cmd), 0);
 }

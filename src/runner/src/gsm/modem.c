@@ -780,12 +780,19 @@ static void register_indications(void)
 }
 
 void pm_activity(const char *why);
+bool pm_idle(void);
 static void *modem_thread(void *arg)
 {
     time_t next = 0;
+    bool was_idle = false;
     while (!M.stop) {
         time_t now = time(NULL);
-        if (now >= next) {
+        /* power (dev/pm.c): no status polls while the system may sleep (each answer is a wakeup event that aborts the
+         * next suspend); one right away when EL71 is busy again (signal / network state fresh at once) */
+        bool idle = pm_idle();
+        if (was_idle && !idle) next = 0;
+        was_idle = idle;
+        if (now >= next && !idle) {
             next = now + M.poll_s;
             poll_send(SVC_UIM, 0x2F, NULL, 0);
             poll_send(SVC_NAS, 0x24, NULL, 0);

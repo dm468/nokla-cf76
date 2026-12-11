@@ -181,18 +181,28 @@ HLE_STUB("nu_set_cpsr", hle_set_cpsr, 0);
  * pending IRQ (I may be 1, as on ARM926), bounded so a missing wake source cannot hang the idle loop. */
 #define WFI_MAX_NS 50000000ull  /* bound only: vcpu_wait_event (irqdeliver.c) ends at timer deadlines and on IRQ kicks (M2-T2: was 1 ms) */
 uint64_t vcpu_wfi_count;
+uint64_t vcpu_wfi_kind[4];      /* power diagnostics (dev/pm.c EL71_PM_DIAG): wfi, wfi_deep, wfi_1404, wfi_frames */
 
 static void hle_wfi(cpu_regs_t *r)
 {
     vcpu_wfi_count++;
+    vcpu_wfi_kind[0]++;
     vcpu_wfi(WFI_MAX_NS);
     vcpu_safe_point(r);
 }
 static void hle_wfi_frames(cpu_regs_t *r)
 {
     vcpu_wfi_count++;
+    vcpu_wfi_kind[3]++;
     vcpu_wfi(WFI_MAX_NS);
     r->r[0] = 0;   /* host tick keeps running during the wait: report no extra frames */
+    vcpu_safe_point(r);
+}
+static void hle_wfi_deep(cpu_regs_t *r)
+{
+    vcpu_wfi_kind[(r->r[14] & ~0x3Fu) == 0xA054EC00u ? 2 : 1]++;
+    vcpu_wfi_count++;
+    vcpu_wfi(WFI_MAX_NS);
     vcpu_safe_point(r);
 }
 /* ITCM 0x45C (veneer A080609C, called by MODEMAN at boot): not WFI — a position-independent ARM helper (DMA channel
@@ -205,7 +215,7 @@ static void hle_itcm_45c(cpu_regs_t *r)
     r->cpsr &= ~CPSR_T;
 }
 HLE_STUB("wfi", hle_wfi, 0);
-HLE_STUB("wfi_deep", hle_wfi, 0);
+HLE_STUB("wfi_deep", hle_wfi_deep, 0);
 HLE_STUB("wfi_1404", hle_wfi, 0);
 HLE_STUB("wfi_frames", hle_wfi_frames, 0);
 HLE_STUB("itcm_45c", hle_itcm_45c, 0);

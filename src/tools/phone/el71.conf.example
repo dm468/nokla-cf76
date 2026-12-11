@@ -12,6 +12,9 @@
 # key map, e.g. A=OK,B=RSOFT,LB=VOL_DOWN (or a file: /data/local/el71n/pad.map)
 #EL71_PAD_MAP=
 
+# Power: the Nokia sleeps (system suspend) while EL71 idles with the screen off; 0 = stay awake the whole session
+#EL71_SUSPEND=0
+
 # EL71 Bluetooth: off = no Bluetooth in EL71 (KaiOS keeps the controller)
 #EL71_BT=off
 

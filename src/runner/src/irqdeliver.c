@@ -451,6 +451,14 @@ static void hle_sleep_probe(cpu_regs_t *r)
     set_pc(r, NU_TCC_TASK_SLEEP);
 }
 
+/* power diagnostics (dev/pm.c): caller and length of the NU_Sleep a task is in (0 if none recorded) */
+uint32_t irq_sleep_caller(uint32_t tcb, uint32_t *ticks)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(sleeps); i++)
+        if (sleeps[i].tcb == tcb) { if (ticks) *ticks = sleeps[i].ticks; return sleeps[i].lr; }
+    return 0;
+}
+
 static void hle_sleep_ret(cpu_regs_t *r)
 {
     uint32_t cur = nu_rd(NU_CURRENT_THREAD);
