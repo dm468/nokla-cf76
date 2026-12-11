@@ -330,6 +330,15 @@ TEST(udf_sexit_unknown)
     test_arm_fatal();
     CHECK_EQ(call(a_wild, 0, 0, 0, 0), TEST_FATAL_RET);
     CHECK(strstr(test_fatal_what, "wild access to 12345678") != NULL);
+    /* C8000000..EFFFFFFF: nothing on the bus -> data abort (decode.c), not a silent 0 (user crash 2026-12-11) */
+    test_arm_fatal();
+    CHECK_EQ(call(a_ldrb, 0, 0xE59FD07Cu, 0, 0), TEST_FATAL_RET);
+    CHECK(strstr(test_fatal_what, "wild access to e59fd0") != NULL);
+    test_arm_fatal();
+    call(a_strb, 0, 0xD0000000u, 1, 0);
+    CHECK(strstr(test_fatal_what, "wild access to d000000") != NULL);
+    test_arm_fatal();
+    CHECK_EQ(call(a_ldrb, 0, 0xC4000000u, 0, 0), 0);          /* below the hole: unknown MMIO still reads 0 */
 }
 
 static int fired, got_code = -1, got_down = -1;

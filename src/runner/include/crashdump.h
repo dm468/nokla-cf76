@@ -15,8 +15,12 @@
  * PC side: tools/el71dump.py (info / extract a region / ELF core for Ghidra or gdb).
  *
  * EL71_CRASH_DUMPS=N: keep the newest N dumps (default 2; 0 = no dump).  The dump is written by a background thread
- * while the crash screen runs (the guest is stopped); the runner waits for it (at most 20 s) before it exits.  Skipped
- * with a log line when the file system has less than 64 MB free. */
+ * while the crash screen runs (the guest is stopped; the screen shows "Saving memory dump... N%" / "Dump saved: ...");
+ * after Restart / Exit / the screen timeout the runner waits for it (EL71_CRASH_DUMP_WAIT_S, default 120 s), then
+ * stops it where it is: the file is then a valid gzip whose data ends early ("partial", el71dump.py says which runs
+ * are cut).  Order: ITCM/DTCM, SRAM, SDRAM, A9, host page, VM window, ext heap.  Skipped with a log line when the file
+ * system has less than 64 MB free.  A crash-*.ram.gz.part left by a killed runner is a truncated gzip (el71dump.py
+ * reads it too).  Test: EL71_CRASH_DUMP_SLOW_MS=N pauses N ms per MB written. */
 #pragma once
 #include "el71.h"
 #include <stdio.h>
@@ -36,8 +40,16 @@ int crashdump_write_fd(int fd, const cd_region_t *regions, int n, const char *me
 
 /* crash.c: start the dump for report base path (".../crash-YYYYMMDD-HHMMSS"); background = own thread */
 void crashdump_start(const char *base, bool background);
-/* crash.c: wait for a background dump (max_ms), before the runner exits */
-void crashdump_wait(int max_ms);
+/* crash.c: wait for a background dump (max_ms; tick() called every 50 ms, may be NULL), then stop it early (partial
+ * dump, <= 10 s more).  false = still running */
+bool crashdump_wait(int max_ms, void (*tick)(void));
+enum { CD_NONE, CD_RUNNING, CD_SAVED, CD_PARTIAL, CD_FAILED, CD_SKIPPED };
+/* state CD_* and a one-line text for the crash screen ("" for CD_NONE) */
+int crashdump_status(char *buf, size_t n);
+
+/* tests: stop crashdump_write_fd early (as crashdump_wait does at its time limit); did the last one stop early? */
+void crashdump_set_abort(int on);
+int  crashdump_was_partial(void);
 
 /* gzip encoder (exposed for tests) */
 typedef struct gz_enc gz_enc_t;

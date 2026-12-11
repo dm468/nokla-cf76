@@ -11,14 +11,29 @@
                                            gdb-multiarch -ex 'target core OUT'
 Ghidra, without ELF: File > Add To Program > raw .bin from `extract`, base address = ADDR.
 Pages not in any run were all zero or unmapped (VM window pages the firmware had not mapped)."""
-import gzip
 import struct
 import sys
+import zlib
 
 
 class Dump:
     def __init__(self, path):
-        self.data = gzip.open(path, 'rb').read()
+        # zlib, not gzip.open: a dump cut short (runner killed while writing, *.ram.gz.part) still gives its data
+        z = zlib.decompressobj(31)
+        parts, self.note = [], ''
+        with open(path, 'rb') as f:
+            while True:
+                b = f.read(1 << 20)
+                if not b:
+                    break
+                try:
+                    parts.append(z.decompress(b))
+                except zlib.error as e:
+                    self.note = 'corrupt gzip (%s): data up to there' % e
+                    break
+        if not self.note and not z.eof:
+            self.note = 'gzip stream truncated (runner stopped while writing): data up to there'
+        self.data = b''.join(parts)
         end = self.data.index(b'\nend\n')
         hdr = self.data[:end].decode('utf-8', 'replace').split('\n')
         if not hdr[0].startswith('EL71RAM '):
@@ -38,7 +53,8 @@ class Dump:
         for name, base, size, off in self.runs:
             lo, hi = max(addr, base), min(addr + n, base + size)
             if lo < hi:
-                out[lo - addr:hi - addr] = self.data[off + lo - base:off + hi - base]
+                b = self.data[off + lo - base:off + hi - base]
+                out[lo - addr:lo - addr + len(b)] = b          # a cut run: the rest stays zero
         return bytes(out)
 
     def u32(self, a):
@@ -54,6 +70,7 @@ def hexdump(d, addr, b):
 
 def write_elf(d, out, flash=None):
     segs = [(base, d.data[off:off + size]) for _, base, size, off in d.runs]
+    segs = [(base, b) for base, b in segs if b]                 # runs missing from a partial dump
     if flash:
         segs.insert(0, (0xA0000000, open(flash, 'rb').read()))
     n = len(segs)
@@ -88,8 +105,16 @@ def main(a):
         for name, base, size, off in d.runs:
             tot += size
         print('runs: %d, %.1f MB' % (len(d.runs), tot / 1048576))
+        if d.note:
+            print('NOTE: ' + d.note)
+        cut = 0
         for name, base, size, off in d.runs:
-            print('  %-7s %08x-%08x %8x' % (name, base, base + size, size))
+            have = max(0, min(size, len(d.data) - off))
+            st = '' if have == size else ('  CUT: %x of %x bytes' % (have, size) if have else '  MISSING (dump stopped early)')
+            cut += have != size
+            print('  %-7s %08x-%08x %8x%s' % (name, base, base + size, size, st))
+        if cut:
+            print('PARTIAL dump: %d runs cut or missing (read as zero)' % cut)
     elif cmd == 'x':
         addr = num(a[2]); n = num(a[3]) if len(a) > 3 else 0x100
         hexdump(d, addr, d.read(addr, n))

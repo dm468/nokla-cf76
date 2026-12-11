@@ -525,7 +525,12 @@ void crash_draw(uint16_t *pix, const crash_info_t *c, const char *report, int se
         if (rlines > 2) rlines = 2;
         yr = yb - (rlines + 1) * LH - 2;
     }
-    const int y_max = yr - 2 * LH;                          /* the time line always fits below the details */
+    char ds[160];                                           /* memory dump: "Saving memory dump... 40%" / saved / failed */
+    int dst = crashdump_status(ds, sizeof ds);
+    int dlines = ds[0] ? ((int)strlen(ds) + COLS - 1) / COLS : 0;
+    if (dlines > 2) dlines = 2;
+    const int yd = yr - dlines * LH - (dlines ? 2 : 0);
+    const int y_max = yd - 2 * LH;                          /* the time line always fits below the details */
     int y = 44;
     y = wrapped(pix, y, crash_kind_title(c->kind), COL_TEXT, 2, 0);
     y += 2;
@@ -556,7 +561,10 @@ void crash_draw(uint16_t *pix, const crash_info_t *c, const char *report, int se
     if (c->task[0] && y <= y_max) y = kv(pix, y, "Task", c->task, COL_VAL);
     char tb[32];
     fmt_time(c->time, tb, sizeof tb, "%Y-%m-%d %H:%M:%S");
-    kv(pix, y + LH <= yr ? y : yr - LH, "Time", tb, COL_VAL);
+    kv(pix, y + LH <= yd ? y : yd - LH, "Time", tb, COL_VAL);
+    if (dlines)
+        wrapped(pix, yd, ds, dst == CD_RUNNING ? COL_VAL : dst == CD_SAVED ? RGB(120, 230, 120)
+                             : dst == CD_PARTIAL ? RGB(255, 180, 80) : RGB(255, 110, 110), dlines, 0);
     if (rp) {
         text(pix, 4, yr, "Log saved:", COL_DIM, 1);
         wrapped(pix, yr + LH, rp, COL_PATH, rlines, 0);
@@ -608,6 +616,27 @@ static void show(const uint16_t *pix)
 
 static volatile int key_action, keys_armed;
 static bool restart_ok;
+
+/* after the choice: the bottom bar says what happens now, with the memory dump progress while it is written */
+static int final_dump_state = -1;
+static char final_dump_text[160];
+static void final_bar(void)
+{
+    char ds[160], b[200];
+    int st = crashdump_status(ds, sizeof ds);
+    if (st == final_dump_state && !strcmp(ds, final_dump_text)) return;
+    final_dump_state = st;
+    snprintf(final_dump_text, sizeof final_dump_text, "%s", ds);
+    fill(screen, 0, LCD_H - 24 - 2 * LH - 4, LCD_W, LCD_H, COL_BAR);
+    if (st == CD_RUNNING) {
+        snprintf(b, sizeof b, "%s", ds);
+        text(screen, 4, LCD_H - 24 - 2 * LH, b, COL_VAL, 1);
+        text(screen, 4, LCD_H - 24 - LH, "Please wait", COL_DIM, 1);
+    } else if (ds[0])
+        wrapped(screen, LCD_H - 24 - 2 * LH, ds, st == CD_SAVED ? RGB(120, 230, 120) : COL_VAL, 2, 0);
+    text(screen, 4, LCD_H - 20, key_action == 1 ? "Restarting EL71..." : "Back to KaiOS...", COL_TEXT, 1);
+    show(screen);
+}
 
 static void on_key(int code, int down)
 {
@@ -662,14 +691,18 @@ static NORETURN void screen_run(void)
     input_poll_keys(NULL);                                   /* keys from before the crash: not a choice */
     uint64_t t0 = mono_ns(), end = t0 + (uint64_t)timeout_s * 1000000000ull;
     int shown = -2;
+    char dshown[160] = "";
     for (;;) {
         uint64_t now = mono_ns();
         if (!keys_armed && now - t0 >= 300000000ull) { input_poll_keys(NULL); keys_armed = 1; }
         input_poll_keys(on_key);
         if (key_action || now >= end) break;
         int left = (int)((end - now + 999999999ull) / 1000000000ull);
-        if (left != shown) {
+        char ds[160];
+        crashdump_status(ds, sizeof ds);
+        if (left != shown || strcmp(ds, dshown)) {
             shown = left;
+            snprintf(dshown, sizeof dshown, "%s", ds);
             crash_draw(screen, &ci, report_txt, left, restart_ok);
             show(screen);
         }
@@ -677,13 +710,16 @@ static NORETURN void screen_run(void)
     }
     int code = key_action == 1 ? EXIT_CRASH_RESTART : ci.exit_code;
     if (!key_action) LOGW("crash", "no key for %d s: exit %d (back to KaiOS)", timeout_s, code);
-    /* last frame: what happens now */
-    fill(screen, 0, LCD_H - 24 - LH - 2, LCD_W, LCD_H, COL_BAR);
-    text(screen, 4, LCD_H - 20, key_action == 1 ? "Restarting EL71..." : "Back to KaiOS...", COL_TEXT, 1);
-    show(screen);
-    sleep_ms(400);                                          /* let the fb thread push it */
+    /* last frame: what happens now (+ memory dump progress: the runner waits for the dump, then a partial one) */
     LOGW("crash", "crash screen done: %s, exit %d", key_action == 1 ? "Restart" : "Exit", code);
-    crashdump_wait(20000);
+    log_flush();
+    final_bar();
+    int wait_s = 120;
+    if ((e = getenv("EL71_CRASH_DUMP_WAIT_S"))) wait_s = atoi(e);
+    crashdump_wait(wait_s * 1000, final_bar);
+    final_dump_state = -1;
+    final_bar();
+    sleep_ms(crashdump_status(NULL, 0) == CD_NONE ? 400 : 1500);   /* let the fb thread push it; time to read it */
     runner_exit(code);
 }
 

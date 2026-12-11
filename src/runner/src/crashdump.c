@@ -302,7 +302,7 @@ void cd_md5_file(const char *path, char out[33])
     uint8_t *buf = malloc(64 << 10);
     if (!buf) { close(fd); return; }
     ssize_t r;
-    while ((r = read(fd, buf, sizeof buf)) > 0) md5_put(&m, buf, (size_t)r);
+    while ((r = read(fd, buf, 64 << 10)) > 0) md5_put(&m, buf, (size_t)r);   /* (was sizeof buf: 4-byte reads, 30 s) */
     close(fd);
     free(buf);
     if (r < 0) return;
@@ -318,6 +318,11 @@ void cd_md5_file(const char *path, char out[33])
 
 /* ---------------- dump stream ---------------- */
 #define PG 4096u
+static volatile uint64_t cd_done, cd_total;   /* progress of crashdump_write_fd (bytes of the stream) */
+static volatile int cd_abort;                 /* set: stop after the current page, close the gzip (partial dump) */
+static volatile int cd_partial;               /* the last crashdump_write_fd stopped early */
+void crashdump_set_abort(int on) { cd_abort = on; }
+int crashdump_was_partial(void) { return cd_partial; }
 typedef struct { int reg; uint32_t base, size; uint64_t off; } run_t;
 
 static bool page_ok(const cd_region_t *r, uint32_t a, const uint8_t **src)
@@ -374,16 +379,28 @@ int crashdump_write_fd(int fd, const cd_region_t *rg, int n, const char *meta, u
     k += snprintf(h + k, hdr_len + 1 - k, "end\n");
     gz_enc_t *g = gz_open(fd);
     if (!g) { free(h); free(runs); return -ENOMEM; }
+    cd_total = off;
+    cd_done = 0;
+    cd_partial = 0;
     gz_put(g, h, hdr_len);
     free(h);
+    cd_done = hdr_len;
     static const uint8_t zero[PG];
-    for (int i = 0; i < nr && !g->err; i++) {
+    const char *se = getenv("EL71_CRASH_DUMP_SLOW_MS");    /* test: pause per MB (progress / partial dump tests) */
+    const long slow_ms = se ? atol(se) : 0;
+    for (int i = 0; i < nr && !g->err && !cd_partial; i++) {
         const cd_region_t *r = &rg[runs[i].reg];
         for (uint32_t a = runs[i].base; a - runs[i].base < runs[i].size; a += PG) {
+            if (cd_abort) { cd_partial = 1; break; }   /* the stream ends here: still a valid gzip (el71dump.py) */
             uint32_t len = runs[i].size - (a - runs[i].base) < PG ? runs[i].size - (a - runs[i].base) : PG;
             const uint8_t *s = r->host ? r->host + (a - r->base)
                              : mem_readable(a, len) ? (const uint8_t *)(uintptr_t)a : zero;
             gz_put(g, s, len);
+            cd_done += len;
+            if (slow_ms > 0 && !(cd_done & 0xFFFFF)) {
+                struct timespec ts = { slow_ms / 1000, slow_ms % 1000 * 1000000L };
+                nanosleep(&ts, NULL);
+            }
         }
     }
     uint64_t raw = g->in_total;
@@ -395,8 +412,9 @@ int crashdump_write_fd(int fd, const cd_region_t *rg, int n, const char *meta, u
 
 /* ---------------- at a crash ---------------- */
 static pthread_t dump_thr;
-static volatile int dump_state;          /* 0 none, 1 running, 2 done */
+static volatile int dump_state;          /* CD_NONE .. CD_FAILED (crashdump.h) */
 static char dump_path[600];
+static char dump_msg[160];               /* reason of a skip / failure, for the crash screen */
 
 static int dumps_keep(void)
 {
@@ -416,7 +434,9 @@ static void prune(const char *dir, int keep)
     struct dirent *de;
     while ((de = readdir(d)) && n < 128) {
         size_t l = strlen(de->d_name);
-        if (strncmp(de->d_name, "crash-", 6) || l < 14 || l >= 64 || strcmp(de->d_name + l - 7, ".ram.gz")) continue;
+        if (strncmp(de->d_name, "crash-", 6) || l < 14 || l >= 64) continue;
+        /* *.ram.gz.part = left by a runner killed while dumping: a readable partial gzip, counted as a dump */
+        if (strcmp(de->d_name + l - 7, ".ram.gz") && (l < 12 || strcmp(de->d_name + l - 12, ".ram.gz.part"))) continue;
         snprintf(names[n], sizeof names[n], "%s", de->d_name);
         ptr[n] = names[n];
         n++;
@@ -461,6 +481,7 @@ static void *dump_main(void *arg)
     /* the dump path ends in .ram.gz: report = base.txt */
     char *rp = strstr(meta, ".ram.gz.txt");
     if (rp) memmove(rp, rp + 7, strlen(rp + 7) + 1);
+    /* small, most useful regions first: a dump cut short (Exit pressed, time limit) keeps them */
     cd_region_t rg[12];
     int n = 0;
     rg[n++] = (cd_region_t){ "itcm", ITCM_BASE, ITCM_SIZE, itcm_shadow };
@@ -469,16 +490,17 @@ static void *dump_main(void *arg)
     rg[n++] = (cd_region_t){ "sram", SRAM_BASE, SRAM_SIZE, NULL };
     rg[n++] = (cd_region_t){ "sdram", SDRAM_BASE, SDRAM_SIZE, NULL };
     rg[n++] = (cd_region_t){ "a9", A9_BASE, A9_SIZE, NULL };
+    rg[n++] = (cd_region_t){ "host", 0x0F000000u, 0x00100000u, NULL };
     rg[n++] = (cd_region_t){ "vmwin", VMWIN_BASE, VMWIN_SIZE, NULL };
     for (int i = 0; i < EXTHP_NAR; i++)
         if (exthp_sz[i]) rg[n++] = (cd_region_t){ i ? "exthp1" : "exthp0", exthp_lo[i], exthp_sz[i], NULL };
-    rg[n++] = (cd_region_t){ "host", 0x0F000000u, 0x00100000u, NULL };
     char tmp[620];
     snprintf(tmp, sizeof tmp, "%s.part", dump_path);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
-        LOGW("crash", "memory dump %s: %s", tmp, strerror(errno));
-        dump_state = 2;
+        snprintf(dump_msg, sizeof dump_msg, "%s", strerror(errno));
+        LOGW("crash", "memory dump %s: %s", tmp, dump_msg);
+        dump_state = CD_FAILED;
         return NULL;
     }
     uint64_t raw = 0, gz = 0;
@@ -488,16 +510,22 @@ static void *dump_main(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double s = (double)(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     if (err || rename(tmp, dump_path)) {
-        LOGW("crash", "memory dump %s failed: %s", dump_path, strerror(err ? -err : errno));
-        unlink(tmp);
-    } else
-        LOGW("crash", "memory dump saved: %s (%.1f MB of pages -> %.1f MB, %.1f s; tools/el71dump.py)", dump_path,
-             raw / 1048576.0, gz / 1048576.0, s);
+        snprintf(dump_msg, sizeof dump_msg, "%s", strerror(err ? -err : errno));
+        LOGW("crash", "memory dump %s failed: %s (%s kept if any)", dump_path, dump_msg, tmp);
+        dump_state = CD_FAILED;
+    } else {
+        if (cd_partial)
+            LOGW("crash", "memory dump saved PARTIAL (stopped early: %.1f of %.1f MB): %s (-> %.1f MB, %.1f s)",
+                 cd_done / 1048576.0, cd_total / 1048576.0, dump_path, gz / 1048576.0, s);
+        else
+            LOGW("crash", "memory dump saved: %s (%.1f MB of pages -> %.1f MB, %.1f s; tools/el71dump.py)", dump_path,
+                 raw / 1048576.0, gz / 1048576.0, s);
+        dump_state = cd_partial ? CD_PARTIAL : CD_SAVED;
+    }
     char dir[600];
     snprintf(dir, sizeof dir, "%s", dump_path);
     char *sl = strrchr(dir, '/');
     if (sl) { *sl = 0; prune(dir[0] ? dir : "/", dumps_keep()); }
-    dump_state = 2;
     return NULL;
 }
 
@@ -514,21 +542,64 @@ void crashdump_start(const char *base, bool background)
     if (!statvfs(dir[0] ? dir : "/", &v)) {
         unsigned long long fr = (unsigned long long)v.f_bavail * v.f_frsize;
         if (fr < (64ull << 20)) {
+            snprintf(dump_msg, sizeof dump_msg, "only %llu MB free", fr >> 20);
             LOGW("crash", "memory dump skipped: only %llu MB free in %s (need 64 MB)", fr >> 20, dir);
+            dump_state = CD_SKIPPED;
             return;
         }
     }
-    dump_state = 1;
+    dump_state = CD_RUNNING;
     if (background && !pthread_create(&dump_thr, NULL, dump_main, NULL)) return;
     dump_main(NULL);
 }
 
-void crashdump_wait(int max_ms)
+int crashdump_status(char *buf, size_t n)
 {
-    if (dump_state != 1) return;
-    for (int i = 0; i < max_ms / 20 && dump_state == 1; i++) {
-        struct timespec ts = { 0, 20 * 1000000L };
-        nanosleep(&ts, NULL);
+    int st = dump_state;
+    const char *f = strrchr(dump_path, '/');
+    f = f ? f + 1 : dump_path;
+    switch (st) {
+    case CD_RUNNING: {
+        uint64_t t = cd_total, d = cd_done;
+        if (t) snprintf(buf, n, "Saving memory dump... %d%%", (int)(d * 100 / t));
+        else snprintf(buf, n, "Saving memory dump...");
+        break;
     }
-    if (dump_state == 1) LOGW("crash", "memory dump still running after %d ms: exiting anyway", max_ms);
+    case CD_SAVED: snprintf(buf, n, "Dump saved: %s", f); break;
+    case CD_PARTIAL: snprintf(buf, n, "Dump saved (partial %d%%): %s", cd_total ? (int)(cd_done * 100 / cd_total) : 0, f);
+        break;
+    case CD_FAILED: snprintf(buf, n, "Memory dump failed: %s", dump_msg); break;
+    case CD_SKIPPED: snprintf(buf, n, "Memory dump skipped: %s", dump_msg); break;
+    default: if (n) buf[0] = 0; break;
+    }
+    return st;
+}
+
+bool crashdump_wait(int max_ms, void (*tick)(void))
+{
+    if (dump_state != CD_RUNNING) return true;
+    struct timespec ts0, ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    for (;;) {
+        if (dump_state != CD_RUNNING) return true;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        long ms = (ts.tv_sec - ts0.tv_sec) * 1000 + (ts.tv_nsec - ts0.tv_nsec) / 1000000;
+        if (ms >= max_ms) break;
+        if (tick) tick();
+        struct timespec sl = { 0, 50 * 1000000L };
+        nanosleep(&sl, NULL);
+    }
+    /* time is up: cut the dump where it is (the gzip is closed properly; header lists all runs, the data stops) */
+    LOGW("crash", "memory dump still running after %d ms: stopping it, keeping a partial dump", max_ms);
+    cd_abort = 1;
+    for (int i = 0; i < 200 && dump_state == CD_RUNNING; i++) {   /* <= 10 s for the last chunk + fsync */
+        if (tick) tick();
+        struct timespec sl = { 0, 50 * 1000000L };
+        nanosleep(&sl, NULL);
+    }
+    if (dump_state == CD_RUNNING) {
+        LOGW("crash", "memory dump did not stop: exiting anyway (%s.part may be left)", dump_path);
+        return false;
+    }
+    return true;
 }

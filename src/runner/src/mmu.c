@@ -425,9 +425,12 @@ static void icache_flush_all(void)
         if (exthp_sz[i]) __builtin___clear_cache((char *)exthp_lo[i], (char *)exthp_lo[i] + exthp_sz[i]);
 }
 
+static uint64_t n_icache_mva_ext, n_icache_mva_skip;   /* diagnostics: by-MVA flushes inside the ext heap / skipped */
 static void icache_flush_mva(uint32_t mva)
 {
     mva &= ~31u;
+    if (exthp_owns(mva)) n_icache_mva_ext++;
+    if (!mem_readable(mva, 32)) n_icache_mva_skip++;
     if (mem_readable(mva, 32)) __builtin___clear_cache((char *)(uintptr_t)mva, (char *)(uintptr_t)mva + 32);
 }
 
@@ -503,6 +506,12 @@ uint32_t cp_access(unsigned cp, unsigned opc1, unsigned crn, unsigned crm, unsig
             LOGI("mmu", "SCTLR %08x -> %08x (M=%u A=%u C=%u I=%u V=%u S=%u R=%u)", old, val, val & 1, val >> 1 & 1,
                  val >> 2 & 1, val >> 12 & 1, val >> 13 & 1, val >> 8 & 1, val >> 9 & 1);
         if (val & SCTLR_V) LOGW("mmu", "SCTLR.V=1 (high vectors): not modelled, exceptions are host signals anyway");
+        /* MMU off after it was on = the firmware re-runs its boot code in-process (warm restart; user crash
+         * 2026-12-11 23:28 ended in a DSP-driver SExit during that re-init).  Log who did it, for the report. */
+        if ((old & SCTLR_M) && !(val & SCTLR_M)) {
+            LOGW("mmu", "firmware switches the MMU off: in-process restart (warm reset) follows; caller state:");
+            if (watch_regs) log_guest_state(LOG_WARN, "mmu", watch_regs);
+        }
         if (((old ^ val) & SCTLR_M) || ((val & SCTLR_M) && ((old ^ val) & (SCTLR_S | SCTLR_R)))) mmu_sync_all();
         return 0;
     }
@@ -760,6 +769,8 @@ static void mmu_exit_report(void)
          cp15.sctlr, cp15.ttbr, cp15.dacr, cp15.fcse, cp15.itcm, cp15.dtcm, (unsigned long long)cp15.n_tlb_all,
          (unsigned long long)cp15.n_tlb_mva, (unsigned long long)cp15.n_icache_all,
          (unsigned long long)cp15.n_icache_mva, (unsigned long long)cp15.n_dcache, (unsigned long long)cp15.n_other);
+    LOGI("mmu", "I-cache by MVA: %llu inside the ext heap, %llu skipped (not readable)",
+         (unsigned long long)n_icache_mva_ext, (unsigned long long)n_icache_mva_skip);
     LOGI("mmu", "shadow MMU: %u VM pages, %u overrides; syncs all %u / page %u; mmap %u, unmap %u", st.vm_pages,
          st.overrides, st.syncs_all, st.syncs_page, st.maps, st.unmaps);
     if (cp15.sctlr & SCTLR_M) mmu_compare(LOG_INFO, log_level >= LOG_DBG);

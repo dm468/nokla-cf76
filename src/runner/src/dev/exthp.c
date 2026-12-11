@@ -320,7 +320,14 @@ static void map_l1(void)
 static void hle_java_alloc(cpu_regs_t *r)
 {
     uint32_t n = r->r[0];
-    if (exthp_size) {
+    /* EL71_EXTHP_JAVA=0: the Java heap stays in the firmware heap (A/B test; EL71_JAVAHEAP_MB is then ignored) */
+    static int ext_java = -1;
+    if (ext_java < 0) {
+        const char *e = getenv("EL71_EXTHP_JAVA");
+        ext_java = !(e && !strcmp(e, "0"));
+        if (!ext_java && exthp_size) LOGI("exthp", "EL71_EXTHP_JAVA=0: Java heap block %u kB from the firmware heap", n >> 10);
+    }
+    if (exthp_size && ext_java) {
         uint32_t p = ext_malloc(n);
         if (p) {
             LOGI("exthp", "Java heap block %u kB from the ext heap at %08x (HeapCapacity %u kB)", n >> 10, p,
@@ -421,6 +428,8 @@ static int exthp_init(void)
     hle_bind_fn(SLOT_FREERAM, (void *)hle_ext_freeram, 0, "exthp_freeram");
     const char *j = getenv("EL71_JAVAHEAP_MB");
     unsigned jmb = j ? (unsigned)atoi(j) : 0;
+    const char *ej = getenv("EL71_EXTHP_JAVA");
+    if (jmb && ej && !strcmp(ej, "0")) { LOGW("exthp", "EL71_JAVAHEAP_MB ignored: EL71_EXTHP_JAVA=0"); jmb = 0; }
     if (jmb && W(JH_ALLOC) != 0xE51FF004u)
         LOGW("exthp", "EL71_JAVAHEAP_MB ignored: the image has no hle.tsv row A0B38068 exthp_java_alloc");
     else if (jmb && (jmb << 20) + 0x100000u < win_max[0] && (jmb << 20) + 0x100000u <= exthp_size) java_bytes = jmb << 20;

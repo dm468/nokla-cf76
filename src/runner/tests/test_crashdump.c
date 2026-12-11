@@ -93,6 +93,35 @@ TEST(crashdump_layout)
     close(fd);
 }
 
+TEST(crashdump_partial)
+{
+    /* stopped before the first page: valid gzip with the full header (all runs listed) and no data */
+    static uint8_t a[2 * 4096] __attribute__((aligned(4096)));
+    memset(a, 0x22, sizeof a);
+    cd_region_t rg[1] = { { "ra", 0x00080000u, sizeof a, a } };
+    int fd = memfd();
+    uint64_t raw = 0, gz = 0;
+    crashdump_set_abort(1);
+    CHECK_EQ(crashdump_write_fd(fd, rg, 1, "time: 2\n", &raw, &gz), 0);
+    crashdump_set_abort(0);
+    CHECK(crashdump_was_partial());
+    size_t zl;
+    uint8_t *z = read_all(fd, &zl);
+    uint8_t *d = malloc(raw + 16);
+    uint32_t dl = 0, used = 0;
+    CHECK_EQ(rsvc_inflate(z, (uint32_t)zl, d, (uint32_t)raw + 16, RSVC_INFLATE_GZIP, &dl, &used), 0);
+    CHECK_EQ(dl, raw);
+    CHECK_EQ(raw, 4096);                                /* header page only */
+    CHECK(strstr((char *)d, "run ra 00080000 00002000 ") != NULL);
+    /* and a normal one again afterwards */
+    int fd2 = memfd();
+    CHECK_EQ(crashdump_write_fd(fd2, rg, 1, "time: 3\n", &raw, &gz), 0);
+    CHECK(!crashdump_was_partial());
+    CHECK_EQ(raw, 4096 + sizeof a);
+    free(z); free(d);
+    close(fd); close(fd2);
+}
+
 TEST(crashdump_md5)
 {
     int fd = memfd();
@@ -101,5 +130,12 @@ TEST(crashdump_md5)
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
     cd_md5_file(path, m);
     CHECK(!strcmp(m, "900150983cd24fb0d6963f7d28e17f72"));
+    /* > one read buffer (64 KB) */
+    static uint8_t big[200000];
+    for (unsigned i = 0; i < sizeof big; i++) big[i] = (uint8_t)(i * 7);
+    CHECK_EQ(ftruncate(fd, 0), 0);
+    CHECK_EQ(pwrite(fd, big, sizeof big, 0), (ssize_t)sizeof big);
+    cd_md5_file(path, m);
+    CHECK(!strcmp(m, "0dc70e7e16bbf09a7fd2ced0d7b72376"));
     close(fd);
 }

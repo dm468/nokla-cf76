@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "decode.h"
 #include "dev.h"
 #include "mem.h"
@@ -38,6 +39,18 @@ static void unknown_mmio(uint32_t addr, unsigned size, bool wr, uint32_t val)
     else LOGW("mmio", "unknown R%u %08x pc=%08x", size * 8, addr, bus_cur_pc);
 }
 
+/* C8000000..EFFFFFFF: nothing on the PMB8876 bus (EBU CS at C0000000 is 8 MB, peripherals from F0000000).  An access
+ * there is a wild pointer (e.g. a NULL object whose field read returned an ITCM vector-table word "e59fd07c", user
+ * crash 2026-12-11 23:28): a data abort / crash report at the guilty pc, not a silent 0 (the firmware then ran on,
+ * walked 2400 such bytes and restarted itself in-process).  EL71_MMIO_WILD=0: the old silent read-as-zero. */
+static int wild_hole = -1;
+static inline bool in_hole(uint32_t addr)
+{
+    if (addr < 0xC8000000u || addr >= 0xF0000000u) return false;
+    if (wild_hole < 0) { const char *e = getenv("EL71_MMIO_WILD"); wild_hole = !(e && !strcmp(e, "0")); }
+    return wild_hole;
+}
+
 bool bus_read(uint32_t addr, unsigned size, uint32_t *val)
 {
     if (addr < lowshadow_limit) {
@@ -57,6 +70,7 @@ bool bus_read(uint32_t addr, unsigned size, uint32_t *val)
         return true;
     }
     if (mem_readable(addr, size)) { *val = rd_host(addr, size); return true; }
+    if (in_hole(addr)) { unknown_mmio(addr, size, false, 0); return false; }
     if (addr >= MMIO_LO) { unknown_mmio(addr, size, false, 0); *val = 0; return true; }
     return false;
 }
@@ -80,6 +94,7 @@ bool bus_write(uint32_t addr, unsigned size, uint32_t val)
         return true;
     }
     if (mem_writable(addr, size)) { wr_host(addr, size, val); return true; }
+    if (in_hole(addr)) { unknown_mmio(addr, size, true, val); return false; }
     if (addr >= MMIO_LO) { unknown_mmio(addr, size, true, val); return true; }
     return false;
 }

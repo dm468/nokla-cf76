@@ -35,9 +35,17 @@ static void jvm_opts_dump(void)
     }
 }
 
+static uint64_t jf_calls, jf_big, jf_bytes;
+static void jf_report(void)
+{
+    LOGI("jvm", "jvm_cache_flush: %llu calls, %llu with > 8 bytes (%llu bytes flushed)", (unsigned long long)jf_calls,
+         (unsigned long long)jf_big, (unsigned long long)jf_bytes);
+}
 static void hle_jvm_cache_flush(cpu_regs_t *r)
 {
     uint32_t a = r->r[0], n = r->r[1];
+    if (!jf_calls++) at_exit_hook(jf_report);
+    if (n > 8) { jf_big++; jf_bytes += n; }
     if (log_once(0x4A564D0000000000ull)) LOGD("hle", "jvm_cache_flush(%08x, %u) from lr=%08x", a, n, r->r[14]);
     if (js_on < 0) { js_on = getenv("EL71_JVM_STAT") != NULL; if (js_on) { at_exit_hook(js_dump); at_exit_hook(jvm_opts_dump); } }
     if (js_on) {
