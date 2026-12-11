@@ -25,6 +25,9 @@
  *      starts the runner again with the same options without bringing KaiOS back.  Exit (right soft key, red, back,
  *      pad B / View) or no key for S seconds (default 60) -> the original exit code (3 guest / 4 runner bug /
  *      2 die): KaiOS comes back.  EL71_CRASH_RESTART=0 (runh.sh: restart budget used up) shows only Exit.
+ * Memory dump (crashdump.h): crash-YYYYMMDD-HHMMSS.ram.gz next to the report, written by a background thread while
+ * the screen runs (EL71_CRASH_DUMPS=N keeps N, default 2, 0 = off); without the screen only when EL71_CRASH_DUMPS is
+ * set (PC runs), synchronously.
  * Exit hooks run in both cases (flash working copy fdatasync, card helper, modem, GPU socket, ...), as before.
  *
  * Tests: EL71_CRASH_TEST=abort|prefetch|undef|sexit|hang[@SECONDS] (default 30 s after the guest start) makes the

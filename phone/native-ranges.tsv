@@ -43,6 +43,7 @@ a0554500 a05545b0 mmc_fs_fatumount
 a05545b0 a0554624 mmc_fs_fatabort
 a057966c a05797fc simdd_power_on
 a0579944 a0579bcc simdd_perform
+a05c12c8 a05c12ec ussd_free_late
 a0608ae0 a0608b1c lcd_dif_data
 a0608b1c a0608ba8 dif_cmd_mode
 a060a604 a060a640 lcd_dif_cmd

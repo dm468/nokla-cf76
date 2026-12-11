@@ -27,6 +27,7 @@
 #include "btpad.h"
 #include "flashled.h"
 #include "bootfont.h"
+#include "crashdump.h"
 
 int crash_opt_screen;
 
@@ -646,6 +647,11 @@ static NORETURN void screen_run(void)
     if ((e = getenv("EL71_CRASH_KEEP"))) keep = atoi(e) > 0 ? atoi(e) : 1;
     write_report(report_txt, png, last_frame);
     prune_reports(dir, keep);
+    {   /* memory dump in the background (crashdump.h); waited for before the exit */
+        char rb[640];
+        snprintf(rb, sizeof rb, "%.*s", (int)strlen(report_txt) - 4, report_txt);
+        crashdump_start(rb, true);
+    }
     LOGW("crash", "crash screen: %s; %s or no key for %d s -> exit %d", crash_kind_title(ci.kind),
          restart_ok ? "Restart -> exit 75 (runh.sh restarts EL71), Exit" : "Exit (restart not offered)", timeout_s, ci.exit_code);
     log_flush();
@@ -677,6 +683,7 @@ static NORETURN void screen_run(void)
     show(screen);
     sleep_ms(400);                                          /* let the fb thread push it */
     LOGW("crash", "crash screen done: %s, exit %d", key_action == 1 ? "Restart" : "Exit", code);
+    crashdump_wait(20000);
     runner_exit(code);
 }
 
@@ -695,6 +702,12 @@ void crash_stop(const cpu_regs_t *r, const char *what, int exit_code)
              ci.sx_param, ci.sx_module_id, ci.sx_module, ci.sx_text);
     bool on_f = syscall(SYS_gettid) == getpid();
     if (crash_opt_screen > 0 && guest_started && on_f) screen_run();
+    if (guest_started && on_f && getenv("EL71_CRASH_DUMPS")) {   /* no crash screen (PC): dump only on request */
+        char tb[32], rb[600];
+        fmt_time(ci.time, tb, sizeof tb, "%Y%m%d-%H%M%S");
+        snprintf(rb, sizeof rb, "%s/crash-%s", report_dir(), tb);
+        crashdump_start(rb, false);
+    }
     runner_exit(exit_code);
 }
 

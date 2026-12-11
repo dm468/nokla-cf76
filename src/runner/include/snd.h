@@ -35,7 +35,8 @@ void snd_ch_counters(int c, uint64_t *dropped, uint64_t *dry);   /* frames dropp
 bool snd_running(void);                     /* started with a real sink (alsa / file / wav), not null */
 unsigned snd_lead_us(void);                 /* fixed latency behind the rings (mixer lead + one period) */
 void snd_log_stats(void);                   /* per-source counters (info log) */
-void snd_flush_hint(void);                  /* stream ended: let the sink go idle after draining */
+void snd_flush_hint(void);
+void snd_keep_open(bool on);                /* call voice path up: do not close an open ALSA device on silence */                  /* stream ended: let the sink go idle after draining */
 
 /* the mix as it leaves the mixer (thread snd, 20 ms periods of 48 kHz stereo; before the master volume): the
  * overlay's screen recorder.  NULL = none.  Master volume Q15 (32768 = unity, 0 = mute) on top of everything. */

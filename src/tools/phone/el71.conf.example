@@ -15,6 +15,9 @@
 # Power: the Nokia sleeps (system suspend) while EL71 idles with the screen off; 0 = stay awake the whole session
 #EL71_SUSPEND=0
 
+# Crash: memory dumps (out/el71/crash-<time>.ram.gz, a few MB each) kept next to the crash reports; 0 = no dump
+#EL71_CRASH_DUMPS=2
+
 # EL71 Bluetooth: off = no Bluetooth in EL71 (KaiOS keeps the controller)
 #EL71_BT=off
 

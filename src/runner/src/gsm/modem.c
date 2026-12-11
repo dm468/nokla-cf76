@@ -682,8 +682,22 @@ int modem_ussd_cancel(void)
     return ussd_send(0x3C, NULL, 0, NULL);
 }
 
+/* indications received, per service/message (logged at exit: what keeps waking the phone) */
+static struct { uint8_t svc; uint16_t msg; unsigned n; } ind_count[24];
+static void count_indication(int svc, uint16_t msg)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(ind_count); i++) {
+        if (ind_count[i].n && (ind_count[i].svc != svc || ind_count[i].msg != msg)) continue;
+        ind_count[i].svc = (uint8_t)svc;
+        ind_count[i].msg = msg;
+        ind_count[i].n++;
+        return;
+    }
+}
+
 static void on_indication(int svc, uint16_t msg, const uint8_t *p, size_t n)
 {
+    count_indication(svc, msg);
     if (M.logev) LOGI("modem", "indication svc %02x msg %04x (%zu bytes)", svc, msg, n);
     if (svc == SVC_VOICE && (msg == 0x3E || msg == 0x3D) && M.ussd) {
         modem_event_t e = { .kind = ME_USSD };
@@ -777,6 +791,15 @@ static void register_indications(void)
     k = qmi_put_tlv(t, 0x10, &one, 1);                /* WMS_SET_EVENT_REPORT: new MT message */
     poll_send(SVC_WMS, 0x01, t, k);
     poll_send(SVC_VOICE, 0x2F, NULL, 0);              /* GET_ALL_CALL_INFO: calls already up */
+    /* NAS_INDICATION_REGISTER: everything this client would get by default OFF.  The bridge reads the network state
+     * by polling (only while EL71 is busy) and uses no NAS indication; each one is a wakeup of the suspended phone
+     * (modem_IPCRTR wakeup source).  Off: system selection pref 0x10, serving system 0x13, network time 0x17, system
+     * info 0x18, signal info 0x19, error rate 0x1A, current PLMN name 0x1E. */
+    static const uint8_t off_tlv[] = { 0x10, 0x13, 0x17, 0x18, 0x19, 0x1A, 0x1E };
+    uint8_t zero = 0;
+    k = 0;
+    for (unsigned i = 0; i < sizeof off_tlv; i++) k += qmi_put_tlv(t + k, off_tlv[i], &zero, 1);
+    poll_send(SVC_NAS, 0x03, t, k);
 }
 
 void pm_activity(const char *why);
@@ -1100,6 +1123,11 @@ static void modem_fini(void)
         }
     M.stop = true;
     pthread_join(M.th, NULL);
+    char b[512];
+    int k = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(ind_count) && ind_count[i].n; i++)
+        k += snprintf(b + k, sizeof b - k, " %02x/%04x x%u", ind_count[i].svc, ind_count[i].msg, ind_count[i].n);
+    LOGI("modem", "indications received (svc/msg):%s", k ? b : " none");
     close(M.fd);
     M.fd = -1;
 }

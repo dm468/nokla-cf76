@@ -234,3 +234,37 @@ static void hle_fill_triangle(cpu_regs_t *r)
     ft_next_piece(r);
 }
 HLE_STUB("java_fill_triangle", hle_fill_triangle, 0);
+
+/* ---- freeUSSD A05C12C8 (Thumb): free the last USSD answer one step later (2026-12-11) ----
+ * Firmware use-after-free: the USSD answer viewer's text WSHDR points INTO the USSD buffer *(A8E371A8+8) (no copy).
+ * "Delete" -> Yes: the USSD CSM (FUN_a066e86c, event 0x1B -> FUN_a066e5ae -> FUN_a05c1856) calls freeUSSD while the
+ * viewer still exists; closing the dialog then refocuses the viewer, whose onFocus (FUN_a0670454) does
+ * CutWSTR(text, 0) and copies the text.  On the stock phone the freed block's page usually stays mapped (harmless
+ * write into freed memory); with EL71_GSM=hle (no L1/L2/RR allocations in the same pages) the buffer was alone in its
+ * VM page, the firmware heap unmapped the page and EL71 stopped with a data abort (PC: CutWSTR+8, lr
+ * FUN_a0670454+0x4a, T_MMIMN; phone crash 2026-12-11 18:42).
+ * The stub does what freeUSSD does, except that the buffer is freed at the NEXT freeUSSD (next USSD answer / menu /
+ * close), when the old viewer is gone: at most one stale buffer (a few hundred bytes) stays allocated. */
+#define USSD_G      0xA8E371A8u     /* *(A05C1660): USSD state; +8 = current buffer (byte 0 = type), +0x10 */
+#define USSD_STOP5  0xA080027Cu     /* ARM veneer of FUN_a092f630 (called with 0 for type 5) */
+#define FW_MFREE    0xA0092F93u
+static uint32_t ussd_pending;
+static void hle_free_ussd(cpu_regs_t *r)
+{
+    uint32_t buf = gw(USSD_G + 8);
+    uint32_t sp = r->r[13] - 16;
+    if (buf) {
+        if (*(volatile uint8_t *)(uintptr_t)buf == 5) {
+            uint32_t a = 0;
+            hle_call_guest(USSD_STOP5, &a, 1, sp);
+        }
+        uint32_t old = ussd_pending;
+        ussd_pending = gw(USSD_G + 8);           /* (FUN_a092f630 does not change it; re-read as the original does) */
+        if (old && old != ussd_pending) hle_call_guest(FW_MFREE, &old, 1, sp);
+        *(volatile uint32_t *)(uintptr_t)(USSD_G + 8) = 0;
+        *(volatile uint32_t *)(uintptr_t)(USSD_G + 0x10) = 0;
+        LOGI("hle", "freeUSSD: buffer %08x kept until the next one (freed %08x)", ussd_pending, old);
+    }
+    r->r[0] = 0;
+}
+HLE_STUB("ussd_free_late", hle_free_ussd, 0);

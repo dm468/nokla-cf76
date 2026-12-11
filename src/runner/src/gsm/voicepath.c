@@ -18,6 +18,7 @@
 #include <sound/asound.h>
 #include "log.h"
 #include "modem.h"
+#include "snd.h"
 
 static int fd_p = -1, fd_c = -1;
 
@@ -114,6 +115,7 @@ static void apply_on(bool on, bool hf)
         route("on", hf ? "speaker" : "handset", NULL);
         fd_p = voice_pcm_open("/dev/snd/pcmC0D34p");
         fd_c = voice_pcm_open("/dev/snd/pcmC0D34c");
+        snd_keep_open(true);
         LOGI("voice", "call audio on, %s (VoiceMMode1 hostless: playback %s, capture %s)", hf ? "LOUDSPEAKER" : "earpiece",
              fd_p >= 0 ? "ok" : "FAILED", fd_c >= 0 ? "ok" : "FAILED");
     } else if (!on && (fd_p >= 0 || fd_c >= 0)) {
@@ -121,6 +123,7 @@ static void apply_on(bool on, bool hf)
         if (fd_p >= 0) { ioctl(fd_p, SNDRV_PCM_IOCTL_DROP); close(fd_p); }
         fd_p = fd_c = -1;
         route("off", NULL, NULL);
+        snd_keep_open(false);
         LOGI("voice", "call audio off");
     }
 }

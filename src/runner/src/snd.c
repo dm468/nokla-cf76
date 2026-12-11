@@ -324,6 +324,19 @@ static void wav_header(void)
 }
 static void wav_atexit(void) { if (wav_f) wav_header(); }
 
+/* call audio (gsm/voicepath.c): while a call's voice path is up, an open ALSA device is not closed when EL71's
+ * sounds pause.  Each open/close of pcmC0D0p adds/removes a MultiMedia front end on PRI_MI2S_RX, the back end the
+ * call's VoiceMMode1 uses too; EL71 opened it for every key beep / ring-back burst and closed it 0.4 s later
+ * (phone 2026-12-11: 5 opens during one call set-up), the last close falling in the first seconds of the
+ * conversation.  EL71_SND_CALL_KEEP=0: old behaviour. */
+static volatile int keep_open;
+void snd_keep_open(bool on)
+{
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("EL71_SND_CALL_KEEP"); en = !(e && !strcmp(e, "0")); }
+    __atomic_store_n(&keep_open, on && en, __ATOMIC_SEQ_CST);
+}
+
 /* power (pm.c): the sound thread is playing (not parked in its idle futex wait) */
 static volatile int snd_started;
 int snd_busy(void) { return snd_started && !__atomic_load_n(&sleeping, __ATOMIC_SEQ_CST); }
@@ -404,7 +417,7 @@ static void *snd_thread(void *arg)
                 fd = -1;
                 continue;
             }
-            if (idle >= IDLE_CLOSE_PERIODS) {
+            if (idle >= IDLE_CLOSE_PERIODS && !__atomic_load_n(&keep_open, __ATOMIC_SEQ_CST)) {
                 ioctl(fd, SNDRV_PCM_IOCTL_DRAIN);
                 close(fd);
                 fd = -1;

@@ -1,5 +1,6 @@
 /* mmu.c — virtual CP15/CP14 + shadow MMU (mmu.h, DESIGN §2.3, M1-T3). */
 #define _GNU_SOURCE
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -435,6 +436,25 @@ static unsigned c15_index(unsigned opc1, unsigned crm)
     return (opc1 == 7 ? 4 : opc1 == 1 ? 2 : 0) + (crm & 1);
 }
 
+/* debug: EL71_MMU_WATCH=PAGE (hex): log the guest call chain at every TLB invalidate of that VM page */
+static cpu_regs_t *watch_regs;
+static void watch_page(uint32_t va)
+{
+    static int init; static uint32_t w;
+    if (!init) { const char *e = getenv("EL71_MMU_WATCH"); w = e ? (uint32_t)strtoul(e, NULL, 16) & ~0xFFFu : 0; init = 1; }
+    if (!w || (va & ~0xFFFu) != w || !watch_regs) return;
+    cpu_regs_t *r = watch_regs;
+    char b[1200]; int k = 0;
+    for (int i = 0; i < 160 && k < (int)sizeof b - 12; i++) {
+        uint32_t a = r->r[13] + 4 * i, v;
+        if (!mem_readable(a, 4)) break;
+        v = *(volatile uint32_t *)(uintptr_t)a;
+        if (v - 0xA0000000u < 0x02000000u) k += snprintf(b + k, sizeof b - k, " %08x", v);
+    }
+    LOGI("mmu", "WATCH tlb inval %08x pc=%08x lr=%08x r0=%08x sp=%08x code on stack:%s", va, r->r[15], r->r[14], r->r[0],
+         r->r[13], b);
+}
+
 uint32_t cp_access(unsigned cp, unsigned opc1, unsigned crn, unsigned crm, unsigned opc2, bool write, uint32_t val,
                    bool *ok)
 {
@@ -522,7 +542,7 @@ uint32_t cp_access(unsigned cp, unsigned opc1, unsigned crn, unsigned crm, unsig
     case 8:                                               /* TLB: c8,c7 unified, c8,c5 I, c8,c6 D */
         if (crm == 5 || crm == 6 || crm == 7) {
             if (opc2 == 0) { cp15.n_tlb_all++; if (cp15.sctlr & SCTLR_M) mmu_sync_all(); return 0; }
-            if (opc2 == 1) { cp15.n_tlb_mva++; if (cp15.sctlr & SCTLR_M) mmu_sync_page(val); return 0; }
+            if (opc2 == 1) { cp15.n_tlb_mva++; watch_page(val); if (cp15.sctlr & SCTLR_M) mmu_sync_page(val); return 0; }
         }
         break;
     case 9:
@@ -557,6 +577,7 @@ bool cp_exec_insn(cpu_regs_t *r, uint32_t insn, bool *modelled)
     unsigned cp = (insn >> 8) & 15, opc1 = (insn >> 21) & 7, crn = (insn >> 16) & 15, crm = insn & 15,
              opc2 = (insn >> 5) & 7, rd = (insn >> 12) & 15;
     bool rd_op = insn & (1u << 20), ok;
+    watch_regs = r;
     if (rd_op) {
         uint32_t v = cp_access(cp, opc1, crn, crm, opc2, false, 0, &ok);
         if (rd == 15) r->cpsr = (r->cpsr & 0x0FFFFFFFu) | (v & 0xF0000000u);
@@ -576,6 +597,7 @@ bool cp_exec_insn(cpu_regs_t *r, uint32_t insn, bool *modelled)
 static void cp_stub(cpu_regs_t *r, unsigned cp, unsigned opc1, unsigned crn, unsigned crm, unsigned opc2, bool wr)
 {
     bool ok;
+    watch_regs = r;
     if (wr) cp_access(cp, opc1, crn, crm, opc2, true, r->r[0], &ok);
     else r->r[0] = cp_access(cp, opc1, crn, crm, opc2, false, 0, &ok);
     if (!ok && log_once(0x4D50330000000000ull | cp << 16 | opc1 << 12 | crn << 8 | crm << 4 | opc2))
