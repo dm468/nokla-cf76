@@ -250,6 +250,15 @@ EL71 работает своим Bluetooth-стеком через контро�
 эльф на EL71 (например, в `4:\ZBin`) и запустить из «Моих файлов». Пишет 4 МБ во временную папку `X:\sdbench.tmp`
 и удаляет её; результаты — на экране и в `4:\ZBin\sdbench.txt` (`0:\Misc\sdbench.txt`).
 
+**GPS** (`phone/elf/gpsview_ELKA.elf`, исходник `src/elf/gpsview`) — GPS самой Nokia (GPS/ГЛОНАСС/Galileo/BeiDou,
+приёмник модема) для эльфов. Скопировать в `4:\ZBin` и запустить из «Моих файлов». Экран: состояние
+(Searching / Fix / Paused), координаты, высота, скорость и курс, точность, спутники «использовано / слышно», время UTC,
+уровни сигнала спутников. Левая софт / OK — формат координат, правая софт — выход. Закрытие флипа закрывает эльф.
+- GPS работает, только пока эльф открыт и EL71 не спит. Когда телефон засыпает (экран погас, клавиатура заблокирована,
+  флип закрыт), приёмник выключается и сну не мешает; после пробуждения включается сам.
+- В помещении фиксации обычно нет; первая фиксация у окна/на улице — от ~30 с до пары минут.
+- Настройки и геолокация KaiOS не трогаются. `EL71_RSVC_GPS=0` — выключить. Координаты в журнал не пишутся.
+
 ## 11. Геймпад Xbox (Bluetooth LE)
 
 Xbox Wireless Controller подключается к Nokia рядом с Bluetooth EL71 (нужен Bluetooth EL71, в KaiOS он выключен).
@@ -411,7 +420,7 @@ VBoxManage modifyvm "<ВМ>" --uart1 0x3F8 4 --uartmode1 tcpclient 127.0.0.1:277
 | 0x3F9 | сервисы раннера `int32_t rsvc(op, a1, a2, a3)` | `runner/include/rsvc_proto.h` | `EL71_RSVC=0` |
 
 `rsvc`: ответ ≥ 0 — успех, < 0 — `-errno` (Linux). Плохой указатель эльфа → `-EFAULT`. `PROBE` — версия и маска
-`RSVC_F_*`. Группы выключаются `EL71_RSVC_PRESENT/_FILE/_NET/_CPU/_PAD/_OVL=0`.
+`RSVC_F_*`. Группы выключаются `EL71_RSVC_PRESENT/_FILE/_NET/_CPU/_PAD/_OVL/_GPS=0`.
 
 | Группа | Подкоманды | Суть |
 |---|---|---|
@@ -423,5 +432,6 @@ VBoxManage modifyvm "<ВМ>" --uart1 0x3F8 4 --uartmode1 tcpclient 127.0.0.1:277
 | 0x5xx вычисления | `CPU_MEMCPY/MEMSET`, `CPU_SHA256` (+INIT/ADD/END), `CPU_AEAD` (ChaCha20-Poly1305, AES-GCM), `CPU_INFLATE` (raw/zlib/gzip), `CPU_X25519`, `CPU_P256_VERIFY`; асинхронно `CPU_SUBMIT` + `CPU_JOB_POLL` | на процессоре Nokia; асинхронно — входы копируются при SUBMIT, результат пишется при POLL |
 | 0x6xx геймпад | `PAD_STATE`, `PAD_KEYS`, `PAD_MODE` | кнопки, стики, курки, заряд; `PAD_KEYS 0` — пад не нажимает клавиши EL71 (включаются снова через 3 с после последнего `PAD_STATE`) |
 | 0x7xx оверлей | `OVL_POLL`, `OVL_GRAB`, `OVL_SHOT`, `OVL_REC`, `OVL_INFO`, `OVL_FRAME`, `OVL_VOLUME`, `OVL_PAD_PAIR` | для демона оверлея (исходник `src/elf/overlay`) |
+| 0x8xx GPS | `GPS_OPEN`, `GPS_CLOSE`, `GPS_GET`, `GPS_SATS` | координаты, скорость, точность, спутники; приёмник работает, только пока эльф держит сеанс и EL71 не спит; описание — `src/docs/GPS.md` |
 
 Тесты раннера: `make -C src/runner test` (rsvc: `TESTS=rsvc`).

@@ -75,6 +75,7 @@ typedef int32_t (*rsvc_fn)(uint32_t op, uint32_t a1, uint32_t a2, uint32_t a3);
 #define RSVC_F_OVL     (1u << 6)  /* game overlay (0x700): Xbox-button trigger, screenshots, screen recording */
 #define RSVC_F_PADMODE (1u << 7)  /* gamepad mode switch (0x602: direct / key emulation) */
 #define RSVC_F_OVLPEND (1u << 8)  /* retired 2026-12-11 (still set by rsvc.c): the files go to the card directly now */
+#define RSVC_F_GPS     (1u << 9)  /* GPS (0x800): the Nokia's GNSS engine (QMI LOC service of the modem) */
 
 typedef struct {
     uint32_t size;          /* in: sizeof(rsvc_info_t) (the runner writes at most this much) */
@@ -389,5 +390,98 @@ typedef struct {
 
 #define RSVC_FILES_HOST  0          /* the Nokia's folder (EL71_OVL_DIR / /sdcard/EL71) */
 #define RSVC_FILES_CARD  1          /* the memory card 4:\ (Pictures\, Videos\) */
+
+/* ======== 0x800 GPS: the Nokia's own GNSS receiver (Qualcomm modem engine, QMI LOC service) ========
+ * The engine runs only while at least one ELF holds a session (OPEN .. CLOSE) AND EL71 is awake: whenever the runner's
+ * power manager lets the phone sleep (screen dark / keypad locked / flip closed, ~15 s later: dev/pm.c) the engine is
+ * stopped (state RSVC_GPS_ST_PAUSED, the phone suspends as without GPS); when EL71 wakes up (key, flip, call...) it is
+ * started again by itself (state SEARCH, then FIX again: a warm start, usually a few seconds).  With EL71_SUSPEND=0 the
+ * engine is never paused.  The ELF just polls GET (~1 Hz); a session whose ELF has not called GET / SATS for 15 s
+ * (crashed, killed) is closed by the runner, and all sessions end when EL71 exits.  KaiOS's own location stack is
+ * not touched (the runner is one more LOC client of the modem, like the GPS HAL).
+ * Positions: WGS-84, the engine's final fixes only (session status "success"; the coarse cell-based estimates it
+ * reports while searching are not passed on).  Indoors there is usually no fix: GET says SEARCH with the satellites
+ * it hears (sats_view, SATS). */
+#define RSVC_GPS_OPEN  0x800u   /* a1 = 0.  r0 = session handle (> 0) / -ENODEV no GNSS (no LOC service: PC, qemu) /
+                                   -EMFILE (RSVC_GPS_MAX_SESSIONS open) */
+#define RSVC_GPS_CLOSE 0x801u   /* a1 = handle.  r0 = 0 / -EBADF.  The last CLOSE stops the engine */
+#define RSVC_GPS_GET   0x802u   /* a1 = handle, a2 = rsvc_gps_t * (in: .size).  r0 = RSVC_GPS_ST_* (= .state) */
+#define RSVC_GPS_SATS  0x803u   /* a1 = handle, a2 = rsvc_gps_sat_t array, a3 = max entries.  r0 = entries written
+                                   (the satellites of the engine's last report, strongest first) */
+#define RSVC_GPS_MAX_SESSIONS 4
+#define RSVC_GPS_MAX_SATS 64
+
+#define RSVC_GPS_ST_OFF      0  /* no engine (not started yet) */
+#define RSVC_GPS_ST_STARTING 1  /* start requested, waiting for the engine */
+#define RSVC_GPS_ST_SEARCH   2  /* engine on, no current fix (the last one, if any, stays in the struct: .fix_age_ms) */
+#define RSVC_GPS_ST_FIX      3  /* a fix within the last 3 s */
+#define RSVC_GPS_ST_PAUSED   4  /* EL71 idle (phone may sleep): engine stopped, restarts when EL71 wakes */
+#define RSVC_GPS_ST_ERROR    5  /* the engine refused to start / the modem went away: the runner retries every 10 s */
+
+/* rsvc_gps_t.valid */
+#define RSVC_GPSV_POS    (1u << 0)  /* lat_e7 / lon_e7 (set once a fix was ever received in this session) */
+#define RSVC_GPSV_ALT    (1u << 1)  /* alt_cm (mean sea level) */
+#define RSVC_GPSV_ALTELL (1u << 2)  /* alt_ell_cm (WGS-84 ellipsoid) */
+#define RSVC_GPSV_SPEED  (1u << 3)
+#define RSVC_GPSV_COURSE (1u << 4)
+#define RSVC_GPSV_HACC   (1u << 5)
+#define RSVC_GPSV_VACC   (1u << 6)
+#define RSVC_GPSV_TIME   (1u << 7)  /* utc_ms */
+#define RSVC_GPSV_DOP    (1u << 8)
+
+typedef struct {
+    uint32_t size;              /* in: sizeof(rsvc_gps_t); out: the runner's size (fields past the caller's size are
+                                   not written) */
+    uint32_t state;             /* out: RSVC_GPS_ST_* */
+    uint32_t valid;             /* out: RSVC_GPSV_* of the fields below (last fix) */
+    int32_t lat_e7, lon_e7;     /* degrees x 1e7 (north / east positive) */
+    int32_t alt_cm;             /* altitude above mean sea level, cm */
+    int32_t alt_ell_cm;         /* altitude above the WGS-84 ellipsoid, cm */
+    uint32_t speed_cms;         /* horizontal speed, cm/s */
+    uint32_t course_cdeg;       /* heading 0..35999 (0.01 degree, 0 = north, clockwise) */
+    uint32_t hacc_cm;           /* horizontal uncertainty (circular, 1 sigma ~ 39 %; x1.5 ~ 68 %), cm */
+    uint32_t vacc_cm;           /* vertical uncertainty, cm */
+    uint32_t utc_ms_lo, utc_ms_hi; /* UTC time of the fix: Unix milliseconds (uint64 split) */
+    uint32_t fix_age_ms;        /* ms since the last fix (0xFFFFFFFF: none in this session) */
+    uint16_t hdop_x100, pdop_x100;
+    uint8_t sats_used;          /* satellites used in the last fix */
+    uint8_t sats_view;          /* satellites tracked now (signal > 0) */
+    uint8_t sats_known;         /* entries SATS would return now */
+    uint8_t tech;               /* technology of the last fix: RSVC_GPST_* bits */
+    uint32_t fixes;             /* fixes received since OPEN */
+    uint32_t ttff_ms;           /* time to first fix of the current engine run (0: none yet) */
+    uint32_t run_ms;            /* time since the engine was (re)started (0 when not running) */
+    uint32_t reserved[4];
+} rsvc_gps_t;
+
+#define RSVC_GPST_SAT    (1u << 0)  /* satellites */
+#define RSVC_GPST_CELL   (1u << 1)
+#define RSVC_GPST_WIFI   (1u << 2)
+#define RSVC_GPST_SENSOR (1u << 3)
+
+/* rsvc_gps_sat_t.system (the LOC service's numbering) */
+#define RSVC_GNSS_GPS     1     /* svid 1..32 */
+#define RSVC_GNSS_GALILEO 2     /* svid 301..336 */
+#define RSVC_GNSS_SBAS    3     /* svid 33..64, 120..158 */
+#define RSVC_GNSS_COMPASS 4
+#define RSVC_GNSS_GLONASS 5     /* svid 65..96 */
+#define RSVC_GNSS_BDS     6     /* svid 201..237 */
+#define RSVC_GNSS_QZSS    7     /* svid 193..197 */
+/* rsvc_gps_sat_t.flags */
+#define RSVC_SAT_USED     (1u << 0) /* used in the last fix */
+#define RSVC_SAT_TRACKED  (1u << 1) /* being tracked (else: searched for / known from almanac) */
+#define RSVC_SAT_EPH      (1u << 2) /* has ephemeris */
+#define RSVC_SAT_ALM      (1u << 3) /* has almanac */
+
+typedef struct {
+    uint16_t svid;              /* engine's satellite id (ranges above) */
+    uint8_t system;             /* RSVC_GNSS_* (0 unknown) */
+    uint8_t flags;              /* RSVC_SAT_* */
+    uint16_t snr_x10;           /* carrier-to-noise, dB-Hz x 10 (0 = not heard) */
+    int8_t elev;                /* elevation, degrees (-128 unknown) */
+    uint8_t reserved0;
+    uint16_t azim;              /* azimuth 0..359 degrees (0xFFFF unknown) */
+    uint16_t reserved1;
+} rsvc_gps_sat_t;
 
 #endif

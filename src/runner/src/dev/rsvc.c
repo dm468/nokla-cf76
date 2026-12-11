@@ -9,8 +9,9 @@
  *
  * Calls: HLE stub on thread F, r0 = op, r1..r3 = a1..a3, result in r0 (r0:r1 for RSVC_CLOCK_MONO_US).
  * Every guest pointer is checked with rsvc_rd / rsvc_wr (ELF RAM, mapped with the right protection) before use.
- * Env: EL71_RSVC=0 never offers the entry; EL71_RSVC_PRESENT / _FILE / _NET / _CPU / _PAD / _OVL = 0 switch one service off.
+ * Env: EL71_RSVC=0 never offers the entry; EL71_RSVC_PRESENT / _FILE / _NET / _CPU / _PAD / _OVL / _GPS = 0 switch one service off.
  * Game overlay (0x7xx, rsvc_ovl.c): Xbox-button trigger, screenshots, screen recording, master volume.
+ * GPS (0x8xx, gps.c): the Nokia's GNSS engine over QMI LOC.
  *
  * Present: the frame goes into the shadow GRAM (display.h) exactly as if the ELF had written the panel, then
  * display_frame_done() -> listeners (fb backend thread "fb" -> Nokia panel, IPC viewer, PNG).  The firmware's
@@ -31,12 +32,13 @@
 #include "timers.h"
 #include "display.h"
 #include "rsvc.h"
+#include "gps.h"
 
 #define SWILIB_PTR 0xA8F6A490u          /* ElfPack: RAM library table (0 = flash A0074000) */
 #define RSVC_SLOT  422                  /* free (gpu 420, pcmout 421, exthp 410..414, hostnet 400..402, runner 496..511) */
 #define W(a) (*(volatile uint32_t *)(uintptr_t)(a))
 
-static bool off_present, off_file, off_net, off_cpu, off_pad, off_ovl;
+static bool off_present, off_file, off_net, off_cpu, off_pad, off_ovl, off_gps;
 static htimer_t *poke_timer;
 static uint64_t n_calls;
 
@@ -225,7 +227,8 @@ static int32_t probe(uint32_t a)
         v.version = RSVC_VERSION;
         v.features = RSVC_F_CLOCK | (off_present ? 0 : RSVC_F_PRESENT) | (!off_file && rsvc_fs_available() ? RSVC_F_FILE : 0) |
                      (!off_net && rsvc_net_available() ? RSVC_F_NET : 0) | (off_cpu ? 0 : RSVC_F_CPU) |
-                     (!off_pad && rsvc_pad_available() ? RSVC_F_PAD | RSVC_F_PADMODE : 0) | (!off_ovl && rsvc_ovl_available() ? RSVC_F_OVL | RSVC_F_OVLPEND : 0);
+                     (!off_pad && rsvc_pad_available() ? RSVC_F_PAD | RSVC_F_PADMODE : 0) | (!off_ovl && rsvc_ovl_available() ? RSVC_F_OVL | RSVC_F_OVLPEND : 0) |
+                     (!off_gps && rsvc_gps_available() ? RSVC_F_GPS : 0);
         v.max_files = rsvc_fs_max();
         v.max_socks = rsvc_net_max();
         v.max_jobs = rsvc_cpu_max_jobs();
@@ -277,6 +280,9 @@ void rsvc_call(cpu_regs_t *r)
     case 0x7:
         ret = off_ovl ? -RSVC_ENOSYS : rsvc_ovl_call(op, a1, a2, a3);
         break;
+    case 0x8:
+        ret = off_gps ? -RSVC_ENOSYS : rsvc_gps_call(op, a1, a2, a3);
+        break;
     default:
         /* e.g. an ELF calling swilib 0x3F9 as IsAnyOfAccessoriesConnected(ids, n) (NSG library): op = a pointer
          * -> -ENOSYS (nonzero, but an EL71 ELF cannot have used that function: the entry is empty there) */
@@ -324,6 +330,7 @@ static int rsvc_init(void)
     off_cpu = env_off("EL71_RSVC_CPU");
     off_pad = env_off("EL71_RSVC_PAD");
     off_ovl = env_off("EL71_RSVC_OVL");
+    off_gps = env_off("EL71_RSVC_GPS");
     rsvc_ovl_init(off_ovl);
     hle_bind_fn(RSVC_SLOT, (void *)rsvc_call, 0, "rsvc");
     poke_timer = htimer_new("rsvc", poke, NULL);
@@ -334,6 +341,7 @@ static int rsvc_init(void)
 static void rsvc_fini(void)
 {
     rsvc_ovl_fini();
+    rsvc_gps_fini();
     if (!n_calls) return;
     present_log("at exit");
     rsvc_fs_fini();

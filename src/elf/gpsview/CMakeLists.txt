@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.28)
+# gpsview: GPS status screen for the el71-native runner (Nokia 2780 GNSS via rsvc 0x800, rsvc_proto.h).
+# Needs the siemens-mobile-hacks/sdk (https://github.com/siemens-mobile-hacks/sdk):
+#   cmake -B build -S . -DSDK_PATH=/path/to/sdk && cmake --build build   ->  build/gpsview_ELKA.elf  (install: 4:\ZBin\, start from the file manager)
+set(SDK_PATH "$ENV{SIEMENS_SDK}" CACHE PATH "siemens-mobile-hacks/sdk checkout")
+if(NOT SDK_PATH)
+    set(SDK_PATH ${CMAKE_CURRENT_SOURCE_DIR}/../../../../sdk)
+endif()
+include(${SDK_PATH}/config.cmake)
+project(gpsview C)
+add_executable(gpsview_ELKA src/main.c)
+target_include_directories(gpsview_ELKA PRIVATE src)
+target_compile_options(gpsview_ELKA PRIVATE -O2 -Wall -std=gnu99)
+target_link_libraries(gpsview_ELKA PRIVATE crt crt_helper gcc c)
+target_sdk_setup(gpsview_ELKA ELKA)
+set_target_properties(gpsview_ELKA PROPERTIES OUTPUT_NAME "gpsview_ELKA")

@@ -26,6 +26,8 @@
  * Wake sources: keypad / flip / power key (gpio_keys, hall: kernel wakeup sources; evdev reader EPOLLWAKEUP +
  * pm_activity), QMI indications (the IPC router keeps a wakeup source per port while a message is unread), the RTC
  * wake alarm, charger plug / unplug (power_supply uevent on a netlink socket in thread "pm", EPOLLWAKEUP).
+ * GPS (dev/gps.c): an open ELF GPS session is NOT a busy condition; set_held() stops the GNSS engine (gps_pm_idle)
+ * right before it releases the wakelock and starts it again when EL71 is busy again.
  * Stats line every 60 s and at exit: holds, releases, held time, wake events, wake alarms, resumes / suspended time. */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -61,6 +63,7 @@ bool gsmnet_in_call(void);
 int bt_links(void);
 int cable_connected(void);
 int64_t rtc_alarm_in_s(void);
+void gps_pm_idle(bool idle);
 extern uint64_t rtc_suspend_secs;
 
 #define PM_LIGHT_CONTROL_REG 0x14   /* as fb.c (PM_LIGHT_CONTROL / PWM1) */
@@ -142,12 +145,14 @@ static void set_held(int h, unsigned why)
              why & 4 ? "call " : "", why & 8 ? "bt " : "", why & 16 ? "cable " : "", why & 32 ? "boot " : "",
              why & 64 ? "event" : "");
     } else {
+        gps_pm_idle(true);              /* GPS engine off before the system may suspend (dev/gps.c) */
         if (sysfs_write("wake_unlock", pm.wl)) LOGW("pm", "%s/wake_unlock: %s", pm.dir, strerror(errno));
         pm.releases++;
         if (pm.held == 1) pm.held_ns += now - pm.held_since;
         LOGI("pm", "wakelock %s released: EL71 idle %d s (system may suspend)", pm.wl, pm.grace_s);
     }
     __atomic_store_n(&pm.held, h, __ATOMIC_SEQ_CST);
+    if (h) gps_pm_idle(false);          /* EL71 busy again: GPS engine back on (if a session is open) */
     wifi_filters_want(!h);
 }
 

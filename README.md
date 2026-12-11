@@ -20,6 +20,8 @@ Bluetooth, карта памяти 4:\ (файлы прямо на раздел�
 - Игровой оверлей: меню по-английски, снимки и видео сразу на карту (4:\Pictures, 4:\Videos), яркость, сопряжение пада.
 - Сон телефона: пока EL71 простаивает с погашенным экраном, Nokia засыпает; будят клавиши, звонки, SMS, будильник,
   зарядка и пакеты из сети (Wi-Fi остаётся подключённым). `EL71_SUSPEND=0` в el71.conf — выключить.
+- GPS Nokia для эльфов (сервис раннера 0x800, `src/docs/GPS.md`) и эльф gpsview: координаты, скорость, спутники.
+  Приёмник работает, только пока эльф открыт и телефон не спит.
 
 Настройки — файл `el71.conf` на телефоне (образец `el71.conf.example`). Шуточное имя «NOKLA CF76» видно в приветствии,
 в *#06# и в ответах AT-команд.
@@ -60,6 +62,7 @@ phone/                то, что ставится в /data/local/el71n:
   el71-svc-daemon, el71-app.zip   служба api-daemon и приложение KaiOS «EL71»
 phone/elf/            ставятся вручную: el71ovl_ELKA.elf — необязательный игровой оверлей (в 4:\ZBin\Daemons);
                       sdbench_ELKA.elf — тест скорости карты 4:\ и памяти 0:\ (запускать как эльф)
+                      gpsview_ELKA.elf — GPS: координаты и спутники (в 4:\ZBin, запускать как эльф)
 src/                  исходники
 ```
 
@@ -80,6 +83,7 @@ tools/camgrab/build.sh
 tools/gpugl/build.sh
 cmake -B elf/overlay/build -S elf/overlay -DSDK_PATH=…/sdk && cmake --build elf/overlay/build   # оверлей
 cmake -B elf/sdbench/build -S elf/sdbench -DSDK_PATH=…/sdk && cmake --build elf/sdbench/build   # SD Bench
+cmake -B elf/gpsview/build -S elf/gpsview -DSDK_PATH=…/sdk && cmake --build elf/gpsview/build   # gpsview
 python3 tools/rtp-native.py build/hle.tsv build/native-ranges.tsv
 patches/nokla/build.sh ОБРАЗ_БЕЗ_NOKLA      # VKP «NOKLA CF76» (готовый: patches/nokla_EL71v45.vkp)
 ```
