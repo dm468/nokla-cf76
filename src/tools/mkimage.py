@@ -85,6 +85,14 @@ def thumb_udf(imm8):
     return 0xDE00 | (imm8 & 0xFF)
 
 
+def vkp_data(s):
+    """VKP data field: hex bytes, or comma-separated hex bytes / 0xXXXXXXXX words (little-endian), as siepatcher"""
+    out = b''
+    for p in s.split(','):
+        out += int(p, 16).to_bytes(4, 'little') if p[:2].lower() == '0x' else bytes.fromhex(p)
+    return out
+
+
 def iram_to_flash(a):
     for lo, hi, fl in IRAM_MAP:
         if lo <= a < hi:
@@ -252,6 +260,7 @@ class Builder:
             path = os.path.join(ROOT, l)
             n_app = n_have = 0
             off, old_ff = 0, False
+            pend, recs = {}, []  # addr -> new byte; a later record may rewrite an earlier one (SDHC "Real size")
             for raw in open(path, encoding='cp1251', errors='ignore'):
                 t = raw.split(';')[0].split('//')[0].strip()
                 if not t or t.startswith('/*') or t.startswith('*'):
@@ -264,23 +273,43 @@ class Builder:
                 if m:
                     off = int(m[1], 16)
                     continue
-                m = re.match(r'^(?:0x)?([0-9A-Fa-f]+):\s*([0-9A-Fa-f]+)(?:\s+([0-9A-Fa-f]+))?\s*$', t)
+                m = re.match(r'^(?:0x)?([0-9A-Fa-f]+):\s*([0-9A-Fa-fx,]+)(?:\s+([0-9A-Fa-fx,]+))?\s*$', t)
                 if not m:
                     continue
                 a = int(m[1], 16) + off
                 if a < BASE:
                     a += BASE
-                old, new = (bytes.fromhex(m[2]), bytes.fromhex(m[3])) if m[3] else (None, bytes.fromhex(m[2]))
+                old, new = (vkp_data(m[2]), vkp_data(m[3])) if m[3] else (None, vkp_data(m[2]))
                 if old is None and old_ff:
                     old = b'\xff' * len(new)
-                cur = self.base.get(a, len(new))
-                if cur == new:
-                    n_have += len(new)
-                    continue
-                if old is not None and cur != old:
+                recs.append((a, old, new))
+            for a, old, new in recs:
+                for k, b in enumerate(new):
+                    pend[a + k] = b
+            fin, pend = pend, {}
+            for a, old, new in recs:
+                base = self.base.get(a, len(new))
+                cur = bytes(pend.get(a + k, b) for k, b in enumerate(base))
+                done = base == bytes(fin[a + k] for k in range(len(new)))   # the base has the VKP's end state
+                if cur != new and old is not None and cur != old and not done:
                     raise SystemExit('vkp %s: %08X image has %s, VKP expects old %s' % (l, a, cur.hex(), old.hex()))
-                self.edit(a, new, K_VKP)
-                n_app += len(new)
+                for k, b in enumerate(new):
+                    pend[a + k] = b
+            seen = set()        # per record (as before), with the VKP's end state; a rewritten byte goes once
+            for a, old, new in recs:
+                seg = [x for x in range(a, a + len(new)) if x not in seen]
+                seen.update(seg)
+                while seg:
+                    k = 1
+                    while k < len(seg) and seg[k] == seg[0] + k:
+                        k += 1
+                    lo, data = seg[0], bytes(fin[x] for x in seg[:k])
+                    seg = seg[k:]
+                    if self.base.get(lo, len(data)) == data:
+                        n_have += len(data)
+                    else:
+                        self.edit(lo, data, K_VKP)
+                        n_app += len(data)
             self.cnt['vkp_bytes'] += n_app
             self.p('vkp %s: %d bytes applied, %d bytes already in the base' % (l, n_app, n_have))
 

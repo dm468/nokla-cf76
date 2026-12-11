@@ -73,8 +73,53 @@ static void advance(uint64_t ticks)
     rtc.t14 = reload | (count << RTC_T14_CNT_SHIFT);
 }
 
+/* ---- power (pm.c): time the host spent in system suspend ----
+ * host_now_ns() is CLOCK_MONOTONIC, which stops while the phone is suspended: all emulated timers (TPU, STM, GPTU,
+ * Nucleus ticks) simply pause with the frozen process, in order.  Only the RTC must show the wall clock: the
+ * seconds counter jumps by the suspended time (BOOTTIME - MONOTONIC grew), one increment at a time, so an ALARM
+ * compare (cnt == alarm) inside the gap still raises its request.  T14 / the sub-second phase stay as they are. */
+static uint64_t susp_seen = UINT64_MAX;   /* BOOTTIME - MONOTONIC at the last check (ns) */
+static uint64_t susp_frac;                /* suspended ns not yet turned into whole seconds */
+uint64_t rtc_suspend_secs;                /* stats: seconds added after suspends */
+
+void rtc_add_suspended_ns(uint64_t ns)
+{
+    susp_frac += ns;
+    uint64_t secs = susp_frac / 1000000000u;
+    if (!secs) return;
+    susp_frac -= secs * 1000000000u;
+    if (secs > 400ull * 86400) secs = 400ull * 86400;
+    for (uint64_t i = 0; i < secs; i++) inc_counter();
+    rtc_suspend_secs += secs;
+    LOGI("rtc", "host was suspended: RTC +%llu s -> CNT %u (alarm %08x)", (unsigned long long)secs, rtc.cnt, rtc.alarm);
+}
+
+static void suspend_check(void)
+{
+    if (g_opts.vtime) return;
+    struct timespec b, m;
+    if (clock_gettime(CLOCK_BOOTTIME, &b) || clock_gettime(CLOCK_MONOTONIC, &m)) return;
+    int64_t d = ((int64_t)b.tv_sec - m.tv_sec) * 1000000000ll + (b.tv_nsec - m.tv_nsec);
+    if (d < 0) d = 0;
+    if (susp_seen == UINT64_MAX || (uint64_t)d < susp_seen) { susp_seen = (uint64_t)d; return; }
+    if ((uint64_t)d - susp_seen >= 100000000u) {     /* ignore clock jitter */
+        uint64_t add = (uint64_t)d - susp_seen;
+        susp_seen = (uint64_t)d;
+        if (rtc.con & RTC_CON_RUN) rtc_add_suspended_ns(add);
+    }
+}
+
+/* seconds until the ALARM compare matches (cnt == alarm at an increment), -1 if no alarm interrupt is armed */
+int64_t rtc_alarm_in_s(void)
+{
+    if (!(rtc.con & RTC_CON_RUN) || rtc.alarm == 0xFFFFFFFFu || !(rtc.isnc & RTC_ISNC_ALARMIE)) return -1;
+    if (rtc.alarm < rtc.cnt) return -1;
+    return (int64_t)(rtc.alarm - rtc.cnt) + 1;
+}
+
 static void rtc_sync(void)
 {
+    suspend_check();
     if (!(rtc.con & RTC_CON_RUN)) { rtc.start = 0; htimer_stop(rtc.ht); return; }
     uint64_t now = host_now_ns();
     if (!rtc.start) rtc.start = now;

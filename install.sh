@@ -3,10 +3,12 @@
 # natively) on a rooted Nokia 2780 Flip (TA-1420, KaiOS 3.1, root adb).  Run on the PC; everything comes from ./phone.
 #   install    push phone/* to /data/local/el71n (files whose md5 differs), install the api-daemon remote service El71
 #              (/data/local/service/api-daemon/remote/El71/daemon + line El71=3 in remote_services.toml, backup
-#              remote_services.toml.orig) and the KaiOS app "EL71" (appscmd).  The flash working copy phone/user.work
-#              is installed only if the phone has none yet (FORCE_FLASH=1: replace it; the old one is kept as
-#              user.work.bak).  A random Bluetooth address (BT_ADDR) is created once.  After the first install reboot
-#              the phone once (or RESTART_API=1: restart api-daemon right away = KaiOS restarts).
+#              remote_services.toml.orig) and the KaiOS app "EL71" (appscmd).  EL71's flash working copy user.work
+#              (its settings and files) is made by el71run from the clean image at the first start and kept by later
+#              installs (FORCE_FLASH=1: start again from a clean flash; the old one is kept as user.work.bak).
+#              Settings: el71.conf.example is installed next to it (copy it to el71.conf).  A random Bluetooth address
+#              (BT_ADDR) is created once.  After the first install reboot the phone once (or RESTART_API=1: restart
+#              api-daemon right away = KaiOS restarts).
 #   start [H]  start EL71 now (default: no session limit): KaiOS stops, EL71 takes the screen and the keys.
 #   stop       stop EL71, KaiOS comes back (USB adb drops for 5-30 s meanwhile).
 #   status     state of EL71 on the phone.
@@ -52,7 +54,7 @@ install)
         { echo "install.sh: appscmd or $SVC missing (KaiOS 3.1 jailbreak needed, see README.md)" >&2; exit 1; }
     if $A shell "pgrep -f [e]l71n/el71run >/dev/null"; then echo "install.sh: EL71 is running, stop it first" >&2; exit 1; fi
     for f in el71run el71-native.bin el71-native.bin.esn patches.bin hle.tsv el71.sh runh.sh wd.sh sd.sh snd.sh voice.sh camgrab gpugl \
-             TimGM6mb.sf2 el71-svc-daemon el71-app.zip user.work; do
+             TimGM6mb.sf2 el71-svc-daemon el71-app.zip el71.conf.example; do
         [ -f "$PH/$f" ] || { echo "install.sh: $PH/$f missing" >&2; exit 1; }
     done
     $A shell "mkdir -p $P/img $P/out" || exit 1
@@ -63,15 +65,18 @@ install)
     push_if_changed "$PH/hle.tsv" $P/hle.tsv &&
     push_if_changed "$PH/TimGM6mb.sf2" $P/TimGM6mb.sf2 &&
     push_if_changed "$PH/gpugl" $P/gpugl || exit 1
-    for f in el71.sh runh.sh wd.sh sd.sh snd.sh voice.sh camgrab; do $A push "$PH/$f" $P/$f >/dev/null || exit 1; done
-    # EL71's flash working copy (settings, files): only if none yet, or FORCE_FLASH=1
-    if [ "${FORCE_FLASH:-0}" = 1 ] || ! $A shell "[ -f $P/user.work ]"; then
-        $A shell "[ -f $P/user.work ] && mv -f $P/user.work $P/user.work.bak && mv -f $P/user.work.meta $P/user.work.meta.bak 2>/dev/null; rm -f $P/user.work.flashlog $P/user.work.usersites $P/user.work.efa"
-        echo "install.sh: pushing the EL71 flash working copy user.work (64 MB)"
-        $A push "$PH/user.work" $P/user.work >/dev/null || exit 1
-        if [ -f "$PH/user.work.meta" ]; then $A push "$PH/user.work.meta" $P/user.work.meta >/dev/null || exit 1; fi
+    for f in el71.sh runh.sh wd.sh sd.sh snd.sh voice.sh camgrab el71.conf.example; do $A push "$PH/$f" $P/$f >/dev/null || exit 1; done
+    # EL71's flash working copy (settings, files): el71run creates $P/user.work from the image at the first start and
+    # carries EL71's own writes over when the image changes.  FORCE_FLASH=1: set it aside, the next start is clean.
+    if $A shell "[ -f $P/user.work ]"; then
+        if [ "${FORCE_FLASH:-0}" = 1 ]; then
+            $A shell "mv -f $P/user.work $P/user.work.bak; mv -f $P/user.work.meta $P/user.work.meta.bak 2>/dev/null; rm -f $P/user.work.flashlog $P/user.work.usersites $P/user.work.efa; true"
+            echo "install.sh: EL71 flash set aside as user.work.bak; the next start begins with a clean flash"
+        else
+            echo "install.sh: keeping the EL71 flash working copy already on the phone (FORCE_FLASH=1 starts clean)"
+        fi
     else
-        echo "install.sh: keeping the EL71 flash working copy already on the phone (FORCE_FLASH=1 replaces it)"
+        echo "install.sh: EL71's flash working copy is created at the first start"
     fi
     # own Bluetooth address (Siemens OUI 00:0D:41 + random) instead of the one in the flash EEPROM
     $A shell "[ -s $P/BT_ADDR ]" || {

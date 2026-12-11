@@ -3,3 +3,6 @@
 patches/netfw_EL71v45.vkp
 # nokla: joke rename "NOKLA CF76" (manufacturer/model in AT replies and About phone; Java/elfs/V_Klay untouched)
 patches/nokla_EL71v45.vkp
+# SDHC: microSD cards above 2 GB (SDHC, block addressing, CSD v2.0, ACMD41 HCS; size/free in My stuff) —
+# "SDHC memory card support" v1.5 by Evgr, patches.kibab.com id 10541
+patches/sdhc15_EL71v45.vkp

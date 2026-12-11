@@ -6,6 +6,14 @@
  * -H: every frame is preceded by a 16-byte header { 'C','G','F','1', u32 w, u32 h, u32 kind } (w/h after rotation,
  *     kind 0 = preview stream, 1 = still).  -S WxH (needs -H): a second, still stream of that size; SIGUSR1 = take one
  *     still (TEMPLATE_STILL_CAPTURE, the preview keeps running), sent as a kind-1 frame.
+ * -J Q (needs -S): every still also gets a full-size JPEG (a JPEG stream of the -S size, encoded by the camera HAL,
+ *     quality Q 1..100, ACAMERA_JPEG_ORIENTATION = -r: the Nokia HAL rotates the pixels), sent as a kind-2 frame:
+ *     header { 'C','G','F','1', w, h, 2 } (w/h = the -S size, not rotated) + u32 length + the JPEG.  The JPEG is its
+ *     own capture request, sent when the YUV still has been sent (~0.1-0.3 s = 2-5 sensor frames after the shot), so
+ *     the still the EL71 waits for is never held up: in the same request the HAL delivered the YUV still only after
+ *     the JPEG encode (+0.1..2.8 s), queued right behind it +0..0.5 s inside EL71 (measured 2026-12-11).  The JPEG
+ *     arrives ~0.6-1 s after the YUV still.  Env CAMGRAB_JPEG_MODE=next (queued) / same (one request): A/B tests.
+ *     If the HAL refuses preview + YUV still + JPEG in one session, the JPEG stream is dropped (log line).
  * Diagnostics on stderr ("camgrab: ..."). Exits when stdout pipe closes or after -n frames. */
 #include <camera/NdkCameraManager.h>
 #include <camera/NdkCameraDevice.h>
@@ -66,17 +74,19 @@ static void start_binder_pool(void)
 #include <errno.h>
 #include <time.h>
 
-static int W = 640, H = 480, ROT = 0, NFR = 0, SKIP = 0, HDR = 0, SW = 0, SH = 0;
+static int W = 640, H = 480, ROT = 0, NFR = 0, SKIP = 0, HDR = 0, SW = 0, SH = 0, JQ = 0;
 static const char *OUT = NULL, *CAMID = NULL;
 static FILE *fo;
-static volatile int done, nout, nseen, nstill;
-static volatile sig_atomic_t still_req;
+static volatile int done, nout, nseen, nstill, njpeg;
+static volatile sig_atomic_t still_req, jpeg_req;
+static int jmode;   /* JPEG request: 0 = after the YUV still is sent, 1 = queued behind it, 2 = same request */
 static unsigned char *buf, *rbuf, *sbuf, *srbuf;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t wmu = PTHREAD_MUTEX_INITIALIZER;   /* one writer at a time on the output */
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 
-#define LOG(...) do { fprintf(stderr, "camgrab: " __VA_ARGS__); fputc('\n', stderr); } while (0)
+static unsigned ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (unsigned)(t.tv_sec * 1000 + t.tv_nsec / 1000000); }
+#define LOG(...) do { fprintf(stderr, "camgrab: [%u] ", ms_now() % 1000000); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
 
 static void rot_plane(const unsigned char *s, int w, int h, unsigned char *d, int r)
 {
@@ -153,8 +163,38 @@ static void on_still(void *ctx, AImageReader *rd)
     unsigned char *outp = img_i420(img, SW, SH, sbuf, srbuf);
     AImage_delete(img);
     nstill++;
-    LOG("still %dx%d sent", SW, SH);
     if (!send_frame(outp, SW, SH, 1)) { LOG("output closed"); done = 1; }
+    LOG("still %dx%d sent", SW, SH);
+    if (JQ && jmode == 0) {   /* the full-size JPEG now: its encode must not hold up this still */
+        jpeg_req = 1;
+        pthread_mutex_lock(&mu); pthread_cond_signal(&cv); pthread_mutex_unlock(&mu);
+    }
+}
+/* full-size JPEG of the still (-J): the HAL's BLOB buffer = JPEG + a camera3_jpeg_blob trailer at its end */
+static void on_jpeg(void *ctx, AImageReader *rd)
+{
+    AImage *img = NULL;
+    uint8_t *d = NULL; int len = 0;
+    (void)ctx;
+    if (AImageReader_acquireLatestImage(rd, &img) != AMEDIA_OK || !img) return;
+    if (done || AImage_getPlaneData(img, 0, &d, &len) != AMEDIA_OK || !d || len < 4) { AImage_delete(img); return; }
+    uint32_t n = (uint32_t)len;
+    if (len >= 8) {                       /* struct camera3_jpeg_blob { u16 id = 0x00FF; u32 size; } (8 bytes) */
+        const uint8_t *t = d + len - 8;
+        uint32_t bs = t[4] | t[5] << 8 | t[6] << 16 | (uint32_t)t[7] << 24;
+        if (t[0] == 0xFF && t[1] == 0 && bs >= 4 && bs <= (uint32_t)len - 8) n = bs;
+    }
+    while (n >= 4 && !(d[n - 2] == 0xFF && d[n - 1] == 0xD9)) n--;   /* end at EOI */
+    if (n < 4 || d[0] != 0xFF || d[1] != 0xD8) { LOG("jpeg: no JPEG in the %d-byte buffer", len); AImage_delete(img); return; }
+    int ok = 1;
+    pthread_mutex_lock(&wmu);
+    uint32_t hd[5] = { 0x31464743u, (uint32_t)SW, (uint32_t)SH, 2, n };
+    if (fwrite(hd, 1, sizeof hd, fo) != sizeof hd || fwrite(d, 1, n, fo) != n || fflush(fo)) ok = 0;
+    pthread_mutex_unlock(&wmu);
+    AImage_delete(img);
+    njpeg++;
+    LOG("jpeg %dx%d %u bytes sent", SW, SH, n);
+    if (!ok) { LOG("output closed"); done = 1; }
 }
 static void on_usr1(int sig) { (void)sig; still_req = 1; }
 
@@ -164,7 +204,7 @@ static void dev_err(void *c, ACameraDevice *d, int e) { (void)c; (void)d; LOG("d
 int main(int argc, char **argv)
 {
     int opt;
-    while ((opt = getopt(argc, argv, "c:s:r:n:k:o:HS:")) != -1) {
+    while ((opt = getopt(argc, argv, "c:s:r:n:k:o:HS:J:")) != -1) {
         switch (opt) {
         case 'c': CAMID = optarg; break;
         case 's': sscanf(optarg, "%dx%d", &W, &H); break;
@@ -174,11 +214,14 @@ int main(int argc, char **argv)
         case 'o': OUT = optarg; break;
         case 'H': HDR = 1; break;
         case 'S': sscanf(optarg, "%dx%d", &SW, &SH); break;
-        default: fprintf(stderr, "usage: camgrab [-c id] [-s WxH] [-r 0|90|180|270] [-n N] [-k skip] [-o file] [-H] [-S WxH]\n"); return 2;
+        case 'J': JQ = atoi(optarg); break;
+        default: fprintf(stderr, "usage: camgrab [-c id] [-s WxH] [-r 0|90|180|270] [-n N] [-k skip] [-o file] [-H] [-S WxH] [-J quality]\n"); return 2;
         }
     }
     signal(SIGPIPE, SIG_IGN);
     if (!HDR || SW < 16 || SH < 16) SW = SH = 0;
+    if (!SW || JQ < 1) JQ = 0;
+    if (JQ > 100) JQ = 100;
     struct sigaction sa = { .sa_handler = on_usr1 };
     sigaction(SIGUSR1, &sa, NULL);
     start_binder_pool();
@@ -241,6 +284,11 @@ int main(int argc, char **argv)
     ACaptureSessionOutputContainer_add(oc, so);
     AImageReader *srd = NULL; ANativeWindow *swin = NULL; ACaptureSessionOutput *sso = NULL;
     ACameraOutputTarget *stg = NULL; ACaptureRequest *sreq = NULL;
+    AImageReader *jrd = NULL; ANativeWindow *jwin = NULL; ACaptureSessionOutput *jso = NULL; ACameraOutputTarget *jtg = NULL;
+    ACaptureRequest *jreq = NULL;   /* the JPEG: its own request queued right after the YUV still's (see -J) */
+    const char *jm = getenv("CAMGRAB_JPEG_MODE");
+    jmode = jm && !strcmp(jm, "same") ? 2 : jm && !strcmp(jm, "next") ? 1 : 0;
+    int jsep = jmode != 2;
     if (SW) {
         if (AImageReader_new(SW, SH, AIMAGE_FORMAT_YUV_420_888, 2, &srd) != AMEDIA_OK) { LOG("still reader %dx%d failed", SW, SH); SW = 0; }
         else {
@@ -255,6 +303,22 @@ int main(int argc, char **argv)
                 ACameraDevice_createCaptureRequest(dev, TEMPLATE_PREVIEW, &sreq);
             }
             ACaptureRequest_addTarget(sreq, stg);
+            if (JQ && AImageReader_new(SW, SH, AIMAGE_FORMAT_JPEG, 2, &jrd) != AMEDIA_OK) { LOG("jpeg reader %dx%d failed", SW, SH); JQ = 0; jrd = NULL; }
+            if (JQ) {
+                AImageReader_ImageListener jl = { NULL, on_jpeg };
+                AImageReader_setImageListener(jrd, &jl);
+                AImageReader_getWindow(jrd, &jwin);
+                ACaptureSessionOutput_create(jwin, &jso);
+                ACaptureSessionOutputContainer_add(oc, jso);
+                ACameraOutputTarget_create(jwin, &jtg);
+                if (jsep && ACameraDevice_createCaptureRequest(dev, TEMPLATE_STILL_CAPTURE, &jreq) != ACAMERA_OK) jreq = NULL;
+                ACaptureRequest *r = jreq ? jreq : sreq;
+                ACaptureRequest_addTarget(r, jtg);
+                uint8_t q = (uint8_t)JQ;
+                int32_t o = ROT == 90 || ROT == 180 || ROT == 270 ? ROT : 0;
+                ACaptureRequest_setEntry_u8(r, ACAMERA_JPEG_QUALITY, 1, &q);
+                ACaptureRequest_setEntry_i32(r, ACAMERA_JPEG_ORIENTATION, 1, &o);
+            }
         }
     }
     ACameraOutputTarget *tg = NULL; ACameraOutputTarget_create(win, &tg);
@@ -264,6 +328,14 @@ int main(int argc, char **argv)
     ACameraCaptureSession_stateCallbacks scb = { 0 };
     ACameraCaptureSession *ses = NULL;
     st = ACameraDevice_createCaptureSession(dev, oc, &scb, &ses);
+    if (st != ACAMERA_OK && JQ) {
+        /* the HAL refused preview + YUV still + JPEG: stills without the full-size JPEG */
+        LOG("createCaptureSession with a %dx%d JPEG stream failed (%d): no full-size JPEG", SW, SH, st);
+        ACaptureSessionOutputContainer_remove(oc, jso);
+        ACaptureRequest_removeTarget(jreq ? jreq : sreq, jtg);
+        JQ = 0;
+        st = ACameraDevice_createCaptureSession(dev, oc, &scb, &ses);
+    }
     if (st != ACAMERA_OK && SW) {
         /* the HAL refused preview + still: drop the still stream */
         LOG("createCaptureSession with a %dx%d still stream failed (%d): preview only", SW, SH, st);
@@ -274,7 +346,7 @@ int main(int argc, char **argv)
     if (st != ACAMERA_OK) { LOG("createCaptureSession failed: %d", st); return 1; }
     st = ACameraCaptureSession_setRepeatingRequest(ses, NULL, 1, &req, NULL);
     if (st != ACAMERA_OK) { LOG("setRepeatingRequest failed: %d", st); return 1; }
-    LOG("streaming%s", SW ? " (+ stills on SIGUSR1)" : "");
+    LOG("streaming%s%s", SW ? " (+ stills on SIGUSR1)" : "", JQ ? " (+ full-size JPEG)" : "");
 
     pthread_mutex_lock(&mu);
     while (!done) {
@@ -287,19 +359,28 @@ int main(int argc, char **argv)
             if (SW) {
                 camera_status_t cs = ACameraCaptureSession_capture(ses, NULL, 1, &sreq, NULL);
                 LOG("still request (%d)", cs);
+                if (JQ && jreq && jmode == 1) {   /* queued behind the YUV still */
+                    cs = ACameraCaptureSession_capture(ses, NULL, 1, &jreq, NULL);
+                    LOG("jpeg request (%d)", cs);
+                }
             } else {
                 /* no still stream: the next preview frame doubles as the still */
                 LOG("still request without a still stream");
             }
         }
+        if (jpeg_req) {
+            jpeg_req = 0;
+            if (JQ && jreq) LOG("jpeg request (%d)", ACameraCaptureSession_capture(ses, NULL, 1, &jreq, NULL));
+        }
     }
     pthread_mutex_unlock(&mu);
-    LOG("stop: %d frames out, %d seen, %d stills", nout, nseen, nstill);
+    LOG("stop: %d frames out, %d seen, %d stills, %d jpeg", nout, nseen, nstill, njpeg);
     ACameraCaptureSession_stopRepeating(ses);
     ACameraCaptureSession_close(ses);
     ACameraDevice_close(dev);
     AImageReader_delete(rd);
     if (srd) AImageReader_delete(srd);
+    if (jrd) AImageReader_delete(jrd);
     ACameraManager_deleteCameraIdList(ids);
     ACameraManager_delete(mgr);
     if (OUT) fclose(fo);

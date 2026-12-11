@@ -5,12 +5,29 @@
 // "DSP: замена/настоящий" (card('dsp on|off'), flag DSP_LLE) and "Доп. ОЗУ: вкл/выкл" (card('mem on|off'), flag NO_EXTHEAP).  All calls go to the api-daemon remote service "El71" (root,
 // /data/local/service/api-daemon/remote/El71, installed by tools/el71-phone.sh install) — the way OStore calls
 // Sideload.  KaiOS stops while EL71 runs; exit = switch EL71 off (hold the red key), KaiOS comes back by itself.
+// The text panel at the bottom scrolls by itself when its text is longer (and with * / #).  Overlay files moved to the
+// microSD after EL71 (card('moved')) -> a KaiOS notification the next time the app opens.
 var msg = document.getElementById('msg');
 var menu = document.getElementById('menu');
 var skl = document.getElementById('skl'), skc = document.getElementById('skc'), skr = document.getElementById('skr');
 var busy = false;
 var svc = null;
-function show(t, err) { msg.textContent = t; msg.className = err ? 'err' : ''; }
+// the text panel at the bottom: a longer text scrolls by itself (down slowly, pause, back to the top); * / # scroll it
+var scrollTmr = null, scrollPause = 0;
+function show(t, err) {
+  msg.textContent = t; msg.className = err ? 'err' : '';
+  msg.scrollTop = 0;
+  scrollPause = 25;              // 2.5 s before it starts moving
+}
+function scrollTick() {
+  var max = msg.scrollHeight - msg.clientHeight;
+  if (max <= 0) return;
+  if (scrollPause > 0) { scrollPause--; return; }
+  if (msg.scrollTop >= max - 1) { msg.scrollTop = 0; scrollPause = 30; return; }
+  msg.scrollTop = msg.scrollTop + 1;
+  if (msg.scrollTop >= max - 1) scrollPause = 25;   // pause at the end, then back to the top
+}
+scrollTmr = setInterval(scrollTick, 100);
 function describe(e) {
   if (!e) return 'unknown error';
   if (typeof e === 'string') return e;
@@ -35,8 +52,7 @@ function connect() {
   }).then(function (session) { return lib_el71.El71.get(session); })
     .then(function (s) { svc = s; return s; });
 }
-var HELP = '\n\nСлужба El71 не найдена, устарела или нет разрешения.\nУстановите с ПК: tools/el71-phone.sh install\n' +
-  '(затем перезагрузка телефона или перезапуск api-daemon).';
+var HELP = '\nСлужба El71 не найдена или устарела. С ПК: tools/el71-phone.sh install, затем перезагрузка.';
 function fail(e) {
   busy = false;
   var t = describe(e);
@@ -95,21 +111,15 @@ function mainScreen() {
     onSel: function (it) {
       mainSel = scr.sel;
       if (busy) return;
-      if (it.k === 'run') show('EL71 на экране Nokia.\nВыход: выключите EL71 — держите красную клавишу.' + cardNote());
-      else if (it.k === 'flash') show('Режим прошивки: EL71 ждёт siepatcher / V_Klay через кабель USB (adb).\nНа ПК: tools/el71-flash.sh\n' +
-        'Выход: красная клавиша или «Назад».');
-      else if (it.k === 'cable') show('Дата-кабель EL71 (связь с ПК: OBEX, AT).\nавто — EL71 видит кабель только пока ' +
-        'к нему подключена программа на ПК; выкл — никогда.\nПока кабель «вставлен», EL71 не вибрирует.\nOK — переключить ' +
-        '(действует со следующего запуска EL71).');
-      else if (it.k === 'gsm') show('Звонки, SMS и USSD EL71 через SIM и модем Nokia.\nвкл — EL71 видит сеть оператора, звонит и ' +
-        'принимает звонки и SMS (пока EL71 запущен, их получает EL71, а не KaiOS).\nвыкл — EL71 без SIM.\nOK — переключить ' +
-        '(действует со следующего запуска EL71).');
-      else if (it.k === 'dsp') show('Звук EL71.\nзамена — свой синтезатор MIDI и генератор тонов, почти не грузит процессор.\n' +
-        'настоящий — эмуляция DSP EL71: родной звук MIDI, но ~75 % одного ядра.\nOK — переключить ' +
-        '(действует со следующего запуска EL71).');
-      else if (it.k === 'mem') show('Дополнительная оперативная память сверх родных 16 МБ EL71: сколько эльфам и сколько Java ' +
-        '(вместе до 86 МБ, Java до 45 МБ).\nOK — настроить (действует со следующего запуска EL71).');
-      else show('Карта памяти EL71 (диск 4:\\) — файл-образ в памяти Nokia или на её карте microSD, или сама карта microSD Nokia.\nOK — настройки.');
+      var NEXT = '\nOK — переключить (со след. запуска).';
+      if (it.k === 'run') show((movedNote ? movedNote + '\n' : '') + 'Выход из EL71: держите красную клавишу.' + cardNote());
+      else if (it.k === 'flash') show('siepatcher / V_Klay по USB (adb).\nНа ПК: tools/el71-flash.sh\nВыход: красная или «Назад».');
+      else if (it.k === 'cable') show('Дата-кабель EL71 (OBEX, AT).\nавто — пока на ПК подключена программа; выкл — никогда. ' +
+        'С кабелем EL71 не вибрирует.' + NEXT);
+      else if (it.k === 'gsm') show('Звонки, SMS, USSD через SIM Nokia. Пока EL71 запущен, их получает он, а не KaiOS.' + NEXT);
+      else if (it.k === 'dsp') show('Звук. замена — свой MIDI, мало CPU; настоящий — эмуляция DSP, родной звук, ~75 % ядра.' + NEXT);
+      else if (it.k === 'mem') show('ОЗУ сверх 16 МБ: эльфам и Java (вместе до 86, Java до 45 МБ).\nOK — настроить (со след. запуска).');
+      else show('Диск 4:\\ EL71: файл-образ или сама microSD Nokia.\nOK — настройки.');
     },
     onKey: function (key, it) {
       if (key === 'Enter') {
@@ -136,11 +146,11 @@ function mainScreen() {
 function cardNote() {
   var c = kv(cardLine);
   if (c.on !== '1') return '';
-  if (c.src === 'sd') return c.sd === '1' ? '\n\nКарта 4:\\: microSD Nokia (' + c.sd_mb + ' МБ). Пока EL71 запущен, KaiOS её не видит.' :
-    '\n\nВнимание: microSD в Nokia не вставлена: EL71 запустится без 4:\\.';
-  if (c.avail && c.avail !== 'ok') return '\n\nВнимание: карта памяти недоступна (' + (AVAIL[c.avail] || c.avail) + '): EL71 запустится без 4:\\.';
-  if (c.exists === '0') return '\n\nПри запуске будет создан образ карты ' + c.mb + ' МБ:\n' + c.path;
-  return '\n\nКарта 4:\\: ' + c.path + ' (' + c.size_mb + ' МБ)';
+  if (c.src === 'sd') return c.sd === '1' ? '\n4:\\ = microSD Nokia, ' + c.sd_mb + ' МБ (KaiOS её пока не видит).' :
+    '\nmicroSD нет: EL71 будет без 4:\\.';
+  if (c.avail && c.avail !== 'ok') return '\nКарта недоступна (' + (AVAIL[c.avail] || c.avail) + '): EL71 будет без 4:\\.';
+  if (c.exists === '0') return '\nСоздастся образ ' + c.mb + ' МБ:\n' + c.path;
+  return '\n4:\\ = ' + c.path + ' (' + c.size_mb + ' МБ)';
 }
 function refreshCard() {
   return card('get').then(function (out) { cardLine = getLine(out, 'on='); }, function () { cardLine = ''; })
@@ -228,13 +238,12 @@ function start(flash) {
   if (busy) return;
   var c = kv(cardLine);
   if (!flash && c.on === '1' && c.src === 'sd' && c.sd !== '1' && !startConfirmed) {
-    show('microSD в Nokia не вставлена.\n\nOK ещё раз — запустить EL71 без карты 4:\\, «Назад» — отмена.', true);
+    show('microSD в Nokia нет.\nOK ещё раз — EL71 без 4:\\, «Назад» — отмена.', true);
     startConfirmed = true;
     return;
   }
   if (!flash && c.on === '1' && c.src !== 'sd' && c.avail && c.avail !== 'ok' && !startConfirmed) {
-    show('Карта памяти недоступна: ' + (AVAIL[c.avail] || c.avail) + '\n' + c.path +
-      '\n\nOK ещё раз — запустить EL71 без карты 4:\\, «Назад» — отмена.', true);
+    show('Карта недоступна: ' + (AVAIL[c.avail] || c.avail) + '\nOK ещё раз — EL71 без 4:\\, «Назад» — отмена.', true);
     startConfirmed = true;
     return;
   }
@@ -243,15 +252,14 @@ function start(flash) {
   show(flash ? 'Запуск режима прошивки…' : 'Запуск EL71…');
   connect().then(function (s) { return flash ? s.startFlash() : s.start(); }).then(function (r) {
     show(r === 'running' ? 'EL71 уже запущен (или идёт тест — попробуйте позже).' : flash ?
-      'Режим прошивки запускается, KaiOS сейчас закроется.\n\nНа ПК: tools/el71-flash.sh siepatcher … или vbox.\n' +
-      'Выход: красная клавиша или «Назад» на Nokia. KaiOS вернётся сам.' :
-      'EL71 запускается, KaiOS сейчас закроется.\n\nВыход из EL71: выключите его — держите красную клавишу.\nKaiOS вернётся сам.');
+      'Режим прошивки, KaiOS закроется.\nНа ПК: tools/el71-flash.sh.\nВыход: красная или «Назад».' :
+      'EL71 запускается, KaiOS закроется.\nВыход: держите красную клавишу — KaiOS вернётся сам.');
     setTimeout(function () { busy = false; }, 8000);
   }, fail);
 }
 
 // ---- card settings
-var SIZES = [64, 128, 256, 512, 1024, 2048];
+var SIZES = [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768];   // > 2048: SDHC, FAT32
 var cs = null;                  // edited settings {on, mb, dir, name, sel}; info = last 'get'
 function splitPath(p) { var i = p.lastIndexOf('/'); return { dir: p.slice(0, i) || '/', name: p.slice(i + 1) }; }
 function cardScreen(keepEdits) {
@@ -290,28 +298,24 @@ function cardDraw() {
       var same = cardPath() === c.path;
       var t = '';
       if (it.k === 'on') t = 'OK — включить / выключить карту 4:\\ в EL71.';
-      else if (it.k === 'src') t = 'OK — файл-образ (в памяти Nokia или на microSD) или сама карта microSD Nokia целиком.\n' +
-        'microSD: EL71 работает прямо с картой (FAT16/FAT32, до 2 ГБ); пока EL71 запущен, KaiOS её не видит, после выхода ' +
-        'подключает обратно.' + (c.sd === '1' ? '\nВ Nokia: microSD ' + c.sd_mb + ' МБ' + (c.sd_fs && c.sd_fs !== '-' ? ', ' + c.sd_fs : '') + '.' :
-        '\nmicroSD в Nokia сейчас нет.');
-      else if (it.k === 'mb') t = '◀ ▶ — 64…2048 МБ, или наберите число цифрами.\nEL71 понимает карты до 2 ГБ (FAT16).';
-      else if (it.k === 'dir') t = 'OK — выбрать папку (EL71, память телефона, карта microSD в Nokia) или готовый образ .img.';
-      else if (it.k === 'name') t = 'OK — ввести имя файла (латиница, цифры, . _ - +; окончание .img).';
-      else if (it.k === 'save') t = 'Сохранить настройки (применяются при следующем запуске EL71).';
-      else t = 'Удаляет образ и создаёт пустую отформатированную карту выбранного размера. Все файлы на 4:\\ пропадут!';
+      else if (it.k === 'src') t = 'OK — файл-образ или вся microSD Nokia (FAT16/32, до 32 ГБ; пока EL71 запущен, KaiOS её не видит).';
+      else if (it.k === 'mb') t = '◀ ▶ или цифрами: 64…32768 МБ (больше 2048 — FAT32).';
+      else if (it.k === 'dir') t = 'OK — выбрать папку или готовый образ .img.';
+      else if (it.k === 'name') t = 'OK — имя файла (латиница, цифры, . _ - +; .img).';
+      else if (it.k === 'save') t = 'Сохранить (со следующего запуска EL71).';
+      else t = 'Стирает образ: пустая карта выбранного размера. Все файлы на 4:\\ пропадут!';
       if (cs.sd) {
-        if (it.k !== 'src') t += c.sd === '1' ? '\n\nmicroSD Nokia: ' + c.sd_mb + ' МБ' +
-          (c.sd_fs && c.sd_fs !== '-' ? ' (' + c.sd_fs + ')' : '') + '.' : '\n\nmicroSD в Nokia не вставлена.';
+        t += c.sd === '1' ? '\nmicroSD: ' + c.sd_mb + ' МБ' + (c.sd_fs && c.sd_fs !== '-' ? ', ' + c.sd_fs : '') + '.' :
+          '\nmicroSD в Nokia нет.';
         show(t, false);
         return;
       }
       if (same && c.avail === 'ok') {
-        t += '\n\nСейчас: ' + (c.exists === '1' ? 'образ есть, ' + c.size_mb + ' МБ' : 'образа ещё нет (создастся при запуске)') +
-          '; свободно ' + c.free_mb + ' МБ' + (c.fs && c.fs !== '-' ? ' (' + c.fs + ')' : '') + ', можно до ' + c.max_mb + ' МБ.';
-        if (c.exists === '1' && parseInt(c.size_mb, 10) !== cs.mb)
-          t += '\nРазмер образа (' + c.size_mb + ' МБ) другой: новый размер — только через «Пересоздать».';
-      } else if (same && c.avail) t += '\n\nМесто недоступно: ' + (AVAIL[c.avail] || c.avail);
-      else if (!same) t += '\n\nНовый путь: ' + cardPath() + ' (проверится при сохранении).';
+        t += '\n' + (c.exists === '1' ? 'Образ ' + c.size_mb + ' МБ' : 'Образа нет (создастся)') + '; свободно ' + c.free_mb +
+          ' МБ, можно до ' + c.max_mb + ' МБ.';
+        if (c.exists === '1' && parseInt(c.size_mb, 10) !== cs.mb) t += '\nДругой размер — только «Пересоздать».';
+      } else if (same && c.avail) t += '\nМесто недоступно: ' + (AVAIL[c.avail] || c.avail);
+      else if (!same) t += '\nНовый путь: ' + cardPath();
       show(t, false);
     },
     onKey: function (key, it) {
@@ -321,7 +325,7 @@ function cardDraw() {
         var i = SIZES.indexOf(cs.mb);
         if (key === 'ArrowRight') { cs.mb = SIZES[i < 0 ? 2 : Math.min(i + 1, SIZES.length - 1)]; cs.typed = ''; cardDraw(); return; }
         if (key === 'ArrowLeft') { cs.mb = SIZES[i < 0 ? 2 : Math.max(i - 1, 0)]; cs.typed = ''; cardDraw(); return; }
-        if (/^[0-9]$/.test(key)) { cs.typed = ((cs.typed || '') + key).slice(-4); cs.mb = parseInt(cs.typed, 10); cardDraw(); return; }
+        if (/^[0-9]$/.test(key)) { cs.typed = ((cs.typed || '') + key).slice(-5); cs.mb = parseInt(cs.typed, 10); cardDraw(); return; }
       } else cs.typed = '';
       if (key !== 'Enter') return;
       if (it.k === 'on') { cs.on = !cs.on; cardDraw(); }
@@ -351,12 +355,12 @@ function cardSave(then) {
       if (then) { then(); return; }
       cardDraw();
       var c = cs.info;
-      show('Сохранено.' + (cs.on ? '\nКарта 4:\\ = microSD Nokia' + (c.sd === '1' ? ' (' + c.sd_mb + ' МБ).' : ': сейчас не вставлена.') +
-        '\nПока EL71 запущен, KaiOS её не видит.' : '\nКарта выключена: EL71 без 4:\\.'));
+      show('Сохранено.' + (cs.on ? '\n4:\\ = microSD Nokia' + (c.sd === '1' ? ' (' + c.sd_mb + ' МБ).' : ': сейчас не вставлена.') :
+        '\nКарта выключена: EL71 без 4:\\.'));
     }, fail);
     return;
   }
-  if (!(cs.mb >= 16 && cs.mb <= 2048)) { show('Размер: 16…2048 МБ', true); return; }
+  if (!(cs.mb >= 16 && cs.mb <= 32768)) { show('Размер: 16…32768 МБ', true); return; }
   busy = true;
   show('Сохранение…');
   card('set ' + (cs.on ? 1 : 0) + ' ' + cs.mb + ' ' + cardPath()).then(function (out) {
@@ -372,16 +376,15 @@ function cardSave(then) {
     cardDraw();
     var c = cs.info;
     show('Сохранено.' + (cs.on ? (c.exists === '1' ? '\nОбраз ' + c.size_mb + ' МБ: ' + c.path +
-      (parseInt(c.size_mb, 10) !== cs.mb ? '\nРазмер другой, чем выбран: новый размер — только через «Пересоздать».' : '') :
-      '\nОбраз ' + cs.mb + ' МБ создастся при запуске EL71.') : '\nКарта выключена: EL71 без 4:\\.'));
+      (parseInt(c.size_mb, 10) !== cs.mb ? '\nДругой размер — только «Пересоздать».' : '') :
+      '\nОбраз ' + cs.mb + ' МБ создастся при запуске.') : '\nКарта выключена: EL71 без 4:\\.'));
   }, fail);
 }
 function cardRecreate() {
   if (busy) return;
   if (!cs.confirm) {
     cs.confirm = true;
-    show('ПЕРЕСОЗДАТЬ образ ' + cardPath() + ' размером ' + cs.mb + ' МБ?\nВСЕ файлы на карте 4:\\ будут удалены!\n\n' +
-      'OK ещё раз — да, любая другая клавиша — отмена.', true);
+    show('ПЕРЕСОЗДАТЬ образ ' + cs.mb + ' МБ? ВСЕ файлы на 4:\\ пропадут!\nOK ещё раз — да, другая клавиша — отмена.', true);
     return;
   }
   cs.confirm = false;
@@ -450,9 +453,9 @@ function browseDir(dir) {
     go({
       sel: 0, sk: ['Выбрать', 'ОТКРЫТЬ', 'Назад'], items: items,
       onSel: function (it) {
-        var t = dir + '\nСвободно ' + head.free_mb + ' МБ' + (head.fs ? ' (' + head.fs + ')' : '') + ', для нового образа до ' + head.max_mb + ' МБ.';
-        if (it.k === 'f') t += '\n\nOK — использовать этот образ (' + it.mb + ' МБ).';
-        else if (it.k === 'here') t += '\n\nOK — образ «' + cs.name + '» в этой папке.';
+        var t = dir + '\nСвободно ' + head.free_mb + ' МБ' + (head.fs ? ' (' + head.fs + ')' : '') + ', образ до ' + head.max_mb + ' МБ.';
+        if (it.k === 'f') t += '\nOK — взять этот образ (' + it.mb + ' МБ).';
+        else if (it.k === 'here') t += '\nOK — образ «' + cs.name + '» здесь.';
         show(t);
       },
       onKey: function (key, it) {
@@ -473,6 +476,12 @@ window.addEventListener('keydown', function (e) {
   var key = e.key;
   if (key === 'SoftRight' || key === 'Backspace' || key === 'GoBack') key = 'Back';
   if (!scr) return;
+  if (key === '*' || key === '#') {              // scroll the text panel by hand (KaiOS has no touch)
+    e.preventDefault();
+    msg.scrollTop = Math.max(0, msg.scrollTop + (key === '#' ? 1 : -1) * Math.round(msg.clientHeight * 0.6));
+    scrollPause = 60;
+    return;
+  }
   if (key === 'ArrowUp' || key === 'ArrowDown') {
     e.preventDefault();
     scr.sel = (scr.sel + (key === 'ArrowUp' ? -1 : 1) + scr.items.length) % scr.items.length;
@@ -488,5 +497,28 @@ window.addEventListener('keydown', function (e) {
     scr.onKey(key, scr.items[scr.sel]);
   }
 });
+// overlay screenshots / videos moved to the microSD after EL71 exited (sd.sh moveshots -> out/moved.txt, el71.sh card
+// moved): a KaiOS notification once per move (and the line on the main screen).  The app has to run for it: KaiOS
+// gives a shell no way to post a notification, so it comes the next time EL71 (this app) is opened.
+var movedNote = '';
+function plural(n, a, b, c) { var m = n % 10, h = n % 100; return m === 1 && h !== 11 ? a : m >= 2 && m <= 4 && (h < 12 || h > 14) ? b : c; }
+function checkMoved() {
+  return card('moved').then(function (out) {
+    var m = kv(getLine(out, 't=')), t = parseInt(m.t, 10), n = parseInt(m.n, 10);
+    if (!t || !n) return;
+    var text = n + ' ' + plural(n, 'файл перенесён', 'файла перенесено', 'файлов перенесено') + ' на флешку (EL71)';
+    var seen = 0;
+    try { seen = parseInt(localStorage.getItem('el71.moved.t'), 10) || 0; } catch (x) {}
+    if (t <= seen) return;
+    movedNote = text + '.';
+    try { localStorage.setItem('el71.moved.t', String(t)); } catch (x) {}
+    var post = function () {
+      try { new Notification('EL71', { body: text + ': EL71/Screenshots, EL71/Videos', icon: 'icon56.png', tag: 'el71-moved' }); } catch (x) {}
+    };
+    if (typeof Notification === 'undefined') return;
+    if (Notification.permission === 'granted') post();
+    else if (Notification.permission !== 'denied') Notification.requestPermission().then(function (p) { if (p === 'granted') post(); }, function () {});
+  }, function () {});
+}
 mainScreen();
-refreshCard().then(function () { if (scr && scr.items[0].k === 'run') mainScreen(); });
+refreshCard().then(checkMoved).then(function () { if (scr && scr.items[0].k === 'run') mainScreen(); });

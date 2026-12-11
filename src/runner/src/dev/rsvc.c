@@ -225,7 +225,7 @@ static int32_t probe(uint32_t a)
         v.version = RSVC_VERSION;
         v.features = RSVC_F_CLOCK | (off_present ? 0 : RSVC_F_PRESENT) | (!off_file && rsvc_fs_available() ? RSVC_F_FILE : 0) |
                      (!off_net && rsvc_net_available() ? RSVC_F_NET : 0) | (off_cpu ? 0 : RSVC_F_CPU) |
-                     (!off_pad && rsvc_pad_available() ? RSVC_F_PAD | RSVC_F_PADMODE : 0) | (!off_ovl && rsvc_ovl_available() ? RSVC_F_OVL : 0);
+                     (!off_pad && rsvc_pad_available() ? RSVC_F_PAD | RSVC_F_PADMODE : 0) | (!off_ovl && rsvc_ovl_available() ? RSVC_F_OVL | RSVC_F_OVLPEND : 0);
         v.max_files = rsvc_fs_max();
         v.max_socks = rsvc_net_max();
         v.max_jobs = rsvc_cpu_max_jobs();

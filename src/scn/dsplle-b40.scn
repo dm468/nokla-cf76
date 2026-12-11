@@ -1,4 +1,0 @@
-# dsp-lle (--dsp=lle) boot probe
-wait 40
-shot boot
-quit

@@ -574,6 +574,19 @@ static void tx_watchdog(void)
     pmod_srb_set_isr(&u.srb, USART_ISR_TB | USART_ISR_TX);
 }
 
+/* power: 1 ms while a PC client is connected (or data still waits), else a 100 ms safety tick; the connection
+ * thread posts the tick on connect / disconnect, so an idle cable costs 10 wake-ups/s instead of 1000 */
+#define CABLE_TICK_FAST_NS 1000000ull
+#define CABLE_TICK_IDLE_NS 100000000ull
+bool pm_lean_ticks(void);
+static uint64_t tick_period;
+int cable_connected(void) { return u.enabled && u.connected; }   /* power (dev/pm.c) */
+static void tick_rate(bool busy)
+{
+    uint64_t p = busy || !pm_lean_ticks() ? CABLE_TICK_FAST_NS : CABLE_TICK_IDLE_NS;   /* GSM on: as before */
+    if (p != tick_period) { tick_period = p; htimer_periodic(u.tick, p); }
+}
+
 static void tick(void *o)
 {
     (void)o;
@@ -614,6 +627,10 @@ static void tick(void *o)
     }
     if (u.rxn < rx_cap() || (u.abcon & USART_ABCON_ABEN)) rx_pump();
     else if (rx_irq_cond()) pmod_srb_set_isr(&u.srb, USART_ISR_RX);
+    pthread_mutex_lock(&u.mu);
+    bool busy = u.connected || ring_used(&u.rx) || ring_used(&u.tx);
+    pthread_mutex_unlock(&u.mu);
+    tick_rate(busy || u.rxn || u.plugged != want);
 }
 
 static void *cable_thread(void *arg)
@@ -643,6 +660,7 @@ static void *cable_thread(void *arg)
         u.connected = 1;
         u.n_conn++;
         pthread_mutex_unlock(&u.mu);
+        if (pm_lean_ticks()) htimer_post(u.tick);   /* power: F switches the tick back to 1 ms at once */
         LOGI("cable", "client connected (cable plugged)");
         uint8_t buf[4096];
         for (;;) {
@@ -684,6 +702,7 @@ static void *cable_thread(void *arg)
         pthread_mutex_lock(&u.mu);
         u.connected = 0;
         pthread_mutex_unlock(&u.mu);
+        if (pm_lean_ticks()) htimer_post(u.tick);
         close(c);
         LOGI("cable", "client disconnected (cable unplugged); rx %llu tx %llu bytes so far",
              (unsigned long long)u.rx_bytes, (unsigned long long)u.tx_bytes);
@@ -755,7 +774,7 @@ static int cable_init(void)
     if (pipe2(u.wake, O_NONBLOCK | O_CLOEXEC)) { LOGE("cable", "pipe: %s", strerror(errno)); return 0; }
     u.enabled = 1;
     u.tick = htimer_new("cable", tick, NULL);
-    htimer_periodic(u.tick, 1000000);
+    tick_rate(true);
     if (ipc_spawn("cable", cable_thread, &sa)) { LOGE("cable", "cannot start thread"); u.enabled = 0; }
     return 0;
 }

@@ -31,6 +31,7 @@ uint16_t simcard_apdu(const uint8_t hdr[5], const uint8_t *in, uint8_t *out, uns
 /* identity setters for the modem bridge (call before the firmware powers the card on) */
 int  simcard_set_imsi(const char *imsi, unsigned mnc_len);
 int  simcard_set_spn(const char *spn);
+int  simcard_set_loci(const uint8_t lai[5], uint32_t tmsi);   /* EL71_GSM=hle: "updated" in this LAI */
 /* ADN record (1-based): name in GSM default alphabet / Latin-1 subset, number with optional leading '+' */
 int  simcard_set_adn(unsigned rec, const char *name, const char *number);
 bool simcard_wants_modem_adn(void);

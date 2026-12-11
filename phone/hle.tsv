@@ -152,7 +152,16 @@ A0A1C8A6	T	275	java_fill_triangle	-	b5ff	java: Graphics.fillTriangle rasterizer 
 #A0534354	A	277	cable_tx_bulk	-	e2733008	cable speed: USART0 TX handler (8 bytes per TX IRQ, 1 trap/byte) -> up to 4096 bytes per IRQ, continues at A053437C (runner dev/cable.c)
 A057966C	A	284	simdd_power_on	-	e92d4df0	SIM: SIMDD_PowerOnCard -> virtual card ATR + activated event with --sim (runner dev/simdd.c, gsmnet/vsim); without --sim the stock entry is replayed (stmdb + mov r5,r0, continue +8); runner slot 496
 A0579944	A	285	simdd_perform	-	e92d4dff	SIM: SIMDD_PerformCommand -> T=0 APDU on the virtual card + FUN_a057a230(sw) with --sim; else stock replay (stmdb + mov r6,r0, +8)
-A0A6FD22	T	286	l1_slot_set	-	b5b0	GSM L1 next-frame-action setter FUN_a0a6fd22: tolerant (newer action replaces a not yet run one instead of SExit; thread F stalls on the phone, runner src/gsm/vdsp.c)
+A04DA284	A	310	mmc_fs_disp	-	e92d4df0	4:\ as Linux files: MMC FS process dispatcher FUN_a04da284(msg, reply) - ops 0x00..0x16, 0x19, 0x1A, 0x1B on a vfat mount / host folder (dev/mmc_fs.c); others and EL71_MMC_FS=0 replay the entry
+A055435C	A	311	mmc_fs_fatmount	-	e92d407c	4:\ as Linux files: FAT library volume mount FUN_a055435c -> ok without card I/O in FS mode (dev/mmc_fs.c), else original
+A0554500	A	312	mmc_fs_fatumount	-	e92d4038	4:\ as Linux files: FAT library clean unmount FUN_a0554500 -> close + syncfs in FS mode, else original
+A05545B0	A	313	mmc_fs_fatabort	-	e92d4038	4:\ as Linux files: FAT library abort (card removed) FUN_a05545b0 -> close files in FS mode, else original
+A0679944	A	320	camae_snap_encode	-	e92d4010	camera photo: CamAE snapshot encode start FUN_a0679944 (OBS YUV->JPEG into the file +0x16C of CamAE A8E37548) -> at 1280x1024 in file mode the Nokia camera JPEG of the shot (camgrab -J) is written to that same path through the firmware file API, then the OBS "finished" callback A0679D70 runs; else (EL71_CAM_FULL=0, smaller sizes, buffer mode, no JPEG) the stock entry is replayed (push {r4,lr} + sub sp,#0x18, continue A067994C) (runner dev/camera.c; runtime slot 441)
+# GSM (docs/GSM-HLE.md, 2026-12-11): PostMsg hook (host RR at the RR SAP, GBS tracer EL71_GBS_TRACE) and the two L2 request
+# entries (uplink L3).  Row 286 l1_slot_set of the removed virtual cell is gone.
+A0094480	T	303	gbs_post	-	b5f0	GBS PostMsg FUN_a0094480 (Thumb, 12 bytes: push/sub/adds/add/movs/movs replayed, resumes A009448C): EL71_GBS_TRACE tracer + EL71_GSM=hle message filter (runner src/gsm/gbstrace.c, gsmhle.c); needs a runner with the gbs_post stub (2026-12-11)
+A0D43F8E	T	304	gsm_dl_req	-	b5f8	GSM L2 request entry FUN_a0d43f8e(req) (Thumb, 14 bytes replayed, resumes A0D43F9C): EL71_GSM=hle takes the uplink L3 data (kind 3/4) for the host RR (runner src/gsm/gsmhle.c); otherwise transparent (2026-12-11)
+A0D440AA	T	305	gsm_dl_req2	-	b5f8	GSM L2 request, second copy FUN_a0d440aa (SMS_L2IF, SAPI 3), same as row 304; resumes A0D440B8 (runner src/gsm/gsmhle.c)
 # exthp.tsv - optional hle.tsv rows for the EL71_EXTHEAP_MB ELF/Java heap (runner/src/dev/exthp.c). Not loaded by default.
 # Build: cat patches/hle.tsv patches/exthp.tsv > OUT/hle.tsv; python3 tools/mkimage.py --hle OUT/hle.tsv --out-dir OUT
 # and run the runner with --hle OUT/hle.tsv. Rows are neutral without EL71_EXTHEAP_MB (stubs tail-call the originals),

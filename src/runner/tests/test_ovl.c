@@ -267,6 +267,69 @@ TEST(ovl_screenshot)
     for (int y = 0; y < LCD_H; y++) for (int x = 0; x < LCD_W; x++) want[y * LCD_W + x] = (uint16_t)(x * 31 + y * 7 + 12);
     CHECK_EQ(b ? png_check(b, n, want) : -1, 0);
     free(b);
+    {                                                       /* two shots waiting for the microSD */
+        rsvc_ovl_info_t *in = P(REQ + 0x400);
+        memset(in, 0, sizeof *in);
+        in->size = sizeof *in;
+        CHECK_EQ(call(RSVC_OVL_INFO, REQ + 0x400, 0, 0), 0);
+        CHECK_EQ(in->pend_shots, 2);
+        CHECK_EQ(in->pend_videos, 0);
+        rsvc_info_t *pi = P(REQ + 0x800);
+        memset(pi, 0, sizeof *pi);
+        pi->size = sizeof *pi;
+        call(RSVC_PROBE, REQ + 0x800, 0, 0);
+        CHECK(pi->features & RSVC_F_OVLPEND);
+    }
+    {                                                       /* PEND: list, read, done (the overlay's copy to 4:\\) */
+        rsvc_ovl_pend_t *pe = P(REQ + 0xC00);
+        memset(pe, 0, sizeof *pe);
+        pe->size = sizeof *pe;
+        CHECK_EQ(call(RSVC_OVL_PEND, 0, 0, 0), 2);
+        CHECK_EQ(call(RSVC_OVL_PEND, 5, REQ + 0xC00, 0), 2);
+        CHECK_EQ(pe->name[0], 0);                           /* past the end: not filled */
+        CHECK_EQ(call(RSVC_OVL_PEND, 1, REQ + 0xC00, 0), 2);
+        CHECK_EQ(pe->kind, RSVC_PEND_SHOT);
+        CHECK(!strcmp(pe->name, fi->name));                 /* sorted: the second shot */
+        CHECK_EQ(call(RSVC_OVL_PEND, 0, REQ + 0xC00, 0), 2);
+        CHECK(!strcmp(pe->name, first));
+        snprintf(path, sizeof path, "%s/Screenshots/%s", tmpdir, first);
+        b = read_file(path, &n);
+        CHECK(b != NULL);
+        CHECK_EQ(pe->bytes, n);
+        uint32_t got2 = 0;
+        for (;;) {
+            pe->off = got2;
+            int32_t k = call(RSVC_OVL_PEND_READ, REQ + 0xC00, BUF + got2, 30000);
+            if (k <= 0) { CHECK_EQ(k, 0); break; }
+            got2 += (uint32_t)k;
+        }
+        CHECK_EQ(got2, n);
+        CHECK(b && !memcmp(P(BUF), b, n));
+        free(b);
+        pe->bytes = (uint32_t)n - 1;
+        CHECK_EQ(call(RSVC_OVL_PEND_DONE, REQ + 0xC00, 0, 0), -RSVC_EINVAL);
+        pe->bytes = (uint32_t)n;
+        CHECK_EQ(call(RSVC_OVL_PEND_DONE, REQ + 0xC00, 0, 0), 0);
+        CHECK(access(path, F_OK) != 0);
+        CHECK_EQ(call(RSVC_OVL_PEND_DONE, REQ + 0xC00, 0, 0), -RSVC_ENOENT);
+        CHECK_EQ(call(RSVC_OVL_PEND, 0, 0, 0), 1);
+        snprintf(pe->name, sizeof pe->name, "../x.png");
+        CHECK_EQ(call(RSVC_OVL_PEND_READ, REQ + 0xC00, BUF, 100), -RSVC_EINVAL);
+        snprintf(pe->name, sizeof pe->name, "%s", fi->name);
+        pe->kind = RSVC_PEND_VIDEO;                         /* wrong kind for a .png */
+        CHECK_EQ(call(RSVC_OVL_PEND_READ, REQ + 0xC00, BUF, 100), -RSVC_EINVAL);
+        rsvc_ovl_info_t *in = P(REQ + 0x400);
+        CHECK_EQ(call(RSVC_OVL_INFO, REQ + 0x400, 0, 0), 0);
+        CHECK_EQ(in->pend_shots, 1);
+        CHECK(in->card <= RSVC_CARD_SD);
+        if (in->card != RSVC_CARD_SD) {                     /* CARD_WRITE: only with the raw microSD */
+            rsvc_ovl_cardw_t *cw = P(REQ + 0x1000);
+            memset(cw, 0, sizeof *cw);
+            cw->size = sizeof *cw;
+            CHECK_EQ(call(RSVC_OVL_CARD_WRITE, REQ + 0x1000, 0, 0), -RSVC_EINVAL);
+            CHECK_EQ(call(RSVC_OVL_CARD_WRITE, 0x1000, 0, 0), -RSVC_EFAULT);
+        }
+    }
     CHECK_EQ(call(RSVC_OVL_SHOT, REQ, 7, 0), -RSVC_EINVAL);
     CHECK_EQ(call(RSVC_OVL_SHOT, 0x1000, RSVC_SHOT_NOW, 0), -RSVC_EFAULT);
     cleanup_dir();

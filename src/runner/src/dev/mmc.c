@@ -1,6 +1,7 @@
 /* dev/mmc.c — memory card slot of the EL71 (drive 4:\): MMCI F7300000 wrapper + MCI PL180 F7301000 + an SD card
  * backed by one raw image file (mmc.h).  Register behaviour follows the pmb887x-emu-web model qemu/hw/arm/pmb887x/mci.c
- * (verified with EL71v45, doc/sd-card.md), the card side follows qemu hw/sd/sd.c (SD v2, standard capacity).
+ * (verified with EL71v45, doc/sd-card.md), the card side follows qemu hw/sd/sd.c (SD v2: standard capacity up to 2 GB,
+ * high capacity (SDHC: CCS, CSD v2.0, block addresses) above, up to 32 GB; the firmware needs the SDHC patch).
  *
  *  - Commands complete MCI_CMD_DELAY_NS after the COMMAND write (host timer), so the ISR sees CmdRespEnd/CmdSent.
  *    Long responses use the PL180 word order (RESP0 = bits 127..96).  Without a card every command with a response
@@ -21,6 +22,7 @@
 #include <stddef.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <linux/fs.h>
 #include <time.h>
 #include <unistd.h>
@@ -30,6 +32,7 @@
 #include "lcd.h"
 #include "log.h"
 #include "mmc.h"
+#include "mmc_fs.h"
 #include "pmb_mod.h"
 #include "timers.h"
 
@@ -54,6 +57,10 @@ static bool mlog;           /* EL71_MMC_LOG=1: every command and transfer at inf
 #define CS_READY_FOR_DATA  (1u << 8)
 #define CS_APP_CMD         (1u << 5)
 #define CS_STATE_SHIFT     9
+/* OCR (R3) */
+#define OCR_BUSY_DONE      (1u << 31)
+#define OCR_CCS            (1u << 30)   /* card capacity status: SDHC */
+#define OCR_HCS            (1u << 30)   /* ACMD41 argument: host supports SDHC */
 
 enum { ST_IDLE, ST_READY, ST_IDENT, ST_STBY, ST_TRAN, ST_DATA, ST_RCV, ST_PRG, ST_DIS };
 enum { D_NONE, D_READ, D_WRITE };
@@ -66,7 +73,8 @@ const mmc_stats_t *mmc_get_stats(void) { return &st; }
 static struct {
     int fd;
     const char *path;
-    uint64_t size;             /* image size (capacity reported in the CSD may round down) */
+    uint64_t size;             /* image size (capacity reported in the CSD may round down; SDHC: <= 32 GB) */
+    bool hc;                   /* SDHC (size > 2 GB): CCS in the OCR, CSD v2.0, data commands take block numbers */
     uint8_t cid[16], csd[16], scr[8], ssr[64];
     int state;
     bool acmd, powered;
@@ -80,11 +88,46 @@ static struct {
     uint32_t dsrc_len;
     unsigned dcmd;
     bool dirty;
+    bool suspended;            /* closed for a moment (mmc_suspend) */
     bool blk;                  /* raw block device (the Nokia's microSD, el71.sh card source sd): O_DIRECT|O_EXCL */
+    bool fsmode;               /* 4:\ = Linux files (mmc_fs.c): fd is read-only, only for the size; no block I/O */
     htimer_t *flush_timer;
 } card = { .fd = -1 };
 
 bool mmc_card_present(void) { return card.fd >= 0; }
+bool mmc_fs_mode(void) { return card.fsmode && card.fd >= 0; }
+int mmc_card_kind(void) { return card.fd < 0 && !card.suspended ? 0 : card.blk ? 2 : 1; }
+
+static void card_flush(void *o);
+/* the overlay writes files straight onto the card (raw device or image) (rsvc_ovl.c card_write, on thread F: the firmware does not run
+ * meanwhile): the device is flushed and closed so the kernel can mount it, then opened again.  The card's own state
+ * (selected, RCA) stays as it was, the firmware never sees a change. */
+int mmc_suspend(char *path, unsigned n)
+{
+    if (card.fd < 0 || card.fsmode) return -EINVAL;
+    card_flush(NULL);
+    if (card.fd < 0) return -EIO;       /* the flush found the card dead */
+    htimer_stop(card.flush_timer);
+    close(card.fd);
+    card.fd = -1;
+    card.suspended = true;
+    snprintf(path, n, "%s", card.path);
+    return 0;
+}
+int mmc_resume(void)
+{
+    if (!card.suspended) return 0;
+    card.suspended = false;
+    int fd = open(card.path, card.blk ? O_RDWR | O_EXCL | O_DIRECT | O_CLOEXEC : O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        LOGE("mmc", "card %s: open again: %s -> card removed (4:\\ gone until the next EL71 start)", card.path, strerror(e));
+        st.errors++;
+        return -e;
+    }
+    card.fd = fd;
+    return 0;
+}
 
 static uint8_t crc7(const uint8_t *d, int n)
 {
@@ -109,6 +152,18 @@ static void card_make_regs(void)
     card.cid[14] = ((2007 % 10) << 4) | 6;
     card.cid[15] = (uint8_t)(crc7(card.cid, 15) << 1 | 1);
 
+    uint8_t *c = card.csd;
+    if (card.hc) {
+        /* CSD v2.0 (SDHC, as qemu sd_set_csd): capacity = (C_SIZE + 1) * 512 KB, READ/WRITE_BL_LEN 9 */
+        uint32_t csize = (uint32_t)(card.size >> 19) - 1;
+        c[0] = 0x40; c[1] = 0x0E; c[2] = 0x00; c[3] = 0x32; c[4] = 0x5B; c[5] = 0x59; c[6] = 0x00;
+        c[7] = (csize >> 16) & 0x3F;
+        c[8] = (csize >> 8) & 0xFF;
+        c[9] = csize & 0xFF;
+        c[10] = 0x7F; c[11] = 0x80; c[12] = 0x0A; c[13] = 0x40; c[14] = 0x00;
+        c[15] = (uint8_t)(crc7(c, 15) << 1 | 1);
+        goto scr;
+    }
     /* CSD v1 as qemu sd_set_csd (CMULT 9 = C_SIZE_MULT 7), READ_BL_LEN 10 above 1 GB (2 GB SDSC cards) */
     uint64_t sz = card.size > (2048ull << 20) ? (2048ull << 20) : card.size;
     int hb = sz > (1024ull << 20) ? 10 : 9;
@@ -116,7 +171,6 @@ static void card_make_regs(void)
     csize = csize ? csize - 1 : 0;
     if (csize > 4095) csize = 4095;
     const uint32_t sectsize = (1u << 6) - 1, wpsize = (1u << 8) - 1, cmult = 9;
-    uint8_t *c = card.csd;
     c[0] = 0x00; c[1] = 0x26; c[2] = 0x00; c[3] = 0x32; c[4] = 0x5F;
     c[5] = 0x50 | hb;
     c[6] = 0xE0 | ((csize >> 10) & 0x03);
@@ -130,6 +184,7 @@ static void card_make_regs(void)
     c[14] = 0x00;
     c[15] = (uint8_t)(crc7(c, 15) << 1 | 1);
 
+scr:
     /* SCR: SD spec 2.00, 1-bit and 4-bit bus */
     static const uint8_t scr[8] = { 0x02, 0x25, 0x00, 0x00, 0, 0, 0, 0 };
     memcpy(card.scr, scr, 8);
@@ -148,6 +203,10 @@ static void card_reset(void)
 
 static void card_gone(const char *what, int err);
 static bool card_dead_errno(int e);
+
+/* the 2 s flush timer */
+static void card_flush(void *o);
+static void card_flush_tmr(void *o) { card_flush(o); }
 
 static void card_flush(void *o)
 {
@@ -178,13 +237,37 @@ static bool card_dead_errno(int e) { return e == ENOMEDIUM || e == ENODEV || e =
 int mmc_attach(const char *path)
 {
     if (card.fd >= 0) { card_flush(NULL); close(card.fd); card.fd = -1; }
+    if (card.fsmode) { mmc_fs_stop(); card.fsmode = false; }
     card.path = path;
     card.blk = false;
+    card.suspended = false;
     if (!path) return 0;
     struct stat sb;
     if (stat(path, &sb) < 0) { int e = errno; LOGE("mmc", "card %s: %s (slot stays empty)", path, strerror(e)); return -e; }
     uint64_t size = (uint64_t)sb.st_size;
     int fd;
+    /* 4:\ as Linux files (mmc_fs.c, EL71_MMC_FS): the partition is mounted by the kernel (helper child), so the card
+     * model only answers the bus (presence, CSD size) through a read-only fd without O_EXCL; no block I/O at all */
+    if (S_ISDIR(sb.st_mode) || S_ISBLK(sb.st_mode) || S_ISREG(sb.st_mode)) {
+        int r = mmc_fs_start(path, S_ISDIR(sb.st_mode), S_ISBLK(sb.st_mode));
+        if (r && S_ISDIR(sb.st_mode)) return r;
+        if (!r) {
+            fd = open(path, O_RDONLY | O_CLOEXEC | (S_ISDIR(sb.st_mode) ? O_DIRECTORY : 0));
+            if (fd < 0) { int e = errno; mmc_fs_stop(); LOGE("mmc", "card %s: %s", path, strerror(e)); return -e; }
+            if (S_ISBLK(sb.st_mode)) {
+                if (ioctl(fd, BLKGETSIZE64, &size) < 0) size = 0;
+                card.blk = true;
+            } else if (S_ISDIR(sb.st_mode)) {
+                struct statvfs v;
+                size = fstatvfs(fd, &v) ? 0 : (uint64_t)v.f_blocks * v.f_frsize;
+                if (size > (uint64_t)MMC_MAX_MB << 20) size = (uint64_t)MMC_MAX_MB << 20;
+                if (size < (uint64_t)MMC_MIN_MB << 20) size = (uint64_t)MMC_MIN_MB << 20;
+            }
+            card.fsmode = true;
+            goto opened;
+        }
+        if (r != -EPERM) LOGW("mmc", "card %s: Linux file mode failed (%s), block level instead", path, strerror(-r));
+    }
     if (S_ISBLK(sb.st_mode)) {
         /* raw card: O_EXCL = refused (EBUSY) while the card or one of its partitions is mounted (KaiOS/vold), and
          * nobody can mount it while EL71 holds it; O_DIRECT = no page cache, errors (card pulled) seen at once */
@@ -199,7 +282,7 @@ int mmc_attach(const char *path)
             int e = errno; LOGE("mmc", "SD card %s: size: %s (slot stays empty)", path, strerror(e)); close(fd); return -e;
         }
         if (size > (uint64_t)MMC_MAX_MB << 20) {
-            LOGE("mmc", "SD card %s: %llu MB, EL71 handles at most %u MB (SDSC), slot stays empty", path,
+            LOGE("mmc", "SD card %s: %llu MB, EL71 handles at most %u MB (SDHC; SDXC is not supported), slot stays empty", path,
                  (unsigned long long)(size >> 20), MMC_MAX_MB);
             close(fd);
             return -EFBIG;
@@ -215,15 +298,21 @@ int mmc_attach(const char *path)
         close(fd);
         return -EINVAL;
     }
+opened:
     card.fd = fd;
     card.size = size;
-    if (card.size > (uint64_t)MMC_MAX_MB << 20)
-        LOGW("mmc", "card image %s: %llu MB, only the first %u MB are visible (SDSC limit)", path,
+    if (card.size > (uint64_t)MMC_MAX_MB << 20) {
+        LOGW("mmc", "card image %s: %llu MB, only the first %u MB are visible (SDHC limit)", path,
              (unsigned long long)(card.size >> 20), MMC_MAX_MB);
+        card.size = (uint64_t)MMC_MAX_MB << 20;
+    }
+    /* above 2 GB: SDHC, capacity in whole 512 KB units (CSD v2.0); SDSC exactly as before */
+    card.hc = card.size > (uint64_t)MMC_SDSC_MB << 20;
+    if (card.hc) card.size &= ~((1ull << 19) - 1);
     card_make_regs();
     card_reset();
-    LOGI("mmc", "memory card 4:\\ = %s (%s, %llu MB)", path, card.blk ? "SD card of the Nokia, raw" : "image",
-         (unsigned long long)(card.size >> 20));
+    LOGI("mmc", "memory card 4:\\ = %s (%s, %llu MB, %s)", path, card.fsmode ? "Linux files" : card.blk ? "SD card of the Nokia, raw" : "image",
+         (unsigned long long)(card.size >> 20), card.hc ? "SDHC" : "SDSC");
     return 0;
 }
 
@@ -283,8 +372,12 @@ static int card_command(unsigned cmd, uint32_t arg, uint32_t resp[4])
         case 41:                   /* SD_SEND_OP_COND (R3) */
             card.acmd = false;
             if (s != ST_IDLE) return R_NONE;
-            if (arg & 0x00FFFFFF) card.powered = true;
-            resp[0] = 0x00FF8000u | (card.powered ? 0x80000000u : 0);
+            /* SDHC: a host without HCS (arg bit 30; firmware without the SDHC patch) gets "busy" for ever */
+            if ((arg & 0x00FFFFFF) && (!card.hc || (arg & OCR_HCS))) card.powered = true;
+            else if (card.hc && (arg & 0x00FFFFFF) && log_once(0x4D4D434843530000ull))
+                LOGW("mmc", "SDHC card (%llu MB): the firmware does not send HCS (no SDHC patch?) -> card stays busy, 4:\\ empty",
+                     (unsigned long long)(card.size >> 20));
+            resp[0] = 0x00FF8000u | (card.powered ? OCR_BUSY_DONE : 0) | (card.powered && card.hc ? OCR_CCS : 0);
             if (card.powered) card.state = ST_READY;
             return R_SHORT;
         case 51:                   /* SEND_SCR: 8 bytes */
@@ -352,14 +445,16 @@ static int card_command(unsigned cmd, uint32_t arg, uint32_t resp[4])
         return R_NONE;
     case 16:                       /* SET_BLOCKLEN */
         if (s != ST_TRAN) break;
-        if (arg == 0 || arg > 512) card.errs |= CS_BLOCK_LEN_ERROR;
+        if (card.hc) { if (arg != 512) card.errs |= CS_BLOCK_LEN_ERROR; }   /* SDHC: fixed 512 */
+        else if (arg == 0 || arg > 512) card.errs |= CS_BLOCK_LEN_ERROR;
         else card.blklen = arg;
         resp[0] = r1(s);
         return R_SHORT;
     case 17: case 18:              /* READ_SINGLE_BLOCK / READ_MULTIPLE_BLOCK */
-    case 24: case 25:              /* WRITE_BLOCK / WRITE_MULTIPLE_BLOCK */
+    case 24: case 25: {            /* WRITE_BLOCK / WRITE_MULTIPLE_BLOCK */
         if (s != ST_TRAN) break;
-        if ((uint64_t)arg >= card.size) {
+        uint64_t addr = card.hc ? (uint64_t)arg << 9 : arg;   /* SDHC: block number, SDSC: byte address */
+        if (addr >= card.size) {
             card.errs |= CS_OUT_OF_RANGE | CS_ADDRESS_ERROR;
             LOGW("mmc", "CMD%u address %08x beyond the card (%llu MB)", cmd, arg, (unsigned long long)(card.size >> 20));
             st.errors++;
@@ -367,9 +462,10 @@ static int card_command(unsigned cmd, uint32_t arg, uint32_t resp[4])
             return R_SHORT;
         }
         resp[0] = r1(s);
-        if (cmd < 24) { card_queue(D_READ, arg, cmd == 18, cmd); card.state = ST_DATA; }
-        else { card_queue(D_WRITE, arg, cmd == 25, cmd); card.state = ST_RCV; }
+        if (cmd < 24) { card_queue(D_READ, addr, cmd == 18, cmd); card.state = ST_DATA; }
+        else { card_queue(D_WRITE, addr, cmd == 25, cmd); card.state = ST_RCV; }
         return R_SHORT;
+    }
     case 32: case 33:              /* ERASE_WR_BLK_START/END */
         if (s != ST_TRAN) break;
         resp[0] = r1(s);
@@ -480,7 +576,7 @@ static void mci_data_start(void)
     mci.dpos = 0;
     if (!mci.dlen) return;
     int want = mci.data_read ? D_READ : D_WRITE;
-    if (card.fd < 0 || card.dmode != want) {
+    if (card.fd < 0 || card.fsmode || card.dmode != want) {
         /* the card has nothing to send / is not receiving: no start bit -> data timeout */
         mci.status |= MCI_STATUS_DATATIMEOUT;
         if (log_once(0x4D4D430100000000ull | (unsigned)want))
@@ -716,7 +812,7 @@ static int mmc_init(void)
 {
     mlog = getenv("EL71_MMC_LOG") && *getenv("EL71_MMC_LOG") == '1';
     mci.cmd_timer = htimer_new("mci-cmd", mci_cmd_done, NULL);
-    card.flush_timer = htimer_new("mmc-flush", card_flush, NULL);
+    card.flush_timer = htimer_new("mmc-flush", card_flush_tmr, NULL);
     if (mmio_map(PMB8876_MMCI_BASE, 0x1000, &mmci_ops, NULL, "mmci")) return -1;
     if (mmio_map(PMB8876_MCI_BASE, MCI_IO_SIZE, &mci_ops, NULL, "mci")) return -1;
     dmac_periph_register_sel(MCI_DMA_LINE_A, 1, &mci_dma);
@@ -747,9 +843,112 @@ static void chs(uint8_t *p, uint32_t lba)
     p[0] = h; p[1] = (uint8_t)(s | ((c >> 2) & 0xC0)); p[2] = c & 0xFF;
 }
 
+/* above 2 GB (SDHC): MBR + FAT32 (type 0x0C) at 1 MiB, 32 KB clusters (32 GB = ~1M clusters: the firmware's free-space
+ * count reads the whole FAT), root directory = cluster 2, FSInfo + backup boot sector.  Sparse file (ftruncate): the
+ * space is NOT reserved (the phone's /data cannot hold such a card; the host fills it as the firmware writes). */
+static int format_fat32(const char *path, unsigned mb, int force)
+{
+    const uint32_t total = mb * 2048u, start = 2048, part = total - start, rsv = 32, nfat = 2;
+    uint32_t spc = 64, fatsz = 0, clusters = 0;
+    for (;;) {
+        fatsz = 1;
+        for (int i = 0; i < 8; i++) {
+            clusters = (part - rsv - nfat * fatsz) / spc;
+            fatsz = ((clusters + 2) * 4 + 511) / 512;
+        }
+        clusters = (part - rsv - nfat * fatsz) / spc;
+        if (clusters >= 65525 + 16 || spc == 8) break;
+        spc /= 2;
+    }
+    if (clusters < 65525 || clusters > 0x0FFFFFF5) { LOGE("mmc", "%u MB: no FAT32 layout (%u clusters)", mb, clusters); return -EINVAL; }
+
+    struct stat sb;
+    if (stat(path, &sb) == 0 && !S_ISREG(sb.st_mode)) {
+        LOGE("mmc", "%s is not a regular file: not formatted", path);
+        return -EINVAL;
+    }
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | (force ? O_TRUNC : O_EXCL), 0644);
+    if (fd < 0) { int e = errno; LOGE("mmc", "create %s: %s", path, strerror(e)); return -e; }
+    int rc = 0;
+    if (ftruncate(fd, (off_t)total * 512) < 0) { rc = -errno; LOGE("mmc", "%s: size %u MB: %s", path, mb, strerror(errno)); goto fail; }
+    const uint32_t fat0 = start + rsv, data0 = fat0 + nfat * fatsz;
+    uint8_t s[512];
+    /* the file is new or truncated (all zero): only the non-zero sectors are written */
+    memset(s, 0, sizeof s);
+    uint8_t *pe = s + 446;
+    chs(pe + 1, start);
+    pe[4] = 0x0C;                                          /* FAT32, LBA */
+    chs(pe + 5, total - 1);
+    put32(pe + 8, start);
+    put32(pe + 12, part);
+    s[510] = 0x55; s[511] = 0xAA;
+    if (pwrite(fd, s, 512, 0) != 512) rc = -EIO;
+    /* boot sector (+ backup at 6) */
+    memset(s, 0, sizeof s);
+    s[0] = 0xEB; s[1] = 0x58; s[2] = 0x90;
+    memcpy(s + 3, "MSDOS5.0", 8);
+    put16(s + 11, 512);
+    s[13] = (uint8_t)spc;
+    put16(s + 14, rsv);
+    s[16] = (uint8_t)nfat;
+    s[21] = 0xF8;
+    put16(s + 24, 63);
+    put16(s + 26, 255);
+    put32(s + 28, start);
+    put32(s + 32, part);
+    put32(s + 36, fatsz);
+    put32(s + 44, 2);                                      /* root directory cluster */
+    put16(s + 48, 1);                                      /* FSInfo sector */
+    put16(s + 50, 6);                                      /* backup boot sector */
+    s[64] = 0x80;
+    s[66] = 0x29;
+    put32(s + 67, (uint32_t)time(NULL) ^ 0xE171u);
+    memcpy(s + 71, "EL71CARD   ", 11);
+    memcpy(s + 82, "FAT32   ", 8);
+    s[510] = 0x55; s[511] = 0xAA;
+    for (int k = 0; k < 2 && !rc; k++)
+        if (pwrite(fd, s, 512, (off_t)(start + 6 * k) * 512) != 512) rc = -EIO;
+    /* FSInfo (+ backup at 7): free count and next free "unknown" - the firmware never updates them, a count would go
+     * stale with its first write (fsck.fat: "free cluster summary wrong") */
+    memset(s, 0, sizeof s);
+    put32(s, 0x41615252);
+    put32(s + 484, 0x61417272);
+    put32(s + 488, 0xFFFFFFFFu);
+    put32(s + 492, 0xFFFFFFFFu);
+    put32(s + 508, 0xAA550000);
+    for (int k = 0; k < 2 && !rc; k++)
+        if (pwrite(fd, s, 512, (off_t)(start + 1 + 6 * k) * 512) != 512) rc = -EIO;
+    /* sectors 2 of both boot regions carry the 55AA signature too (as mkfs.fat) */
+    memset(s, 0, sizeof s);
+    s[510] = 0x55; s[511] = 0xAA;
+    for (int k = 0; k < 2 && !rc; k++)
+        if (pwrite(fd, s, 512, (off_t)(start + 2 + 6 * k) * 512) != 512) rc = -EIO;
+    /* both FATs: media, end-of-chain (clean), root directory = one cluster, end of chain */
+    memset(s, 0, sizeof s);
+    put32(s, 0x0FFFFFF8); put32(s + 4, 0x0FFFFFFF); put32(s + 8, 0x0FFFFFFF);
+    for (uint32_t f = 0; f < nfat && !rc; f++)
+        if (pwrite(fd, s, 512, (off_t)(fat0 + f * fatsz) * 512) != 512) rc = -EIO;
+    /* root directory: volume label */
+    memset(s, 0, sizeof s);
+    memcpy(s, "EL71CARD   ", 11);
+    s[11] = 0x08;
+    if (!rc && pwrite(fd, s, 512, (off_t)data0 * 512) != 512) rc = -EIO;
+    if (!rc && fsync(fd) < 0) rc = -errno;
+    if (rc) { LOGE("mmc", "%s: write failed (%d)", path, rc); goto fail; }
+    close(fd);
+    LOGI("mmc", "%s: %u MB card (SDHC), FAT32, %u clusters of %u KB (sparse: space not reserved)", path, mb, clusters,
+         spc / 2);
+    return 0;
+fail:
+    close(fd);
+    unlink(path);
+    return rc;
+}
+
 int mmc_format(const char *path, unsigned mb, int force)
 {
     if (mb < MMC_MIN_MB || mb > MMC_MAX_MB) { LOGE("mmc", "card size %u MB: allowed %u..%u", mb, MMC_MIN_MB, MMC_MAX_MB); return -EINVAL; }
+    if (mb > MMC_SDSC_MB) return format_fat32(path, mb, force);
     if (mb > 1024 && (mb & 1)) mb++;                       /* above 1 GB the CSD counts 512 KB units */
     const uint32_t total = mb * 2048u, start = 2048, part = total - start;
     const uint32_t rsv = 1, nfat = 2, rootent = 512, rootsec = rootent * 32 / 512;
@@ -843,3 +1042,4 @@ fail:
     unlink(path);
     return rc;
 }
+

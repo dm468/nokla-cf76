@@ -306,6 +306,20 @@ int simcard_set_spn(const char *spn)
 }
 
 unsigned simcard_adn_records(void) { return ADN_RECORDS; }
+/* EL71_GSM=hle (gsmrr.c): EF LOCI = {TMSI, LAI, TMSI time FF, update status 00 = updated}, so MM camps in normal
+ * service on a cell with this LAI without a location update.  Must run before the card is read (power-on). */
+int simcard_set_loci(const uint8_t lai[5], uint32_t tmsi)
+{
+    if (!sc.present) return -1;
+    uint8_t *p = ef(EF_LOCI, DF_GSM)->data;
+    p[0] = (uint8_t)(tmsi >> 24); p[1] = (uint8_t)(tmsi >> 16); p[2] = (uint8_t)(tmsi >> 8); p[3] = (uint8_t)tmsi;
+    memcpy(p + 4, lai, 5);
+    p[9] = 0xFF;
+    p[10] = 0x00;
+    sc.dirty = true;
+    return 0;
+}
+
 
 int simcard_set_adn(unsigned rec, const char *name, const char *number)
 {

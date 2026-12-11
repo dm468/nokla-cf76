@@ -36,7 +36,6 @@
 #include "mmc.h"
 #include "simcard.h"
 #include "modem.h"
-#include "vdsp.h"
 
 static void usage(void)
 {
@@ -69,7 +68,7 @@ static void usage(void)
             "                    ',exit': quit when done; see src/fsimport.c)\n"
             "  --sim SPEC        virtual SIM card: off (default) | on | imsi=..,iccid=..,msisdn=..,spn=..,pin=..,file=PATH (simcard.h)\n"
             "  --modem SPEC      Nokia modem bridge (QMI): off (default) | on[,log] (modem.h; read-only status/events)\n"
-            "  --cell SPEC       virtual GSM cell at the DSP stub: off (default) | on[,plmn=MCCMNC,lac=,ci=,name=] (vdsp.h)\n"
+            "  --cell SPEC       ignored (the old virtual cell was removed 2026-12-11; GSM = gsm/gsmhle.c, docs/GSM-HLE.md)\n"
             "  --log FILE        log file (default stderr)\n"
             "  --sexit=warn      continue after SExit (udf) instead of stopping\n"
             "  --seccomp         trap svc executed outside the runner (phone)\n"
@@ -82,9 +81,10 @@ static void usage(void)
             "  --sync-irq-only   deliver IRQs only at safe points (no async SIGRTMIN entry; bisecting R1)\n"
             "  --bootmode[=PORT] flash mode (\"Режим прошивки\"): BROM serial boot + Chaos loader on tcp 127.0.0.1:PORT\n"
             "                    (default $EL71_CABLE or 2771) for siepatcher / V_Klay, on the working copy (bootmode.h)\n"
-            "  --mmc FILE        memory card 4:\\ = raw disk image FILE (MBR + FAT16, <= 2 GB; see mmc.h)\n"
+            "  --mmc FILE        memory card 4:\\ = raw disk image FILE (MBR + FAT16/FAT32, <= 32 GB; > 2 GB = SDHC; see mmc.h)\n"
             "                    or a raw block device (the Nokia's microSD /dev/block/mmcblk1, unmounted)\n"
             "  --mmc-format MB   with --mmc: create FILE as an empty formatted card of MB megabytes and exit\n"
+            "                    (FAT16 up to 2048 MB; FAT32 above, sparse file)\n"
             "                    (refuses an existing file; --mmc-format MB,force overwrites)\n"
             "  -v / -vv          debug / trace logging\n"
             "  --list-devices    print registered devices and exit\n");
@@ -173,7 +173,7 @@ int main(int argc, char **argv)
         case 0x1602: mmc_fmt = optarg; break;
         case 0x1801: sim_opt = optarg; break;
         case 0x1802: modem_opt = optarg; break;
-        case 0x1803: cell_opt = optarg; break;
+        case 0x1803: LOGW("main", "--cell %s ignored: the virtual cell was removed (GSM runs at the RR SAP, docs/GSM-HLE.md)", optarg); break;
         default: usage();
         }
     }

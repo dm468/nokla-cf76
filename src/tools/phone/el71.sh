@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# el71.sh start [HOURS] | flash [HOURS] | stop | status | card ... | hook-on | hook-off — EL71 mode on the Nokia 2780 Flip (M2-L; README-phone.md).
+# el71.sh start [HOURS] | flash [HOURS] | stop | status | card ... | pad-pair | hook-off — EL71 mode on the Nokia 2780 Flip (M2-L; README-phone.md).
 # Lives in /data/local/el71n (NOT /data/local/tmp: init.b2g.rc wipes /data/local/tmp/* at every boot), installed by
 # tools/el71-phone.sh install.  The test runs of the other tasks keep using /data/local/tmp/el71n.
 #   start [HOURS]  stop KaiOS (b2g + composer), run el71run --fb --evdev in the background through runh.sh (KaiOS is
@@ -14,19 +14,30 @@
 #   status         running or not, KaiOS state, memory
 #   pad-pair [SECS|forget]  pair a Bluetooth LE gamepad (Xbox Wireless Controller) with EL71 (file $P/PAD_PAIR,
 #                  bond $P/pad.bond; the pad then reconnects by itself: Xbox button)
-#   hook-on|off    install / remove the boot hook that starts the helper daemon el71d (for the KaiOS app icon):
-#                  /data/local/service/updater/updater-daemon is renamed to updater-daemon.el71n-orig and replaced by
-#                  a 3-line script that starts el71d and execs the original.  hook-off puts the original back.
-#   card get|roots|ls DIR|set ON MB PATH|create [force]|source [image|sd [ON]]|sd
+#   hook-off       remove the boot hook of old versions (helper daemon el71d in updater-daemon; the app now uses the
+#                  api-daemon service El71): puts updater-daemon.el71n-orig back.
+#   card get|moved|roots|ls DIR|set ON MB PATH|create [force]|source [image|sd [ON]]|sd
 #                  memory card 4:\ (runner --mmc, dev/mmc.c): settings in $P/mmc.conf (MMC_ON, MMC_MB, MMC_PATH, MMC_SRC;
 #                  MMC_SRC=sd: the Nokia's own microSD itself, raw (sd.sh: KaiOS unmounts it while EL71 runs); default off,
-#                  256 MB, $P/mmc.img).  Image = raw disk (MBR + FAT16) created by el71run --mmc-format at the first start
+#                  256 MB, $P/mmc.img).  Image = raw disk (MBR + FAT16; above 2048 MB FAT32 = SDHC, sparse) created by
+#                  el71run --mmc-format at the first start; 16..32768 MB (a file on the vfat microSD: < 4096 MB)
 #                  (or 'card create').  Only paths under /data/ or a mounted /mnt/media_rw/<id> (microSD of the Nokia),
 #                  ending in .img, characters A-Z a-z 0-9 . _ - + /.  A missing folder / unmounted microSD at start: EL71
 #                  starts without 4:\ (out/el71/card.txt), nothing is created elsewhere.  Used by the app (service El71).
-# Logs: out/el71/run.log, out/el71/wrapper.log, el71d.log.
+# Logs: out/el71/run.log, out/el71/wrapper.log.
 P=/data/local/el71n
 export EL71N_DIR=$P
+# settings: $P/el71.conf, one EL71_NAME=value per line (e.g. EL71_MENU_KEY=lsoft, EL71_PAD_LIGHT_S=60); '#' comments.
+# Only EL71_* names; a variable already set in the environment wins.
+if [ -f $P/el71.conf ]; then
+    while IFS= read -r l || [ -n "$l" ]; do
+        case "$l" in
+        EL71_*=*) n=${l%%=*}; v=${l#*=}
+            case "$n" in *[!A-Z0-9_]*) continue ;; esac
+            eval "[ -n \"\${$n+x}\" ]" || export "$n=$v" ;;
+        esac
+    done < $P/el71.conf
+fi
 # extra ELF/Java heap outside the firmware's 16 MB (runner dev/exthp.c; the image must carry patches/exthp.tsv rows):
 # one pool of at most 87 MB (two windows 47 + 40 MB); the Java heap is one block of it (<= 45 MB, window 1).
 # Split in $P/mem.conf (MEM_ELF, MEM_JAVA in MB; 'card mem set ELF JAVA', app «Доп. ОЗУ»), default 86 + 0 (Java keeps its own 3.5 MB heap);
@@ -91,10 +102,13 @@ fs_of() {   # file system type of the mount holding DIR
 }
 free_mb() { df -k "$1" 2>/dev/null | tail -1 | awk '{ print int($4 / 1024) }'; }
 fsize_mb() { if [ -f "$1" ]; then echo $(( $(stat -c %s "$1") / 1048576 )); else echo 0; fi; }
-max_mb() {  # DIR [FILE being replaced]: free space (+ old file) minus a margin (150 MB on /data, 16 MB elsewhere), <= 2048
+max_mb() {  # DIR [FILE being replaced]: free space (+ old file) minus a margin (150 MB on /data, 16 MB elsewhere), <= 32768
+            # (SDHC; on vfat < 4 GB per file: 4095)
     F=$(free_mb "$1"); F=${F:-0}; E=0; [ -n "${2:-}" ] && E=$(fsize_mb "$2")
     case "$1" in /data*) MG=150 ;; *) MG=16 ;; esac
-    M=$((F + E - MG)); [ $M -gt 2048 ] && M=2048; [ $M -lt 0 ] && M=0; echo $M
+    M=$((F + E - MG)); [ $M -gt 32768 ] && M=32768; [ $M -lt 0 ] && M=0
+    [ "$(fs_of "$1")" = vfat ] && [ $M -gt 4095 ] && M=4095
+    echo $M
 }
 card_info() {
     card_load
@@ -136,7 +150,7 @@ card_start_arg() {
         SD=$(sh $P/sd.sh dev)
         if [ -z "$SD" ]; then echo "card NOT inserted: no microSD in the Nokia (source sd)" > $OUT/card.txt; return; fi
         SMB=$(( $(cat /sys/block/${SD##*/}/size) / 2048 ))
-        if [ $SMB -gt 2048 ]; then echo "card NOT used: microSD $SMB MB > 2048 MB (EL71 limit)" > $OUT/card.txt; return; fi
+        if [ $SMB -gt 32768 ]; then echo "card NOT used: microSD $SMB MB > 32768 MB (EL71 limit: SDHC, no SDXC)" > $OUT/card.txt; return; fi
         echo "card $SD (microSD of the Nokia, $SMB MB, raw)" > $OUT/card.txt
         echo "--mmc $SD"
         return
@@ -175,9 +189,10 @@ start)
     # emulation (Teak through the block JIT) only for debugging, while the file $P/DSP_LLE exists (el71.sh card dsp
     # on|off, no app item)
     [ -f $P/DSP_LLE ] && EL71_ARGS="${EL71_ARGS:-} --dsp=lle"
-    # SIM, calls, SMS and USSD through the Nokia modem (runner src/gsm: virtual card, virtual cell, QMI bridge); on by
+    # SIM, calls, SMS and USSD through the Nokia modem (runner src/gsm: virtual card, host RR at the RR SAP + L3 network,
+    # QMI bridge; docs/GSM-HLE.md); on by
     # default (user 2026-12-09), off while the file $P/NO_GSM exists (el71.sh card gsm off, app item «Связь»)
-    [ -f $P/NO_GSM ] || EL71_ARGS="${EL71_ARGS:-} --sim on,imsi=modem,adn=modem,file=$P/sim.dat --modem on,calls,answer,sms,ussd,voice=$P/voice.sh --cell on"
+    [ -f $P/NO_GSM ] || EL71_ARGS="${EL71_ARGS:-} --sim on,imsi=modem,adn=modem,file=$P/sim.dat --modem on,calls,answer,sms,ussd,voice=$P/voice.sh"
     # with the real DSP: its thread pinned to core 3 and 40 ms of allowed lag (round 8: 0 gaps in a Java game)
     if [ -f $P/DSP_LLE ]; then export EL71_DSP_CPU=${EL71_DSP_CPU:-3} EL71_DSP_BACKLOG_MS=${EL71_DSP_BACKLOG_MS:-40}; fi
     # data cable (USART0: AT + OBEX) on tcp 127.0.0.1:2771 for tools/el71-obex.sh on the PC; EL71_CABLE=0 disables
@@ -187,6 +202,11 @@ start)
     [ -f $P/NO_CABLE ] && export EL71_CABLE_PLUG=off
     # Bluetooth (dev/btuart.c): EL71's BT stack on the Nokia controller (/dev/smd3+smd2); EL71_BT=off disables
     export EL71_BT=${EL71_BT:-smd}
+    # power (runner dev/pm.c): with the file $P/SUSPEND the runner owns the "el71n" wakelock taken above and keeps it
+    # only while EL71 is busy (screen lit, sound, call, BT link, cable, 180 s after the start, 10 s after a key /
+    # modem message / RTC alarm), so the Nokia may suspend while EL71 idles with the screen off.  Without the file the
+    # wakelock stays for the whole session (as before).
+    [ -f $P/SUSPEND ] && export EL71_SUSPEND=1
     # own BD address instead of the EL71's (EEPROM address of the original EL71): file $P/BT_ADDR
     # (xx:xx:xx:xx:xx:xx, written once 2026-12-07; survives reboots) or EL71_BT_ADDR
     [ -z "${EL71_BT_ADDR:-}" ] && [ -f $P/BT_ADDR ] && EL71_BT_ADDR=$(cat $P/BT_ADDR)
@@ -301,12 +321,14 @@ status)
     grep -E 'runh: (runner exit|restored)' $OUT/wrapper.log 2>/dev/null | tail -2
     echo "app service El71: $(grep -q '^El71=' /data/local/service/api-daemon/remote_services.toml 2>/dev/null &&
         [ -x /data/local/service/api-daemon/remote/El71/daemon ] && echo installed || echo 'NOT installed')" \
-         "(old el71d hook: $(grep -q el71n $UD/updater-daemon 2>/dev/null && echo on || echo off))"
+         "$(grep -q el71n $UD/updater-daemon 2>/dev/null && echo '(boot hook of an old version still on: el71.sh hook-off)')"
     ;;
 card)
     mkdir -p $OUT
     case "${2:-get}" in
     get) card_info ;;
+    moved)          # overlay files moved to the Nokia's microSD after EL71 (sd.sh moveshots): the last line of out/moved.txt
+        tail -1 $P/out/moved.txt 2>/dev/null || true ;;
     roots)
         echo "root $P el71"
         [ -d /data/media/0 ] && echo "root /data/media/0 phone"
@@ -329,7 +351,7 @@ card)
         ON=${3:-}; MB=${4:-}; PTH=${5:-}
         case "$ON" in 0|1) ;; *) echo "error: on must be 0 or 1"; exit 1 ;; esac
         case "$MB" in ''|*[!0-9]*) echo "error: size in MB"; exit 1 ;; esac
-        [ "$MB" -ge 16 ] && [ "$MB" -le 2048 ] || { echo "error: size 16..2048 MB"; exit 1; }
+        [ "$MB" -ge 16 ] && [ "$MB" -le 32768 ] || { echo "error: size 16..32768 MB"; exit 1; }
         case "$PTH" in *.img) ;; *) echo "error: name must end in .img"; exit 1 ;; esac
         AV=$(dir_state "${PTH%/*}")
         [ "$AV" = ok ] || { echo "error: folder ${PTH%/*} not available ($AV)"; exit 1; }
@@ -412,15 +434,6 @@ pad-pair)
     echo "${2:-60}" > $P/PAD_PAIR
     if running; then echo "el71: gamepad pairing for ${2:-60} s: put the pad in pairing mode now"
     else echo "el71: gamepad pairing at the next start ('el71.sh start')"; fi
-    ;;
-hook-on)
-    if grep -q el71n $UD/updater-daemon 2>/dev/null; then echo "el71: boot hook already on"; exit 0; fi
-    [ -f $UD/updater-daemon ] || { echo "el71: $UD/updater-daemon missing, no hook"; exit 1; }
-    mv $UD/updater-daemon $UD/updater-daemon.el71n-orig || exit 1
-    printf '#!/system/bin/sh\n# el71n boot hook (undo: sh /data/local/el71n/el71.sh hook-off)\n[ -x /data/local/el71n/el71d ] && /data/local/el71n/el71d\nexec %s/updater-daemon.el71n-orig "$@"\n' $UD \
-        > $UD/updater-daemon
-    chmod 755 $UD/updater-daemon
-    echo "el71: boot hook on ($UD/updater-daemon -> starts el71d, then the original updater-daemon)"
     ;;
 hook-off)
     if [ -f $UD/updater-daemon.el71n-orig ]; then

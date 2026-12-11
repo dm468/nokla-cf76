@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # sd.sh info|dev|release OUTDIR|giveback OUTDIR [WAIT_S] — the Nokia's own microSD as EL71's memory card 4:\ in raw
 # passthrough (el71.sh card source sd; runner --mmc /dev/block/mmcblkN, dev/mmc.c opens it O_EXCL|O_DIRECT).
+#   moveshots overlay shots/videos from /data/media/0/EL71 onto the mounted microSD (EL71/...), record in out/moved.txt
 #   info      one line: sd=0 | sd=1 dev=/dev/block/mmcblk1 mb=960 mounted=0|1 vols=public:179,65 fs=vfat
 #   dev       the whole-card block device of the SD slot (sysfs type SD), nothing when no card
 #   release   KaiOS must not have the card mounted while EL71 uses it: every vold volume of the card is unmounted
@@ -35,6 +36,39 @@ sd_mounted() {
     done
 }
 cmd=${1:-info}
+# overlay screenshots/videos (runner rsvc_ovl) go to internal storage /data/media/0/EL71 (the card may be EL71's raw
+# device meanwhile); when the Nokia's microSD is mounted in KaiOS it is /sdcard, so move them onto it (MP/EL71/...).
+# Each move that moved something appends "t=EPOCH n=N shots=S videos=V" to OUT/moved.txt (OUT = out/ next to this
+# script; last 20 lines kept): the KaiOS app EL71 reads it (el71.sh card moved) and shows a notification.
+case "$0" in */*) MOVED_LOG=${0%/*}/out/moved.txt ;; *) MOVED_LOG=./out/moved.txt ;; esac
+move_shots() {
+    [ -n "$DEV" ] || return 0
+    NS=0; NV=0
+    for v in $(sd_mounted $DEV); do
+        case "$v" in public:*) ;; *) continue ;; esac
+        MP=$(awk -v s="/dev/block/vold/$v" '$1 == s && $2 ~ "^/mnt/media_rw/" { print $2; exit }' /proc/mounts)
+        [ -n "$MP" ] && [ -d "$MP" ] || continue
+        for sub in Screenshots Videos; do
+            SRC=/data/media/0/EL71/$sub
+            [ -d $SRC ] || continue
+            for f in $SRC/EL71_*; do
+                [ -f "$f" ] || continue
+                mkdir -p "$MP/EL71/$sub" && cp "$f" "$MP/EL71/$sub/" && cmp -s "$f" "$MP/EL71/$sub/${f##*/}" &&
+                    rm -f "$f" && echo "sd: moved ${f##*/} -> $MP/EL71/$sub" &&
+                    if [ $sub = Videos ]; then NV=$((NV + 1)); else NS=$((NS + 1)); fi
+            done
+        done
+        sync
+        break
+    done
+    if [ $((NS + NV)) -gt 0 ]; then
+        mkdir -p "${MOVED_LOG%/*}"
+        { tail -19 "$MOVED_LOG" 2>/dev/null; echo "t=$(date +%s) n=$((NS + NV)) shots=$NS videos=$NV"; } > "$MOVED_LOG.new" &&
+            mv -f "$MOVED_LOG.new" "$MOVED_LOG"
+        echo "sd: $((NS + NV)) files moved to the microSD (EL71/Screenshots, EL71/Videos)"
+    fi
+}
+
 DEV=$(sd_dev)
 case "$cmd" in
 dev) [ -n "$DEV" ] && echo $DEV ;;
@@ -71,6 +105,11 @@ release)
 giveback)
     OUT=${2:?outdir}; W=${3:-60}
     [ -f $OUT/sd.held ] || exit 0
+    # 4:\ in Linux file mode (runner dev/mmc_fs.c, EL71_MMC_FS=1): the runner's helper "el71-sdfs" holds the card's
+    # vfat in its own mount namespace; it syncs and unmounts when the runner is gone.  Wait for it (<= 30 s) first.
+    i=0
+    while [ $i -lt 30 ] && grep -qx el71-sdfs /proc/[0-9]*/comm 2>/dev/null; do sleep 1; i=$((i + 1)); done
+    grep -qx el71-sdfs /proc/[0-9]*/comm 2>/dev/null && echo "sd: helper el71-sdfs still running after 30 s"
     if [ -z "$DEV" ]; then echo "sd: card gone, nothing to mount"; rm -f $OUT/sd.held; exit 0; fi
     for v in $(cat $OUT/sd.held); do
         [ "$v" = - ] && continue
@@ -86,6 +125,8 @@ giveback)
         if sd_mounted $DEV | grep -qx "$v"; then echo "sd: $v mounted again (vold mount)"; else echo "sd: $v NOT mounted: $R"; fi
     done
     rm -f $OUT/sd.held
+    move_shots
     ;;
-*) sed -n '2,14p' $0; exit 1 ;;
+moveshots) move_shots ;;
+*) sed -n '2,15p' $0; exit 1 ;;
 esac

@@ -21,7 +21,7 @@ CORE_OBJ := $(filter-out build/main.c.o,$(OBJ))
 TSRC     := $(wildcard tests/*.c tests/*.S)
 TOBJ     := $(patsubst tests/%,build/tests/%.o,$(TSRC))
 
-all: el71run evinj el71d
+all: el71run evinj
 
 include third_party/opencore-amrnb/amrnb.mk
 include third_party/bearssl/bearssl.mk
@@ -63,7 +63,7 @@ run: el71run
 	$(LIMIT) timeout $(TIMEOUT) $(QEMU) ./el71run --image $(IMAGE) --headless $(ARGS)
 
 clean:
-	rm -rf build el71run el71test evinj el71d
+	rm -rf build el71run el71test evinj
 
 .PHONY: all test run clean
 -include $(OBJ:.o=.d) $(TOBJ:.o=.d)
@@ -71,10 +71,6 @@ clean:
 # M2-T5 phone test injector (uinput device "el71n-inject"), pushed by tools/run-phone.sh
 evinj: ../tools/phone/evinj.c
 	$(CC) -O2 -Wall -static $(ARCH) -o $@ $<
-
-# M2-L launcher helper daemon (127.0.0.1:5471, KaiOS app "EL71" -> el71.sh start), pushed by tools/el71-phone.sh
-el71d: ../tools/phone/el71d.c
-	$(CC) -O2 -Wall -Wextra -static $(ARCH) -o $@ $<
 
 # host MIDI synthesizer: TinySoundFont (third-party single header, float code; its own warnings are not ours)
 build/dev/midi_synth.c.o: CFLAGS += -O3 -w

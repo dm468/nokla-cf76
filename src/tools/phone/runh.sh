@@ -118,10 +118,14 @@ restore() {
         svc_wait running || echo "runh: services not running yet"
         # el71.sh takes the "el71n" wakelock for the session (no expiry when the session has no time limit)
         echo el71n > /sys/power/wake_unlock 2>/dev/null
+        echo el71n_evt > /sys/power/wake_unlock 2>/dev/null   # timed event lock of the runner's power manager
     fi
     # raw microSD (EL71_SDCARD=1): the runner is gone (its O_EXCL fd closed), KaiOS gets the card back: b2g's
     # AutoMounter mounts it when b2g starts, sd.sh mounts it through vold otherwise (detached: restore not delayed)
     [ -f $OUT/sd.held ] && { setsid nohup sh $D/sd.sh giveback $OUT >> $OUT/sd.log 2>&1 </dev/null & echo "runh: microSD giveback started"; }
+    # overlay shots/videos -> the Nokia's microSD (KaiOS's /sdcard) when it is mounted (image-card sessions; the giveback
+    # above does it itself after the remount)
+    [ -f $OUT/sd.held ] || [ ! -f $D/sd.sh ] || sh $D/sd.sh moveshots >> $OUT/sd.log 2>&1
     # wd.sh sits in "sleep": sh defers SIGTERM until the sleep ends and would then still run its pkill of ANY el71run
     # (killed later test runs at random): kill its sleep child first, then the script itself
     rm -f $OUT/runner.pid

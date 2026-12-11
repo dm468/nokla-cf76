@@ -56,6 +56,34 @@ int modem_bars(int dbm)
     return dbm >= -73 ? 5 : dbm >= -83 ? 4 : dbm >= -93 ? 3 : dbm >= -103 ? 2 : dbm >= -109 ? 1 : 0;
 }
 
+/* NAS GET_SIG_INFO (0x4F) response (2026-12-11, for EL71_GSM=hle bars): on LTE, GET_SIGNAL_STRENGTH (0x20) often
+ * answers -125 dBm ("no measurement"); the per-RAT TLVs carry the real level: 0x12 GSM {i8 rssi}, 0x13 WCDMA
+ * {i8 rssi, i16 ecio}, 0x14 LTE {i8 rssi, i8 rsrq, i16 rsrp, i16 snr}.  LTE: bars from RSRP (-85/-95/-105/-115),
+ * rssi_dbm = LTE RSSI; else WCDMA/GSM RSSI with modem_bars().  Returns 1 if a level was taken. */
+int qmi_parse_sig_info(const uint8_t *p, size_t n, modem_status_t *s)
+{
+    unsigned l;
+    const uint8_t *v = qmi_tlv(p, n, 0x14, &l);
+    if (v && l >= 4) {
+        int rssi = (int8_t)v[0], rsrp = (int16_t)(v[2] | v[3] << 8);
+        if (rsrp < -30 && rsrp > -150) {
+            s->rssi_dbm = rssi < 0 ? rssi : rsrp;
+            s->bars = rsrp >= -85 ? 5 : rsrp >= -95 ? 4 : rsrp >= -105 ? 3 : rsrp >= -115 ? 2 : 1;
+            return 1;
+        }
+    }
+    static const uint8_t t[2] = { 0x13, 0x12 };
+    for (int i = 0; i < 2; i++) {
+        v = qmi_tlv(p, n, t[i], &l);
+        if (v && l >= 1 && (int8_t)v[0] < 0 && (int8_t)v[0] > -120) {
+            s->rssi_dbm = (int8_t)v[0];
+            s->bars = modem_bars(s->rssi_dbm);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* NAS GET_SERVING_SYSTEM (0x24) response */
 void qmi_parse_serving_system(const uint8_t *p, size_t n, modem_status_t *s)
 {
@@ -164,6 +192,10 @@ int qmi_parse_calls(const uint8_t *p, size_t n, uint8_t info_tlv, uint8_t num_tl
             i += 3 + len;
         }
     }
+    if ((v = qmi_tlv(p, n, (uint8_t)(num_tlv + 2), &l)) && l >= 1 && l >= 1u + 2u * v[0])
+        for (unsigned k = 0; k < v[0]; k++)
+            for (int j = 0; j < cnt; j++)
+                if (c[j].id == v[1 + 2 * k] && v[2 + 2 * k] <= 1) c[j].alerting = (uint8_t)(v[2 + 2 * k] + 1);
     return cnt;
 }
 
@@ -393,6 +425,9 @@ static void on_response(uint16_t txn, uint16_t svc, uint16_t msg, const uint8_t 
         unsigned l;
         const uint8_t *v = qmi_tlv(p, n, 0x01, &l);
         if (v && l >= 2) { s->rssi_dbm = (int8_t)v[0]; s->bars = modem_bars(s->rssi_dbm); }
+        if (s->rssi_dbm == 0 || s->rssi_dbm <= -120) poll_send(SVC_NAS, 0x4F, NULL, 0);   /* no measurement: per RAT */
+    } else if (svc == SVC_NAS && msg == 0x4F) {
+        qmi_parse_sig_info(p, n, s);
     } else if (svc == SVC_NAS && msg == 0x44) {
         qmi_parse_plmn_name(p, n, s);
     } else if (svc == SVC_WMS && msg == 0x22) {
@@ -653,6 +688,20 @@ static void on_indication(int svc, uint16_t msg, const uint8_t *p, size_t n)
             LOGI("modem", "call %u ended: QMI end reason 0x%04x %s -> CC cause %u", id, r, nm, cc);
             for (int j = 0; j < k; j++) if (c[j].id == id) c[j].end_reason = (uint16_t)r;
         }
+        for (int j = 0; j < k; j++)
+            if (c[j].state == MC_ALERTING || c[j].state == MC_ORIGINATING) {
+                /* diagnostics for MO calls: which TLVs the modem gives (ids only, no numbers) */
+                char ids[96] = "";
+                size_t o = 0, i = 0;
+                while (i + 3 <= n && o + 4 < sizeof ids) {
+                    unsigned tl = p[i + 1] | p[i + 2] << 8;
+                    o += (size_t)snprintf(ids + o, sizeof ids - o, " %02x", p[i]);
+                    i += 3 + tl;
+                }
+                LOGI("modem", "call %u state %u: TLVs%s, alerting type %s", c[j].id, c[j].state, ids,
+                     c[j].alerting == 2 ? "remote (in band)" : c[j].alerting == 1 ? "local" : "not given");
+                break;
+            }
         calls_changed(c, k);
     } else if (svc == SVC_WMS && msg == 0x01) {
         modem_event_t e = { .kind = ME_SMS };
@@ -698,6 +747,7 @@ static void register_indications(void)
     poll_send(SVC_VOICE, 0x2F, NULL, 0);              /* GET_ALL_CALL_INFO: calls already up */
 }
 
+void pm_activity(const char *why);
 static void *modem_thread(void *arg)
 {
     time_t next = 0;
@@ -716,6 +766,9 @@ static void *modem_thread(void *arg)
         socklen_t fl = sizeof from;
         int r = (int)recvfrom(M.fd, b, sizeof b, 0, (struct sockaddr *)&from, &fl);
         if (r < 7) continue;
+        /* power (dev/pm.c): an unsolicited indication (incoming call, SMS, USSD, network) may have woken the system:
+         * stay up until EL71 has handled it; responses to the 5 s status polls do not count */
+        if (b[0] == 4) pm_activity("modem");
         uint16_t txn = b[1] | b[2] << 8, msg = b[3] | b[4] << 8;
         unsigned len = b[5] | b[6] << 8;
         if (len > (unsigned)r - 7) len = (unsigned)r - 7;

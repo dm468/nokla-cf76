@@ -310,3 +310,73 @@ TEST(gsm_call_volume_map)
     CHECK_EQ(voice_volume_for_level(17, true), 84);      /* loudspeaker never above 0 dB digital */
     CHECK_EQ(voice_volume_for_level(9, true), 78);
 }
+
+/* type of number through the cell (src/gsm/vnet.inc, gsmnet.c): '+' <-> BCD TON 0x91, else 0x81 unchanged, any
+ * country, up to 20 digits (GSM 04.08 called/calling party BCD number), no prefix rewriting */
+unsigned vn_bcd_number_encode(const char *num, unsigned len, uint8_t *out, unsigned max);
+unsigned vn_bcd_number_decode(const uint8_t *v, unsigned l, char *out, unsigned max);
+unsigned gsmnet_number_for_cell(const char *in, char *out);
+TEST(gsm_number_ton_round_trip)
+{
+    static const struct { const char *txt; unsigned len; uint8_t ie[12]; } v[] = {
+        { "+12125550123", 7, { 0x91, 0x21, 0x21, 0x55, 0x05, 0x21, 0xF3 } },              /* US, 11 digits */
+        { "+447911123456", 7, { 0x91, 0x44, 0x97, 0x11, 0x21, 0x43, 0x65 } },             /* UK mobile */
+        { "+8613800138000", 8, { 0x91, 0x68, 0x31, 0x08, 0x10, 0x83, 0x00, 0xF0 } },      /* China, 13 digits */
+        { "+380441234567", 7, { 0x91, 0x83, 0x40, 0x14, 0x32, 0x54, 0x76 } },             /* Ukraine */
+        { "+12345678901234567890", 11, { 0x91, 0x21, 0x43, 0x65, 0x87, 0x09, 0x21, 0x43, 0x65, 0x87, 0x09 } },  /* 20 */
+        { "0441234567", 6, { 0x81, 0x40, 0x14, 0x32, 0x54, 0x76 } },                       /* national: as is */
+        { "00447911123456", 8, { 0x81, 0x00, 0x44, 0x97, 0x11, 0x21, 0x43, 0x65 } },       /* 00 prefix: as is */
+        { "112", 3, { 0x81, 0x11, 0xF2 } },
+        { "*100#", 4, { 0x81, 0x1A, 0x00, 0xFB } },
+        { "5", 2, { 0x81, 0xF5 } },
+    };
+    for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++) {
+        uint8_t ie[16];
+        char back[24];
+        unsigned tl = (unsigned)strlen(v[i].txt);
+        CHECK_EQ(vn_bcd_number_encode(v[i].txt, tl, ie, sizeof ie), v[i].len);
+        CHECK(!memcmp(ie, v[i].ie, v[i].len));
+        CHECK_EQ(vn_bcd_number_decode(ie, v[i].len, back, sizeof back), tl);
+        CHECK(!memcmp(back, v[i].txt, tl));
+        CHECK_EQ(gsmnet_number_for_cell(v[i].txt, back), tl);       /* modem number -> VnBox: '+' kept */
+        CHECK(!memcmp(back, v[i].txt, tl));
+    }
+    uint8_t ie[16];
+    char t[24];
+    /* 21 digits: cut at the GSM maximum of 20 */
+    CHECK_EQ(vn_bcd_number_encode("+123456789012345678901", 22, ie, sizeof ie), 11);
+    CHECK_EQ(gsmnet_number_for_cell("+123456789012345678901", t), 21);
+    CHECK_EQ(gsmnet_number_for_cell("", t), 0);
+    CHECK_EQ(gsmnet_number_for_cell("+", t), 0);
+    /* calling party with octet 3a (ext bit 0): international, presentation allowed */
+    static const uint8_t c3a[] = { 0x11, 0x80, 0x44, 0x97, 0x11, 0x21, 0x43, 0x65 };
+    CHECK_EQ(vn_bcd_number_decode(c3a, sizeof c3a, t, sizeof t), 13);
+    CHECK(!memcmp(t, "+447911123456", 13));
+    /* national type (0xA1) and unknown (0x81): no '+' */
+    static const uint8_t nat[] = { 0xA1, 0x10, 0x32 };
+    CHECK_EQ(vn_bcd_number_decode(nat, sizeof nat, t, sizeof t), 4);
+    CHECK(!memcmp(t, "0123", 4));
+    static const uint8_t bare[] = { 0x91 };
+    CHECK_EQ(vn_bcd_number_decode(bare, sizeof bare, t, sizeof t), 0);
+    /* small output buffer never overrun */
+    CHECK_EQ(vn_bcd_number_decode(v[2].ie, v[2].len, t, 5), 5);
+    CHECK(!memcmp(t, "+8613", 5));
+    CHECK_EQ(vn_bcd_number_encode("+8613800138000", 14, ie, 4), 4);
+}
+
+/* VOICE ALL_CALL_STATUS_IND: alerting type TLV 0x12 {n, {id, 0 local / 1 remote}} */
+TEST(gsm_qmi_alerting_type)
+{
+    static const uint8_t ind[] = {
+        0x01, 0x08, 0x00, 0x01, 0x01, 0x05, 0x00, 0x01, 0x02, 0x00, 0x00,   /* call 1 ALERTING voice MO (GSM) */
+        0x10, 0x07, 0x00, 0x01, 0x01, 0x00, 0x03, '1', '1', '2',
+        0x12, 0x03, 0x00, 0x01, 0x01, 0x01,                                    /* call 1: remote */
+    };
+    modem_call_t c[4];
+    CHECK_EQ(qmi_parse_calls(ind, sizeof ind, 0x01, 0x10, c, 4), 1);
+    CHECK_EQ(c[0].state, 5);
+    CHECK_EQ(c[0].alerting, 2);
+    CHECK(!strcmp(c[0].number, "112"));
+    CHECK_EQ(qmi_parse_calls(ind, sizeof ind - 6, 0x01, 0x10, c, 4), 1);
+    CHECK_EQ(c[0].alerting, 0);
+}

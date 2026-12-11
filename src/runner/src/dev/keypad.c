@@ -19,7 +19,10 @@
 #define KP_PORTS  3
 #define KP_OUTS   (4 * KP_PORTS)
 #define KP_INS    8
-#define KP_POLL_NS 10000000ull
+#define KP_POLL_NS      10000000ull    /* 10 ms drain (GSM on, or EL71_PWR_LEAN=0: as before) */
+#define KP_POLL_LEAN_NS 250000000ull   /* power: safety drain only; input.c's push() posts the poll at once */
+bool pm_lean_ticks(void);
+
 
 static struct {
     pmod_src_t src[4];
@@ -62,13 +65,26 @@ static void kp_key(int code, int down)
     LOGD("keypad", "key %03x %s: PORT %08x %08x %08x", code, down ? "down" : "up", kp.port[0], kp.port[1], kp.port[2]);
 }
 
-static void kp_poll(void *opaque) { (void)opaque; input_poll(); }
+static uint64_t kp_period;
+static void kp_rate(void)
+{
+    uint64_t p = pm_lean_ticks() ? KP_POLL_LEAN_NS : KP_POLL_NS;
+    if (p != kp_period) { kp_period = p; htimer_periodic(kp.poll, p); }
+}
+
+static void kp_poll(void *opaque) { (void)opaque; input_poll(); kp_rate(); }
+
+/* strong override of input.c's weak hook: any thread queued a key/switch event -> drain it on thread F now */
+void input_wake(void)
+{
+    if (kp.poll && htimer_active(kp.poll) && kp_period == KP_POLL_LEAN_NS) htimer_post(kp.poll);
+}
 
 /* Start draining the input queue every 10 ms.  Called by frontends that produce keys (ipc_init for --ipc/--scn,
  * later the evdev backend), so runs without input do not get an extra 100 wakeups/s. */
 void keypad_poll_start(void)
 {
-    if (kp.poll && !htimer_active(kp.poll)) htimer_periodic(kp.poll, KP_POLL_NS);
+    if (kp.poll && !htimer_active(kp.poll)) kp_rate();
 }
 
 static uint32_t kp_read(void *opaque, uint32_t off, unsigned size)

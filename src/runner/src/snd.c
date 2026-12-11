@@ -324,6 +324,10 @@ static void wav_header(void)
 }
 static void wav_atexit(void) { if (wav_f) wav_header(); }
 
+/* power (pm.c): the sound thread is playing (not parked in its idle futex wait) */
+static volatile int snd_started;
+int snd_busy(void) { return snd_started && !__atomic_load_n(&sleeping, __ATOMIC_SEQ_CST); }
+
 static void *snd_thread(void *arg)
 {
     static int16_t buf[PERIOD * 2];
@@ -447,6 +451,7 @@ void snd_start(void)
     } else sink = SINK_NULL;
     __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
     if (ipc_spawn("snd", snd_thread, NULL)) LOGW("snd", "cannot start the sound thread");
+    else snd_started = 1;
     LOGI("snd", "sink %s%s%s", sink == SINK_ALSA ? "alsa " : sink == SINK_FILE ? "file " : sink == SINK_WAV ? "wav " : "null",
          sink_path ? sink_path : "", "");
 }

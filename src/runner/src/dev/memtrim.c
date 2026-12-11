@@ -36,10 +36,10 @@ static bool page_zero(const uint64_t *p)
     return true;
 }
 
-bool vdsp_in_call(void) __attribute__((weak));
+bool gsmnet_in_call(void) __attribute__((weak));
 static void trim(void *o)
 {
-    if (vdsp_in_call && vdsp_in_call()) return;   /* a 50 ms pass on thread F breaks the GSM L1 on a TCH (phone) */
+    if (gsmnet_in_call && gsmnet_in_call()) return;   /* no 50 ms stall of thread F during a call */
     (void)o;
     uint64_t t0 = host_now_ns();
     unsigned resident = 0, punched = 0;

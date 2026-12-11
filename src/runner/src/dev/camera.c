@@ -27,6 +27,18 @@
  *   for it.  Scaling: crop to the target aspect, area average down / bilinear up (was nearest / upscale of the
  *   480x384 crop of a 640x480 frame).  Camera YUV is full range: the still as is (JPEG = JFIF), viewfinder and video
  *   frames compressed to studio range.
+ * Photo = the Nokia's JPEG (2026-12-11, EL71_CAM_FULL, default 1; el71.conf EL71_CAM_FULL=0 = the firmware's own
+ *   encode as before): camgrab -J Q adds a JPEG stream of the still size (2592x1944), requested once the YUV still
+ *   is out (the EL71's still is never delayed); the Nokia camera HAL encodes it (~0.6-1 s after the YUV still, no
+ *   CPU cost for the runner) and rotates it like -r (EL71_CAM_ROT 90 -> 1944x2592).  The runner keeps it (full_store)
+ *   for the CamAE encode start FUN_a0679944 (hle.tsv slot 320, hle_camae_snap_encode below): at the largest photo
+ *   size (1280x1024, "Premium") in file mode the firmware's own file API writes the Nokia JPEG to the path CamAE made
+ *   from the camera settings (Save to: My stuff 0:\Pictures or the card 4:\..., name img<Counter>), then CamAE's
+ *   normal "encode finished" path runs.  So: one file per shot, the firmware's folder/name/numbering, both drives.
+ *   Smaller sizes, Java's snapshot-to-buffer, no JPEG within FULL_WAIT_NS, an old camgrab (no -J: header mode is
+ *   retried without it) or a failed write (FFS full) -> the firmware encodes its 1280x1024 YUV frame itself.
+ *   Quality EL71_CAM_FULL_Q (default 95).  While that JPEG is due (<= 6 s after the shot) camgrab is not stopped.
+ *   EL71_CAM_FULL_FILE=path: that JPEG file for every shot (tests without camgrab, e.g. qemu on the PC).
  * Video (020 bits 5-7 = 4, 0x996, QCIF 176x144): planar I420 into 02C/030/034.  On stop (0x990) the CIF finishes
  *   one more frame (HISR sees mode 0 -> "last frame" descriptor -> CamAE closes the stream) and 028 reads busy
  *   until its end is acknowledged (the stop routine A0603A54 polls it).  The AMR sound track: dsp_audio.c. */
@@ -42,6 +54,9 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/prctl.h>
+#include <fcntl.h>
+#include <time.h>
+#include <stdatomic.h>
 #include "dev.h"
 #include "decode.h"
 #include "log.h"
@@ -52,6 +67,7 @@
 #include "sysregs.h"
 #include "ipc.h"
 #include "flashled.h"
+#include "hle.h"
 
 #define OV_ADDR 0x30
 #define CIF_IRQ 138
@@ -76,6 +92,7 @@ static struct {
     int fps, last_w, last_h;
     uint64_t still_seq0, still_req_ns;   /* still: src.still_seq when requested, request time */
     uint64_t busy_until;                 /* video stop: 028 busy until the last frame's end is acknowledged */
+    uint64_t shot_still;                 /* src.still_seq of the Nokia still in the last CIF still frame, 0 = none */
 } cif;
 
 /* frame source */
@@ -95,6 +112,15 @@ static struct {
     int sw, sh;
     uint64_t still_seq;        /* stills received */
     bool legacy;               /* camgrab without -H (an old binary): raw preview frames only */
+    /* the Nokia's JPEG of each still (camgrab -J): the firmware saves it instead of its own encode (cam_jpeg_enc) */
+    int full_q;                /* JPEG quality, 0 = off (EL71_CAM_FULL=0: the firmware encodes) */
+    bool full_off;             /* camgrab rejected -J (old binary) */
+    atomic_ullong full_due_ns; /* still requested at (host ns), 0 = no JPEG due */
+    uint8_t *jpg;              /* last JPEG (under mu) */
+    size_t jpg_len, jpg_cap;
+    int jw, jh;                /* its size as camgrab reports it (before the HAL's rotation) */
+    uint64_t jpg_still;        /* still_seq of the YUV still it belongs to (camgrab sends it right after that still) */
+    uint64_t nfull;
 } src = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
 /* ---------------------------------------------------------------- OV965x */
@@ -165,10 +191,11 @@ static int recv_fd(int s)
 static void launcher_main(int s)
 {
     pid_t child = -1;
-    char sz[32], rot[16], ssz[32];
+    char sz[32], rot[16], ssz[32], jq[8];
     snprintf(sz, sizeof sz, "%dx%d", SRC_W, SRC_H);
     snprintf(rot, sizeof rot, "%d", src.rot);
     snprintf(ssz, sizeof ssz, "%dx%d", src.still_w, src.still_h);
+    snprintf(jq, sizeof jq, "%d", src.full_q);
     signal(SIGPIPE, SIG_IGN);
     for (;;) {
         char c;
@@ -177,14 +204,15 @@ static void launcher_main(int s)
             if (child > 0) kill(child, SIGUSR1);
             continue;
         }
-        if (child > 0 && (r <= 0 || c == '0' || c == '1' || c == '2')) {
+        if (child > 0 && (r <= 0 || c == '0' || c == '1' || c == '2' || c == '3')) {
             kill(child, SIGTERM);
             for (int i = 0; i < 40 && waitpid(child, NULL, WNOHANG) != child; i++) usleep(50000);
             kill(child, SIGKILL); waitpid(child, NULL, 0);
             child = -1;
         }
         if (r <= 0) _exit(0);
-        if (c != '1' && c != '2') continue;      /* '1' = header mode (+ stills), '2' = legacy raw frames */
+        /* '1' = header mode (+ stills, + full-size JPEG if src.full_q), '3' = the same without -J, '2' = legacy raw */
+        if (c != '1' && c != '2' && c != '3') continue;
         int p[2];
         if (pipe(p)) { send_fd(s, -1); continue; }
         child = fork();
@@ -192,6 +220,8 @@ static void launcher_main(int s)
             dup2(p[1], 1);
             for (int fd = 3; fd < 1024; fd++) close(fd);
             if (c == '2') execl(src.grab, src.grab, "-s", sz, "-r", rot, "-k", "3", (char *)NULL);
+            else if (src.still_w && c == '1' && src.full_q)
+                execl(src.grab, src.grab, "-s", sz, "-r", rot, "-k", "3", "-H", "-S", ssz, "-J", jq, (char *)NULL);
             else if (src.still_w) execl(src.grab, src.grab, "-s", sz, "-r", rot, "-k", "3", "-H", "-S", ssz, (char *)NULL);
             else execl(src.grab, src.grab, "-s", sz, "-r", rot, "-k", "3", "-H", (char *)NULL);
             _exit(127);
@@ -225,15 +255,45 @@ static int launcher_start(void)
 
 static int grab_spawn(int *rfd)
 {
-    if (lsock < 0 || write(lsock, src.legacy ? "2" : "1", 1) != 1) return -1;
+    if (lsock < 0 || write(lsock, src.legacy ? "2" : src.full_off ? "3" : "1", 1) != 1) return -1;
     int fd = recv_fd(lsock);
     if (fd < 0) return -1;
     *rfd = fd;
-    LOGI("cam", "camgrab started: %s -s %dx%d -r %d%s", src.grab, SRC_W, SRC_H, src.rot,
-         src.legacy ? " (legacy: no stills)" : src.still_w ? ", stills on request" : "");
+    LOGI("cam", "camgrab started: %s -s %dx%d -r %d%s%s", src.grab, SRC_W, SRC_H, src.rot,
+         src.legacy ? " (legacy: no stills)" : src.still_w ? ", stills on request" : "",
+         !src.legacy && src.still_w && src.full_q && !src.full_off ? " + full-size JPEG" : "");
     return 0;
 }
 static void grab_kill(void) { if (lsock >= 0) (void)!write(lsock, "0", 1); }
+
+/* ---------------------------------------------------------------- the Nokia JPEG (camgrab -J) */
+#define FULL_WAIT_NS 6000000000ull
+static bool full_pending(void)
+{
+    uint64_t t = atomic_load(&src.full_due_ns);
+    return t && host_now_ns() - t < FULL_WAIT_NS;
+}
+/* a kind-2 frame: keep it for the firmware's encode call (cam_jpeg_enc below); it belongs to the last YUV still */
+static void full_store(const uint8_t *j, size_t n, int w, int h)
+{
+    uint64_t req = atomic_load(&src.full_due_ns);
+    pthread_mutex_lock(&src.mu);
+    if (src.jpg_cap < n) {
+        free(src.jpg);
+        src.jpg = malloc(n);
+        src.jpg_cap = src.jpg ? n : 0;
+    }
+    if (src.jpg) {
+        memcpy(src.jpg, j, n);
+        src.jpg_len = n;
+        src.jw = w, src.jh = h;
+        src.jpg_still = src.still_seq;
+        src.nfull++;
+    }
+    pthread_mutex_unlock(&src.mu);
+    LOGI("cam", "Nokia JPEG %dx%d %zu KB for still %llu (%llu ms after the shot)", w, h, n >> 10,
+         (unsigned long long)src.still_seq, req ? (unsigned long long)((host_now_ns() - req) / 1000000) : 0ull);
+}
 static void grab_still(void) { if (lsock >= 0 && !src.legacy && src.still_w) (void)!write(lsock, "S", 1); }
 
 static bool read_full(int fd, void *b, size_t n)
@@ -258,7 +318,7 @@ static void *src_thread(void *arg)
         pthread_mutex_unlock(&src.mu);
         int fd = -1;
         if (grab_spawn(&fd)) { LOGW("cam", "camgrab spawn failed: %s", strerror(errno)); sleep(5); continue; }
-        uint64_t n0 = src.nframes, s0 = src.still_seq;
+        uint64_t n0 = src.nframes, s0 = src.still_seq, f0 = src.nfull;
         bool w = true;
         for (;;) {
             uint32_t hd[4] = { 0x31464743u, (uint32_t)src.fw, (uint32_t)src.fh, 0 };
@@ -270,6 +330,17 @@ static void *src_thread(void *arg)
                 break;
             }
             size_t n = (size_t)hd[1] * hd[2] * 3 / 2;
+            if (hd[3] == 2) {                       /* full-size JPEG of the still (-J): u32 length + JPEG */
+                uint32_t jl = 0;
+                if (!read_full(fd, &jl, 4) || jl < 4 || jl > (32u << 20)) break;
+                uint8_t *jb = malloc(jl);
+                if (!jb) break;
+                if (!read_full(fd, jb, jl)) { free(jb); break; }
+                full_store(jb, jl, (int)hd[1], (int)hd[2]);
+                free(jb);
+                atomic_store(&src.full_due_ns, 0);
+                continue;
+            }
             if (hd[3] == 1) {                       /* still */
                 if (hd[1] < 16 || hd[2] < 16 || hd[1] > 4096 || hd[2] > 4096) break;
                 if (stmp_cap < n) { free(stmp); stmp = malloc(n); stmp_cap = stmp ? n : 0; }
@@ -295,15 +366,19 @@ static void *src_thread(void *arg)
             pthread_mutex_unlock(&src.mu);
             if (!w) break;
         }
-        if (w && src.nframes == n0 && src.still_seq == s0 && !src.legacy) {
+        if (w && src.nframes == n0 && src.still_seq == s0 && !src.legacy && src.full_q && src.still_w && !src.full_off) {
+            /* nothing at all: an old camgrab rejects -J (usage, exit 2) -> retry without */
+            LOGW("cam", "camgrab gave no frames with -J: retrying without the full-size JPEG");
+            src.full_off = true;
+        } else if (w && src.nframes == n0 && src.still_seq == s0 && !src.legacy) {
             /* nothing at all: an old camgrab rejects -H/-S (usage, exit 2) -> retry without */
             LOGW("cam", "camgrab gave no frames in header mode: retrying in legacy mode (no stills)");
             src.legacy = true;
         } else LOGI("cam", "camgrab stream ended");
         close(fd);
         grab_kill();
-        LOGI("cam", "camgrab stopped (%llu frames, %llu stills)", (unsigned long long)(src.nframes - n0),
-             (unsigned long long)(src.still_seq - s0));
+        LOGI("cam", "camgrab stopped (%llu frames, %llu stills, %llu full-size JPEG)", (unsigned long long)(src.nframes - n0),
+             (unsigned long long)(src.still_seq - s0), (unsigned long long)(src.nfull - f0));
         sleep(1);
     }
     return NULL;
@@ -437,6 +512,7 @@ static void write_frame(void)
              w, h, (const char *[]){ "i420", "yuyv", "uyvy", "yvyu", "vyuy", "cif420" }[ofs], ofmt, still ? ", still" : "",
              ya, ua, va, len);
     cif.last_w = w; cif.last_h = h;
+    if (still) cif.shot_still = 0;
     /* source I420 frame at w x h */
     static uint8_t *f; static size_t fs;
     size_t need = (size_t)w * h * 3 / 2;
@@ -447,6 +523,7 @@ static void write_frame(void)
         const uint8_t *s = src.frame;
         if (still && src.still_seq > cif.still_seq0) {    /* the full-resolution still taken for this shot */
             sw = src.sw, sh = src.sh, s = src.still;
+            cif.shot_still = src.still_seq;
             LOGI("cam", "still from the Nokia %dx%d frame", sw, sh);
         } else if (still) LOGW("cam", "no Nokia still in time: still from the %dx%d preview frame", sw, sh);
         scale_plane(s, sw, sh, f, w, h);
@@ -535,7 +612,7 @@ static void tick_cb(void *o)
 {
     uint64_t now = host_now_ns();
     if (!cif.running) {
-        if (src.want && now - cif.last_req_ns > 3000000000ull) set_want(false);
+        if (src.want && now - cif.last_req_ns > 3000000000ull && !full_pending()) set_want(false);
         if (!src.want) htimer_stop(cif.tick);
         return;
     }
@@ -623,6 +700,7 @@ static void cif_write(void *o, uint32_t off, uint32_t val, unsigned size)
         /* single-frame mode (photo: 0x544 -> 0x542): ask camgrab for a full-resolution Nokia frame */
         cif.still_seq0 = src.still_seq;
         cif.still_req_ns = host_now_ns();
+        if (lsock >= 0 && !src.legacy && src.still_w && src.full_q && !src.full_off) atomic_store(&src.full_due_ns, cif.still_req_ns);
         grab_still();
         if (!src.legacy && src.still_w) flashled_hold_for_still(1);   /* flash photo: Nokia LED on for the still */
     }
@@ -631,11 +709,236 @@ static void cif_write(void *o, uint32_t off, uint32_t val, unsigned size)
 }
 static const mmio_ops_t cif_ops = { cif_read, cif_write };
 
+/* ---------------------------------------------------------------- photo JPEG: the Nokia's instead of the firmware's
+ * Firmware path of a photo (2026-12-11): CIF still -> ADDCAMERA process 0x3402 (msg 0x18A7, FUN_a04b9674) -> CamAE's
+ * callback FUN_a06797b8 (CamAE_DataDeliveryCallback4Snapshot) stores the YUV frame in the CamAE state A8E37548
+ * (+0x194 buffer, +0x198 length) -> E_CAM_RESP_TAKESNAPSHOT (FUN_a05c8e74) -> FUN_a0679fc0 -> FUN_a0679944 =
+ * the encode start: an OBS object (FUN_a0cdc19c), input = the YUV frame (Obs_SetInput_Memory), output size from
+ * A085486C[+0x13A id] +0x3C/+0x3E (id 0 = 1280x1024 .. 3 = 160x120, 4 = 240x320 wallpaper), output FILE = the WSHDR
+ * path at +0x16C (FUN_a0cd97ac; the app has made it from the camera settings: 0:\ or 4:\ folder, imgNNN.jpg), then
+ * Obs_Start (0x8006 = pending, snapshot state 3).  OBS writes the file in the background and calls back FUN_a0679d70
+ * (event 3, "finished": response {0x12, id, 0, 100} to the app, OBS destroyed, YUV frame freed, CamAE state 1).
+ * +0x174 empty = TakeSnapshot2Buffer (Java): memory output, untouched here.
+ * hle.tsv slot 320 replaces FUN_a0679944.  At the largest photo size, in file mode, with a Nokia JPEG of this shot
+ * (camgrab -J, EL71_CAM_FULL) it writes that JPEG through the firmware's own file API instead: open(+0x16C path,
+ * W|Create|Truncate|BIN) FUN_a056e6b4 (WSHDR), write (swilib 0x0C) in 64 KB pieces from a staging buffer malloc'd from
+ * the firmware heap (the card driver SExits on buffers outside SDRAM), close (0x0D); then snapshot state 3 (FUN_a0679738) and a tail call of the "finished" callback FUN_a0679d70, i.e.
+ * the same completion as after an OBS encode.  The Nokia JPEG is waited for in guest NU_Sleep steps
+ * (<= FULL_WAIT_NS after the shot; the firmware keeps running).  Each guest call returns to runtime slot JE_SLOT,
+ * which re-enters A0679944 (the stub again, phase kept in je).  Everything else (smaller sizes, buffer mode,
+ * EL71_CAM_FULL=0, no Nokia JPEG in time, old camgrab, open/write error) replays the stock entry (push {r4, lr};
+ * sub sp, sp, #0x18; continue at A067994C): the firmware encodes the 1280x1024 YUV frame itself (a failed write is
+ * truncated and rewritten by it).  (The older OBS back-ends FUN_a04bed64/FUN_a04bec44, table A8D8700C, are not
+ * used by the camera application.) */
+#define CAMAE       0xA8E37548u        /* CamAE state (literal at A0679778) */
+#define JE_ENTRY    0xA0679944u        /* ARM: push {r4, lr}; sub sp, sp, #0x18 */
+#define JE_SIZES    0xA085486Cu        /* + id * 12: +0x3C u16 width, +0x3E height */
+#define FW_NU_SLEEP 0xA009CD50u        /* ARM (HLE'd entry) */
+#define FW_WOPEN    0xA056E6B4u        /* ARM: (WSHDR *path, flags, mode, u32 *err) -> handle */
+#define FW_SETSTATE 0xA0679738u        /* ARM: CamAE_SetSnapshotState(n) */
+#define FW_FINISHED 0xA0679D70u        /* ARM: OBS event 3 callback of the snapshot encode */
+#define SWILIB_PTR  0xA8F6A490u        /* ElfPack RAM library table (0 = flash A0074000) */
+#define SWILIB_FLASH 0xA0074000u
+#define FW_MALLOC   0xA0092F51u        /* Thumb, type 2: NULL when out of memory (no MemSysOutOfMemory panic) */
+#define FW_MFREE    0xA0092F93u        /* Thumb */
+#define JE_CHUNK    0x10000u           /* staging buffer: malloc(JE_CHUNK + 16) from the firmware heap (the card driver
+                                        * refuses buffers outside SDRAM: SExit A0546520 in T_FS); err word at +JE_CHUNK */
+#define JE_SLOT     441                /* runtime slot (free: gpu 420..422, mmc_fs 430, gsmhle 470/471) */
+enum { JE_IDLE, JE_WAIT, JE_MALLOC, JE_OPEN, JE_WRITE, JE_CLOSE, JE_MFREE, JE_DONE };
+static struct {
+    int phase;
+    uint32_t lr, res, h, buf;
+    bool failed;
+    size_t off, n;
+    uint64_t t0, tw;
+    uint8_t *file;                     /* EL71_CAM_FULL_FILE: a JPEG file used as every shot's Nokia JPEG (PC tests) */
+    size_t file_len;
+    uint64_t n_nokia, n_stock;
+} je;
+
+static uint32_t g32(uint32_t a) { return *(volatile uint32_t *)(uintptr_t)a; }
+static void je_guest_call(cpu_regs_t *r, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int phase)
+{
+    je.phase = phase;
+    r->r[0] = a0; r->r[1] = a1; r->r[2] = a2; r->r[3] = a3;
+    r->r[14] = hle_slot_addr(JE_SLOT);
+    r->r[15] = fn & ~1u;
+    r->cpsr = (r->cpsr & ~CPSR_T) | (fn & 1 ? CPSR_T : 0);
+}
+static void je_resume(cpu_regs_t *r)
+{
+    je.res = r->r[0];
+    r->r[14] = je.lr;
+    r->r[15] = JE_ENTRY;
+    r->cpsr &= ~CPSR_T;
+}
+static void je_stock(cpu_regs_t *r, const char *why)
+{
+    if (why) LOGI("cam", "photo: firmware encoder (%s)", why);
+    je.phase = JE_IDLE;
+    je.n_stock++;
+    uint32_t sp = r->r[13] - 8;                            /* push {r4, lr} */
+    *(uint32_t *)(uintptr_t)sp = r->r[4];
+    *(uint32_t *)(uintptr_t)(sp + 4) = r->r[14];
+    r->r[13] = sp - 0x18;                                  /* sub sp, sp, #0x18 */
+    r->r[15] = JE_ENTRY + 8;
+    r->cpsr &= ~CPSR_T;
+}
+static uint32_t swilib(unsigned n)
+{
+    uint32_t t = mem_readable(SWILIB_PTR, 4) ? g32(SWILIB_PTR) : 0;
+    if (!t || !mem_readable(t + 4 * n, 4)) t = SWILIB_FLASH;
+    return g32(t + 4 * n);
+}
+/* WSHDR (+0 u16 *body: body[0] = length, then UTF-16) -> UTF-8 for the log */
+static void ws_str(uint32_t ws, char *o, size_t max)
+{
+    size_t k = 0;
+    uint32_t b = mem_readable(ws, 4) ? g32(ws) : 0;
+    unsigned n = b && mem_readable(b, 2) ? *(uint16_t *)(uintptr_t)b : 0;
+    for (unsigned i = 1; i <= n && mem_readable(b + 2 * i, 2) && k + 4 < max; i++) {
+        unsigned c = *(uint16_t *)(uintptr_t)(b + 2 * i);
+        if (c < 0x80) o[k++] = (char)c;
+        else if (c < 0x800) { o[k++] = (char)(0xC0 | c >> 6); o[k++] = (char)(0x80 | (c & 0x3F)); }
+        else { o[k++] = (char)(0xE0 | c >> 12); o[k++] = (char)(0x80 | ((c >> 6) & 0x3F)); o[k++] = (char)(0x80 | (c & 0x3F)); }
+    }
+    o[k] = 0;
+}
+static const uint8_t *je_jpeg(size_t *n)       /* the Nokia JPEG of this shot (src.mu held by the caller) */
+{
+    if (je.file) { *n = je.file_len; return je.file; }
+    /* a JPEG that came with a still taken after this shot's request (also when the YUV still was too late for the
+     * CIF frame: the EL71 then previews the scaled-up viewfinder frame, but the file is still the Nokia's) */
+    if (src.jpg_len && src.jpg_still > cif.still_seq0) { *n = src.jpg_len; return src.jpg; }
+    *n = 0;
+    return NULL;
+}
+static void hle_camae_snap_encode(cpu_regs_t *r)
+{
+    static bool bound;
+    if (!bound) { bound = true; hle_bind_fn(JE_SLOT, (void *)je_resume, 0, "<cam jpeg return>"); }
+    uint64_t now = host_now_ns();
+    uint32_t path = g32(CAMAE + 0x16C), err = je.buf + JE_CHUNK, data = je.buf;
+    char ps[256];
+    switch (je.phase) {
+    case JE_IDLE: {
+        /* a new encode: the Nokia JPEG only in file mode, at the largest size, for a still the Nokia took */
+        if (!src.full_q) { je_stock(r, NULL); return; }
+        uint32_t name = g32(CAMAE + 0x174), id = *(uint8_t *)(uintptr_t)(CAMAE + 0x13A);
+        uint16_t w = id < 5 ? *(uint16_t *)(uintptr_t)(JE_SIZES + id * 12 + 0x3C) : 0;
+        uint16_t h = id < 5 ? *(uint16_t *)(uintptr_t)(JE_SIZES + id * 12 + 0x3E) : 0;
+        if (!mem_readable(name, 4) || !g32(name) || !mem_readable(g32(name), 2) || !*(uint16_t *)(uintptr_t)g32(name)) {
+            je_stock(r, "buffer mode");
+            return;
+        }
+        if (w != 1280 || h != 1024) {
+            LOGI("cam", "photo %ux%u (size id %u): firmware encoder", w, h, id);
+            je_stock(r, NULL);
+            return;
+        }
+        if (!je.file && (!src.grab || src.legacy || src.full_off || !src.still_w)) {
+            je_stock(r, !src.grab ? "no camgrab" : "camgrab without -J");
+            return;
+        }
+        if (!mem_readable(path, 4)) { je_stock(r, "no path"); return; }
+        je.lr = r->r[14];
+        je.t0 = now;
+    }   /* fall through */
+    case JE_WAIT: {
+        size_t n;
+        pthread_mutex_lock(&src.mu);
+        je_jpeg(&n);
+        pthread_mutex_unlock(&src.mu);
+        if (!n) {
+            uint64_t t = atomic_load(&src.full_due_ns);
+            if (!t || now - t > FULL_WAIT_NS) { je_stock(r, "no Nokia JPEG in time"); return; }
+            je_guest_call(r, FW_NU_SLEEP, 11, 0, 0, 0, JE_WAIT);   /* ~50 ms (4.615 ms ticks), then look again */
+            return;
+        }
+        je.n = n;
+        je.off = 0;
+        je.tw = now;
+        je.failed = false;
+        je_guest_call(r, FW_MALLOC, JE_CHUNK + 16, 0, 0, 0, JE_MALLOC);
+        return;
+    }
+    case JE_MALLOC:
+        je.buf = je.res;
+        if (!je.buf || !mem_writable(je.buf, JE_CHUNK + 16)) { je_stock(r, "no firmware memory for the staging buffer"); return; }
+        err = je.buf + JE_CHUNK;
+        *(uint32_t *)(uintptr_t)err = 0;
+        je_guest_call(r, FW_WOPEN, path, 0x0001u | 0x0100u | 0x0200u | 0x8000u, 0x180u, err, JE_OPEN);
+        return;
+    case JE_OPEN:
+    case JE_WRITE: {
+        if (je.phase == JE_OPEN) {
+            je.h = je.res;
+            if ((int32_t)je.h < 0 || g32(err)) {
+                ws_str(path, ps, sizeof ps);
+                LOGW("cam", "photo: open %s failed (%d, err %u)", ps, (int)je.h, g32(err));
+                je.failed = true;
+                je_guest_call(r, FW_MFREE, je.buf, 0, 0, 0, JE_MFREE);
+                return;
+            }
+        } else if (je.res != (uint32_t)(je.n - je.off < JE_CHUNK ? je.n - je.off : JE_CHUNK) || g32(err)) {
+            LOGW("cam", "photo: write at %zu failed (%d, err %u): closing", je.off, (int)je.res, g32(err));
+            je.failed = true;
+            je_guest_call(r, swilib(0x0D), je.h, err, 0, 0, JE_CLOSE);
+            return;
+        } else je.off += je.res;
+        if (je.off < je.n) {
+            size_t k = je.n - je.off < JE_CHUNK ? je.n - je.off : JE_CHUNK, n;
+            pthread_mutex_lock(&src.mu);
+            const uint8_t *j = je_jpeg(&n);
+            if (j && n == je.n) memcpy((void *)(uintptr_t)data, j + je.off, k);
+            pthread_mutex_unlock(&src.mu);
+            if (!j || n != je.n) {                       /* (cannot happen: the next still comes after this encode) */
+                je.failed = true;
+                je_guest_call(r, swilib(0x0D), je.h, err, 0, 0, JE_CLOSE);
+                return;
+            }
+            *(uint32_t *)(uintptr_t)err = 0;
+            je_guest_call(r, swilib(0x0C), je.h, data, (uint32_t)k, err, JE_WRITE);
+            return;
+        }
+        *(uint32_t *)(uintptr_t)err = 0;
+        je_guest_call(r, swilib(0x0D), je.h, err, 0, 0, JE_CLOSE);
+        return;
+    }
+    case JE_CLOSE:
+        je_guest_call(r, FW_MFREE, je.buf, 0, 0, 0, JE_MFREE);
+        return;
+    case JE_MFREE:
+        ws_str(path, ps, sizeof ps);
+        if (je.failed) { je_stock(r, "open/write failed"); return; }
+        je.n_nokia++;
+        LOGI("cam", "photo %s: Nokia JPEG %dx%d %zu KB written by the firmware (waited %llu ms, wrote in %llu ms)", ps,
+             je.file ? 0 : src.jw, je.file ? 0 : src.jh, je.n >> 10, (unsigned long long)((je.tw - je.t0) / 1000000),
+             (unsigned long long)((now - je.tw) / 1000000));
+        atomic_store(&src.full_due_ns, 0);
+        je_guest_call(r, FW_SETSTATE, 3, 0, 0, 0, JE_DONE);  /* as after Obs_Start: "encoding" */
+        return;
+    case JE_DONE:
+    default:
+        /* the OBS "finished" callback as a tail call: it returns to FUN_a0679944's caller */
+        je.phase = JE_IDLE;
+        r->r[0] = r->r[1] = r->r[2] = r->r[3] = 0;
+        r->r[14] = je.lr;
+        r->r[15] = FW_FINISHED;
+        r->cpsr &= ~CPSR_T;
+        return;
+    }
+}
+HLE_STUB("camae_snap_encode", hle_camae_snap_encode, 0);
+
 static void cam_fini(void)
 {
     LOGI("cam", "ov965x: %llu reads, %llu writes; cif %llu reads, %llu writes, %llu frames; source %s, %llu frames",
          (unsigned long long)ov.nr, (unsigned long long)ov.nw, (unsigned long long)cif.nr, (unsigned long long)cif.nw,
          (unsigned long long)cif.frames, src.grab ? src.grab : "pattern", (unsigned long long)src.nframes);
+    if (je.n_nokia || je.n_stock)
+        LOGI("cam", "photos: %llu saved from the Nokia JPEG, %llu by the firmware encoder", (unsigned long long)je.n_nokia,
+             (unsigned long long)je.n_stock);
     grab_kill();
 }
 
@@ -663,6 +966,19 @@ static int cam_init(void)
         int w = 0, h = 0;
         if (sscanf(e, "%dx%d", &w, &h) == 2 && w >= 64 && h >= 48 && w <= 4096 && h <= 4096) src.still_w = w & ~15, src.still_h = h & ~15;
         else src.still_w = src.still_h = 0;    /* "0" / "off": stills from the preview stream */
+    }
+    /* full-size JPEG copy of each photo: EL71_CAM_FULL=0 off; EL71_CAM_FULL_Q quality (default 95) */
+    src.full_q = (e = getenv("EL71_CAM_FULL")) && *e && !atoi(e) ? 0 : 95;
+    if (src.full_q && (e = getenv("EL71_CAM_FULL_Q")) && atoi(e) >= 1 && atoi(e) <= 100) src.full_q = atoi(e);
+    if (!src.still_w) src.full_q = 0;
+    if ((e = getenv("EL71_CAM_FULL_FILE")) && *e && src.full_q) {   /* tests without camgrab: this JPEG for every shot */
+        FILE *f = fopen(e, "rb");
+        long n = -1;
+        if (f && !fseek(f, 0, SEEK_END) && (n = ftell(f)) > 4 && n < (16l << 20) && !fseek(f, 0, SEEK_SET) &&
+            (je.file = malloc((size_t)n)) && fread(je.file, 1, (size_t)n, f) == (size_t)n) je.file_len = (size_t)n;
+        else { free(je.file); je.file = NULL; LOGW("cam", "EL71_CAM_FULL_FILE %s: not readable", e); }
+        if (f) fclose(f);
+        if (je.file) LOGI("cam", "photo JPEG for every shot: %s (%ld KB)", e, n >> 10);
     }
     if ((e = getenv("EL71_CAM_SRC"))) {
         int w = 0, h = 0;

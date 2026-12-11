@@ -23,13 +23,14 @@
   ],
   "b2g_features": {
     "permissions": {
-      "sideload": {}
+      "sideload": {},
+      "desktop-notification": {}
     },
     "origin": "el71",
     "developer": {
       "name": "el71-native"
     },
-    "version": "2.7.0",
+    "version": "2.8.0",
     "focus_color": "#e8701e"
   }
 }

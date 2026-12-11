@@ -201,6 +201,16 @@ static void signal_f(void)
     if (f_tid) syscall(SYS_tgkill, getpid(), f_tid, SIGRTMIN);
 }
 
+/* strong override of timers.c's weak timers_wake_f (htimer_post from any thread): F runs the posted callbacks at
+ * its next safe point; a sleeping F wakes now (SIGRTMIN ends its wait), a busy one is re-signalled by H */
+void timers_wake_f(void)
+{
+    __atomic_store_n(&kick_flag, 1, __ATOMIC_SEQ_CST);
+    if (!f_tid || (pid_t)syscall(SYS_gettid) == f_tid) return;    /* F itself: taken at the next safe point */
+    signal_f();
+    wake_h();
+}
+
 /* strong override of irq.h's weak irq_kick: a line became pending (called by the VIC on thread F) */
 void irq_kick(void)
 {
@@ -671,6 +681,13 @@ static void mon_cb(void *o)
          (unsigned long long)irq_stats.hisr_activations, (traps - mon_last_traps) * ps, (cpu - mon_last_cpu_us) * pc,
          (sys - mon_last_sys_us) * pc, (fus - mon_last_f_us) * pc, (wfi - mon_last_wfi) * ps, (sig - mon_last_sig) * ps, gbs);
     if (census && gbs_pool_in_use() >= (unsigned)census) gbs_pool_census(LOG_INFO);   /* EL71_GBS_CENSUS=N blocks */
+    static int tstats = -1;
+    if (tstats < 0) { const char *e = getenv("EL71_TIMER_STATS"); tstats = e && *e == '1'; }
+    if (tstats && di > 0) {   /* power: which host timers wake F (EL71_TIMER_STATS=1) */
+        char tl[400];
+        timers_census(tl, sizeof tl, di);
+        LOGI("irq", "timers: %s", tl);
+    }
     mon_last_ns = now; mon_last_traps = traps; mon_last_cpu_us = cpu; mon_last_sys_us = sys; mon_last_f_us = fus;
     mon_last_wfi = wfi; mon_last_sig = sig;
 }
@@ -691,6 +708,8 @@ static void irq_exit_stats(void)
     LOGI("irq", "tick gate %s: %llu releases; deadlines via %s (%llu timer_settime)", tick_gate ? "on" : "off",
          (unsigned long long)gate_releases, ptimer_on ? "POSIX timer -> F" : "thread H", (unsigned long long)ptimer_sets);
 }
+
+static void keepalive_cb(void *o) { (void)o; }
 
 /* ---------------- init ---------------- */
 static int irqd_init(void)
@@ -729,6 +748,10 @@ static int irqd_init(void)
     if (pthread_create(&th, &at, thread_h, NULL)) die("irq: cannot start thread H");
     pthread_attr_destroy(&at);
     h_started = true;
+    {   /* diagnostics (power): EL71_KEEPALIVE_US=N wakes thread F every N us with an empty timer */
+        const char *ka = getenv("EL71_KEEPALIVE_US");
+        if (ka && atoi(ka) > 0) htimer_periodic(htimer_new("keepalive", keepalive_cb, NULL), (uint64_t)atoi(ka) * 1000u);
+    }
     mon_timer = htimer_new("irq-monitor", mon_cb, NULL);
     htimer_periodic(mon_timer, 5000000000ull);
     at_exit_hook(irq_exit_stats);

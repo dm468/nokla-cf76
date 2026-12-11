@@ -1,6 +1,7 @@
 /* dev/rsvc_ovl.c — runner services 0x700: the game overlay (rsvc_proto.h): Xbox-button trigger, frozen frame,
  * screenshots (PNG), screen recording (AVI: MJPEG 240x320 at 20 fps + PCM 24 kHz stereo of the EL71 mix), the
- * runner's master volume, overlay info.
+ * runner's master volume, overlay info, the files waiting for the memory card (PEND: the overlay copies them
+ * onto 4:\\ through the firmware's own file system, so its FAT cache stays right).
  *
  * Threads: ops and the Xbox hook (input.h EKEY_XBOX, and EKEY_MENU_OVL = the Nokia Menu key while a daemon polls;
  * delivered by input_poll) run on thread F; the recorder is a
@@ -17,10 +18,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/mount.h>
+#include <sys/ioctl.h>
+#include <sys/sysmacros.h>
+#include <linux/fs.h>
+#include <linux/loop.h>
+#include <sys/wait.h>
 #include "btpad.h"
 #include "display.h"
 #include "input.h"
@@ -28,6 +39,7 @@
 #include "jpeg_enc.h"
 #include "log.h"
 #include "mmc.h"
+#include "mmc_fs.h"
 #include "rsvc.h"
 #include "snd.h"
 #include "sublcd.h"
@@ -570,6 +582,411 @@ static uint32_t mem_avail_kb(void)
     return (uint32_t)v;
 }
 
+/* files waiting in DIR/SUB with this extension (case-insensitive) */
+static uint32_t count_files(const char *sub, const char *ext)
+{
+    char d[256];
+    snprintf(d, sizeof d, "%s/%s", base_dir(), sub);
+    DIR *dir = opendir(d);
+    if (!dir) return 0;
+    uint32_t n = 0;
+    size_t el = strlen(ext);
+    struct dirent *e;
+    while ((e = readdir(dir))) {
+        size_t l = strlen(e->d_name);
+        if (e->d_name[0] != '.' && l > el && !strcasecmp(e->d_name + l - el, ext)) n++;
+    }
+    closedir(dir);
+    return n;
+}
+
+/* ---------------------------------------------------------------- files waiting for the card (PEND*) */
+static const char *pend_sub(uint32_t kind) { return kind == RSVC_PEND_SHOT ? "Screenshots" : "Videos"; }
+static const char *pend_ext(uint32_t kind) { return kind == RSVC_PEND_SHOT ? ".png" : ".avi"; }
+
+/* a name the overlay may ask for: one of our files, no path */
+static bool pend_name_ok(uint32_t kind, const char *n)
+{
+    size_t l = strlen(n);
+    return kind <= RSVC_PEND_VIDEO && l > 4 && l < 48 && n[0] != '.' && !strchr(n, '/') &&
+           !strcasecmp(n + l - 4, pend_ext(kind));
+}
+
+static bool is_recording(uint32_t kind, const char *name)
+{
+    if (!rc.on || kind != RSVC_PEND_VIDEO) return false;
+    const char *b = strrchr(rc.path, '/');
+    return b && !strcmp(b + 1, name);
+}
+
+static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* the index-th waiting file (sorted: shots, then videos, by name); returns the count */
+static uint32_t pend_find(uint32_t index, uint32_t *kind, char *name, uint32_t *bytes)
+{
+    uint32_t total = 0;
+    for (uint32_t k = RSVC_PEND_SHOT; k <= RSVC_PEND_VIDEO; k++) {
+        char d[256];
+        snprintf(d, sizeof d, "%s/%s", base_dir(), pend_sub(k));
+        DIR *dir = opendir(d);
+        if (!dir) continue;
+        char *names[512];
+        unsigned n = 0;
+        struct dirent *e;
+        while ((e = readdir(dir)) && n < 512)
+            if (pend_name_ok(k, e->d_name) && !is_recording(k, e->d_name)) names[n++] = strdup(e->d_name);
+        closedir(dir);
+        qsort(names, n, sizeof names[0], cmp_str);
+        for (unsigned i = 0; i < n; i++) {
+            if (total == index && name) {
+                *kind = k;
+                snprintf(name, 48, "%s", names[i]);
+                char p[320];
+                struct stat sb;
+                snprintf(p, sizeof p, "%s/%s", d, names[i]);
+                *bytes = stat(p, &sb) ? 0 : (uint32_t)sb.st_size;
+            }
+            total++;
+            free(names[i]);
+        }
+    }
+    return total;
+}
+
+static int32_t pend_get(uint32_t a, rsvc_ovl_pend_t *v)
+{
+    if (!rsvc_rd(a, 4)) return -RSVC_EFAULT;
+    uint32_t size = *(volatile uint32_t *)(uintptr_t)a;
+    if (size < sizeof *v || !rsvc_rd(a, sizeof *v)) return -RSVC_EFAULT;
+    memcpy(v, (void *)(uintptr_t)a, sizeof *v);
+    v->name[sizeof v->name - 1] = 0;
+    return pend_name_ok(v->kind, v->name) ? 0 : -RSVC_EINVAL;
+}
+
+static int32_t pend_list(uint32_t index, uint32_t a)
+{
+    rsvc_ovl_pend_t v;
+    memset(&v, 0, sizeof v);
+    uint32_t n = pend_find(index, &v.kind, v.name, &v.bytes);
+    if (a && index < n) {
+        if (!rsvc_rd(a, 4)) return -RSVC_EFAULT;
+        uint32_t size = *(volatile uint32_t *)(uintptr_t)a;
+        if (size > sizeof v) size = sizeof v;
+        if (size < 8 || !rsvc_wr(a, size)) return -RSVC_EFAULT;
+        v.size = sizeof v;
+        memcpy((void *)(uintptr_t)a, &v, size);
+    }
+    return (int32_t)n;
+}
+
+static int32_t pend_read(uint32_t a, uint32_t buf, uint32_t len)
+{
+    rsvc_ovl_pend_t v;
+    int32_t r = pend_get(a, &v);
+    if (r) return r;
+    if (len > 65536) len = 65536;
+    if (!rsvc_wr(buf, len)) return -RSVC_EFAULT;
+    char p[320];
+    snprintf(p, sizeof p, "%s/%s/%s", base_dir(), pend_sub(v.kind), v.name);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -RSVC_ENOENT;
+    ssize_t n = pread(fd, (void *)(uintptr_t)buf, len, v.off);
+    close(fd);
+    return n < 0 ? -RSVC_EIO : (int32_t)n;
+}
+
+static int32_t pend_done(uint32_t a)
+{
+    rsvc_ovl_pend_t v;
+    int32_t r = pend_get(a, &v);
+    if (r) return r;
+    if (is_recording(v.kind, v.name)) return -RSVC_EBUSY;
+    char p[320];
+    snprintf(p, sizeof p, "%s/%s/%s", base_dir(), pend_sub(v.kind), v.name);
+    struct stat sb;
+    if (stat(p, &sb)) return -RSVC_ENOENT;
+    if ((uint64_t)sb.st_size != v.bytes) {
+        LOGW("ovl", "%s: %u bytes on the card, %llu here: kept", p, v.bytes, (unsigned long long)sb.st_size);
+        return -RSVC_EINVAL;
+    }
+    if (unlink(p)) return -RSVC_EIO;
+    LOGI("ovl", "%s copied onto 4:\\ by the overlay (%u bytes): deleted here", p, v.bytes);
+    return 0;
+}
+
+/* CARD_WRITE: the waiting files straight onto the raw microSD (thread F: the firmware is stopped, it cannot touch
+ * the card meanwhile).  The device is closed (mmc_suspend), a child process mounts the FAT partition with the kernel's
+ * vfat in a mount namespace of its own (gone with the child: a crash or kill never leaves the card mounted), copies,
+ * syncs, unmounts and reports through a pipe; then the device is opened again.  Nokia copies are deleted only for
+ * files the child reported written with the right size after a clean unmount. */
+#define CW_MAX 256
+#define CW_MNT "/data/local/tmp/el71-cardw"
+static int cw_tz_min;                   /* EL71's zone (minutes east of UTC) for the vfat mount */
+static void cw_put(int fd, const char *s) { if (write(fd, s, strlen(s)) < 0) { /* parent sees a short report */ } }
+
+/* the FAT partition of a raw disk (card image file or a block device without partition nodes): its first MBR entry
+ * (or the whole disk when sector 0 is a FAT boot sector itself) */
+int mmc_part_find(const char *dev, uint64_t *off, uint64_t *size)
+{
+    uint8_t s0[512];
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    ssize_t k = pread(fd, s0, 512, 0);
+    struct stat sb;
+    uint64_t total = 0;
+    if (!fstat(fd, &sb)) total = S_ISBLK(sb.st_mode) ? 0 : (uint64_t)sb.st_size;
+    if (!total) { uint64_t b = 0; if (!ioctl(fd, BLKGETSIZE64, &b)) total = b; }
+    close(fd);
+    if (k != 512 || s0[510] != 0x55 || s0[511] != 0xAA) return -EINVAL;
+    const uint8_t *pe = s0 + 446;
+    uint32_t st = pe[8] | pe[9] << 8 | pe[10] << 16 | (uint32_t)pe[11] << 24;
+    uint32_t ns = pe[12] | pe[13] << 8 | pe[14] << 16 | (uint32_t)pe[15] << 24;
+    uint8_t t = pe[4];
+    if ((t == 0x01 || t == 0x04 || t == 0x06 || t == 0x0B || t == 0x0C || t == 0x0E) && st && ns &&
+        ((uint64_t)st + ns) * 512 <= total) {
+        *off = (uint64_t)st * 512;
+        *size = (uint64_t)ns * 512;
+        return 0;
+    }
+    if (!memcmp(s0 + 54, "FAT", 3) || !memcmp(s0 + 82, "FAT32", 5)) { *off = 0; *size = total; return 0; }
+    return -EINVAL;
+}
+
+/* a loop device over DEV at OFF (child only; auto-cleared at the umount).  Node made in /dev (tmpfs). */
+int mmc_loop_attach(const char *dev, uint64_t off, uint64_t size, char *node, unsigned n, int *lfd_out)
+{
+    int c = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
+    if (c < 0) return -errno;
+    int nr = ioctl(c, LOOP_CTL_GET_FREE);
+    close(c);
+    if (nr < 0) return -errno;
+    snprintf(node, n, "/dev/el71-cardw-loop%d", nr);
+    unlink(node);
+    if (mknod(node, S_IFBLK | 0600, makedev(7, nr))) return -errno;
+    int lfd = open(node, O_RDWR | O_CLOEXEC), ffd = open(dev, O_RDWR | O_CLOEXEC);
+    int e = 0;
+    if (lfd < 0 || ffd < 0 || ioctl(lfd, LOOP_SET_FD, ffd)) e = -errno;
+    if (ffd >= 0) close(ffd);
+    if (!e) {
+        struct loop_info64 li;
+        memset(&li, 0, sizeof li);
+        li.lo_offset = off;
+        li.lo_sizelimit = size;
+        li.lo_flags = LO_FLAGS_AUTOCLEAR;
+        if (ioctl(lfd, LOOP_SET_STATUS64, &li)) { e = -errno; ioctl(lfd, LOOP_CLR_FD, 0); }
+    }
+    if (e) { if (lfd >= 0) close(lfd); unlink(node); return e; }
+    *lfd_out = lfd;
+    return 0;
+}
+
+static void cw_child(int out, const char *dev, uint32_t n, const uint32_t *kind, char (*name)[48], const uint32_t *bytes)
+{
+    static uint8_t buf[1 << 16];
+    char l[400], src[320], dst[320], mnt[64];
+    alarm(300);                                       /* a hung card: the child dies, its namespace (mount) with it */
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
+        snprintf(l, sizeof l, "E %d ns\n", errno); cw_put(out, l); _exit(1);
+    }
+    /* the partition: DEVp1 of a block device when the kernel made it, else a loop device at the MBR's offset */
+    char part[160], node[64] = "";
+    int lfd = -1;
+    struct stat sb;
+    snprintf(part, sizeof part, "%sp1", dev);
+    if (stat(part, &sb) || !S_ISBLK(sb.st_mode)) {
+        uint64_t off = 0, size = 0;
+        int e = mmc_part_find(dev, &off, &size);
+        if (!e) e = mmc_loop_attach(dev, off, size, node, sizeof node, &lfd);
+        if (e) { snprintf(l, sizeof l, "M %d\n", -e); cw_put(out, l); _exit(1); }
+        snprintf(part, sizeof part, "%s", node);
+    }
+    snprintf(l, sizeof l, "P %s\n", part);
+    cw_put(out, l);
+    snprintf(mnt, sizeof mnt, CW_MNT "-%d", (int)getpid());
+    mkdir(mnt, 0700);
+    char opt[48] = "";                                /* file times in EL71's local time, as the firmware writes them */
+    if (cw_tz_min) snprintf(opt, sizeof opt, "time_offset=%d", cw_tz_min);
+    if (mount(part, mnt, "vfat", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME, opt) &&
+        (!opt[0] || mount(part, mnt, "vfat", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME, ""))) {
+        snprintf(l, sizeof l, "M %d\n", errno); cw_put(out, l); rmdir(mnt);
+        if (lfd >= 0) { ioctl(lfd, LOOP_CLR_FD, 0); unlink(node); }
+        _exit(1);
+    }
+    if (lfd >= 0) { close(lfd); unlink(node); }      /* autoclear: the loop goes with the umount */
+    char ok[CW_MAX];
+    memset(ok, 0, sizeof ok);
+    int first = 0;
+    snprintf(dst, sizeof dst, "%s/EL71", mnt);
+    mkdir(dst, 0775);
+    for (uint32_t i = 0; i < n; i++) {
+        const char *sub = pend_sub(kind[i]);
+        snprintf(dst, sizeof dst, "%s/EL71/%s", mnt, sub);
+        mkdir(dst, 0775);
+        struct statvfs v;
+        if (!statvfs(dst, &v) && (uint64_t)v.f_bavail * v.f_frsize < (uint64_t)bytes[i] + (1u << 20)) {
+            if (!first) first = -ENOSPC;
+            break;
+        }
+        snprintf(src, sizeof src, "%s/%s/%s", base_dir(), sub, name[i]);
+        snprintf(dst, sizeof dst, "%s/EL71/%s/%s", mnt, sub, name[i]);
+        int a = open(src, O_RDONLY | O_CLOEXEC), b = a < 0 ? -1 : open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0664);
+        int64_t tot = 0;
+        int err = a < 0 || b < 0 ? errno : 0;
+        while (!err) {
+            ssize_t k = read(a, buf, sizeof buf);
+            if (k < 0) { err = errno; break; }
+            if (!k) break;
+            if (write(b, buf, (size_t)k) != k) { err = errno ? errno : EIO; break; }
+            tot += k;
+        }
+        if (!err && fsync(b)) err = errno;
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+        struct stat sb;
+        if (!err && (stat(dst, &sb) || (uint64_t)sb.st_size != bytes[i] || tot != (int64_t)bytes[i])) err = EIO;
+        if (err) { unlink(dst); if (!first) first = -err; if (err == ENOSPC) break; }
+        else ok[i] = 1;
+    }
+    sync();
+    if (umount(mnt)) {                                /* not cleanly unmounted: report nothing as written */
+        snprintf(l, sizeof l, "U %d\n", errno); cw_put(out, l); _exit(1);
+    }
+    rmdir(mnt);
+    for (uint32_t i = 0; i < n; i++)
+        if (ok[i]) { snprintf(l, sizeof l, "O %u\n", i); cw_put(out, l); }
+    snprintf(l, sizeof l, "D %d\n", first);
+    cw_put(out, l);
+    _exit(0);
+}
+
+/* 4:\ in Linux file mode (mmc_fs.c): the card's vfat is already mounted (root fd); copy straight into EL71/<sub>/
+ * under it - no unmount, no child; the firmware has no FAT cache of the card that could go stale.  Same report. */
+static void cw_direct(int root, uint32_t n, const uint32_t *kind, char (*name)[48], const uint32_t *bytes,
+                      rsvc_ovl_cardw_t *v)
+{
+    static uint8_t buf[1 << 16];
+    char src[320], dst[320];
+    int first = 0;
+    mkdirat(root, "EL71", 0775);
+    for (uint32_t i = 0; i < n; i++) {
+        const char *sub = pend_sub(kind[i]);
+        snprintf(dst, sizeof dst, "EL71/%s", sub);
+        mkdirat(root, dst, 0775);
+        int dfd = openat(root, dst, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        struct statvfs sv;
+        if (dfd >= 0 && !fstatvfs(dfd, &sv) && (uint64_t)sv.f_bavail * sv.f_frsize < (uint64_t)bytes[i] + (1u << 20)) {
+            close(dfd);
+            if (!first) first = -ENOSPC;
+            break;
+        }
+        snprintf(src, sizeof src, "%s/%s/%s", base_dir(), sub, name[i]);
+        int a = open(src, O_RDONLY | O_CLOEXEC);
+        int b = a < 0 || dfd < 0 ? -1 : openat(dfd, name[i], O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0664);
+        int64_t tot = 0;
+        int err = a < 0 || b < 0 ? (errno ? errno : EIO) : 0;
+        while (!err) {
+            ssize_t k = read(a, buf, sizeof buf);
+            if (k < 0) { err = errno; break; }
+            if (!k) break;
+            if (write(b, buf, (size_t)k) != k) { err = errno ? errno : EIO; break; }
+            tot += k;
+        }
+        if (!err && fsync(b)) err = errno;
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+        struct stat sb;
+        if (!err && (fstatat(dfd, name[i], &sb, 0) || (uint64_t)sb.st_size != bytes[i] || tot != (int64_t)bytes[i])) err = EIO;
+        if (err) { if (dfd >= 0) unlinkat(dfd, name[i], 0); if (!first) first = -err; }
+        else {
+            snprintf(src, sizeof src, "%s/%s/%s", base_dir(), sub, name[i]);
+            if (!stat(src, &sb) && (uint64_t)sb.st_size == bytes[i] && !unlink(src)) { v->files++; v->kb += bytes[i] >> 10; }
+        }
+        if (dfd >= 0) close(dfd);
+        if (err == ENOSPC) break;
+    }
+    v->err = first;
+}
+
+static int32_t card_write(uint32_t a)
+{
+    if (!rsvc_rd(a, 4)) return -RSVC_EFAULT;
+    uint32_t size = *(volatile uint32_t *)(uintptr_t)a;
+    if (size > sizeof(rsvc_ovl_cardw_t)) size = sizeof(rsvc_ovl_cardw_t);
+    if (size < 8 || !rsvc_wr(a, size)) return -RSVC_EFAULT;
+    rsvc_ovl_cardw_t v;
+    memset(&v, 0, sizeof v);
+    v.size = sizeof v;
+    if (mmc_card_kind() == RSVC_CARD_NONE) return -RSVC_EINVAL;
+    static uint32_t kind[CW_MAX], bytes[CW_MAX];
+    static char name[CW_MAX][48];
+    uint32_t n = pend_find(0, NULL, NULL, NULL);
+    if (n > CW_MAX) n = CW_MAX;
+    for (uint32_t i = 0; i < n; i++) pend_find(i, &kind[i], name[i], &bytes[i]);
+    if (n && mmc_fs_rootfd() >= 0) {
+        uint64_t t0 = mono_ns();
+        cw_direct(mmc_fs_rootfd(), n, kind, name, bytes, &v);
+        v.ms = (uint32_t)((mono_ns() - t0) / 1000000u);
+        v.failed = n - v.files;
+        LOGI("ovl", "card write -> 4:\\ (Linux files): %u files (%u KB), %u not, err %d, %u ms", v.files, v.kb, v.failed,
+             (int)v.err, v.ms);
+    } else if (n) {
+        uint64_t t0 = mono_ns();
+        char dev[128], part[160] = "?";
+        int sh = 0;
+        const char *tz = getenv("TZ");
+        if ((!tz || !*tz) && fw_tz_shift(time(NULL), &sh) == 0 && sh >= -720 && sh <= 840) cw_tz_min = sh;
+        else cw_tz_min = 0;
+        if (mmc_suspend(dev, sizeof dev)) return -RSVC_EIO;
+        struct stat sb;
+        int pp[2] = { -1, -1 };
+        char rep[4096];
+        size_t rl = 0;
+        int ms_err = 0;
+        pid_t pid = pipe2(pp, O_CLOEXEC) ? -1 : fork();
+        if (pid == 0) { close(pp[0]); cw_child(pp[1], dev, n, kind, name, bytes); }
+        if (pid < 0) ms_err = -RSVC_EIO;
+        else {
+            close(pp[1]);
+            for (;;) {
+                ssize_t k = read(pp[0], rep + rl, sizeof rep - 1 - rl);
+                if (k > 0) { rl += (size_t)k; if (rl >= sizeof rep - 1) break; continue; }
+                if (k < 0 && errno == EINTR) continue;
+                break;
+            }
+            int stw;
+            while (waitpid(pid, &stw, 0) < 0 && errno == EINTR) { }
+        }
+        if (pp[0] >= 0) close(pp[0]);
+        rep[rl] = 0;
+        int rr = mmc_resume();
+        v.ms = (uint32_t)((mono_ns() - t0) / 1000000u);
+        bool done = false;
+        for (char *l = rep; l && *l;) {
+            char *e = strchr(l, '\n');
+            if (e) *e++ = 0;
+            int x = 0;
+            if (sscanf(l, "O %d", &x) == 1 && x >= 0 && (uint32_t)x < n) {
+                char p[320];
+                snprintf(p, sizeof p, "%s/%s/%s", base_dir(), pend_sub(kind[x]), name[x]);
+                if (!stat(p, &sb) && (uint64_t)sb.st_size == bytes[x] && !unlink(p)) { v.files++; v.kb += bytes[x] >> 10; }
+            } else if (sscanf(l, "D %d", &x) == 1) { done = true; v.err = x; }
+            else if (!strncmp(l, "P ", 2)) snprintf(part, sizeof part, "%s", l + 2);
+            else if (sscanf(l, "M %d", &x) == 1) { ms_err = -RSVC_ENODEV; LOGW("ovl", "card write: mount %s: %s", part, strerror(x)); }
+            else if (sscanf(l, "U %d", &x) == 1) { v.err = -x; LOGE("ovl", "card write: umount: %s (nothing counted)", strerror(x)); }
+            else if (sscanf(l, "E %d", &x) == 1) { ms_err = -RSVC_ENODEV; LOGW("ovl", "card write: namespace: %s", strerror(x)); }
+            l = e;
+        }
+        if (!done && !v.err && !ms_err) v.err = -RSVC_EIO;
+        v.failed = n - v.files;
+        LOGI("ovl", "card write -> %s: %u files (%u KB), %u not, err %d, firmware stopped %u ms%s", part, v.files, v.kb,
+             v.failed, (int)v.err, v.ms, rr ? ", device NOT opened again" : "");
+        if (rr) v.err = -RSVC_EIO;
+        if (ms_err && !v.files) return ms_err;
+    }
+    memcpy((void *)(uintptr_t)a, &v, size);
+    return 0;
+}
+
 static int32_t info(uint32_t a)
 {
     if (!rsvc_rd(a, 4)) return -RSVC_EFAULT;
@@ -604,6 +1021,9 @@ static int32_t info(uint32_t a)
     v.volume_db = ov.vol_db;
     v.audio = 1;
     v.presses = ov.presses;
+    v.pend_shots = count_files("Screenshots", ".png");
+    v.pend_videos = count_files("Videos", ".avi");
+    v.card = (uint32_t)mmc_card_kind();
     memcpy((void *)(uintptr_t)a, &v, size);
     return 0;
 }
@@ -653,6 +1073,10 @@ int32_t rsvc_ovl_call(uint32_t op, uint32_t a1, uint32_t a2, uint32_t a3)
     case RSVC_OVL_INFO:      return info(a1);
     case RSVC_OVL_FRAME:     return frame_copy(a1, a2);
     case RSVC_OVL_VOLUME:    return volume((int32_t)a1);
+    case RSVC_OVL_PEND:      return pend_list(a1, a2);
+    case RSVC_OVL_PEND_READ: return pend_read(a1, a2, a3);
+    case RSVC_OVL_PEND_DONE: return pend_done(a1);
+    case RSVC_OVL_CARD_WRITE: return card_write(a1);
     }
     return -RSVC_ENOSYS;
 }

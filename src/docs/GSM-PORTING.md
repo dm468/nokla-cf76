@@ -4,14 +4,16 @@ Scope: the GSM part of el71-native — the virtual SIM card, the virtual GSM cel
 bridge to the host phone's own modem (QMI), call audio and SMS — and how to bring it to another host phone (another
 Nokia KaiOS model such as a 6300 4G, another Nokia 2780 firmware) or to another Siemens firmware.
 It assumes you know the runner (DESIGN.md, README-phone.md). Dates refer to the 2026-12-09 bring-up on a Nokia 2780
-(KaiOS 3.1, QM215/SDM439 modem) with EL71 sw45. History and measurements: STATUS.md (entries "GSM, этап 1..3").
+(KaiOS 3.1, QM215/SDM439 modem) with EL71 sw45.
 
 ## 0. TL;DR
 
-* EL71's own GSM stack (L1 on the ARM, RR/MM/CC/SMS) runs unchanged. It talks to a **fake DSP** inside the runner's
-  DSP stub, which serves a **virtual cell** at block level (23-byte L2 blocks, no radio samples, no channel coding).
-* The cell's network side (LAPDm, location update, call control, SMS relay, USSD) is gsmnet's `vnet.c`; its "far
-  end" is the **modem bridge**: EL71 dials → the host modem dials; host modem rings → EL71 is paged and rings.
+**2026-12-11: the virtual cell (fake DSP `vdsp.c`, LAPDm, TPU frame ordering, `--cell`) was removed.** EL71's GSM now
+runs without L1/L2/RR: a host RR answers MM/CC/SS/SMS at the RR service access point and feeds the L3 network
+(`vnet.inc`) directly; design, message formats and tests: **docs/GSM-HLE.md**. What follows here is still valid for
+the host side (QMI bridge, call audio, KaiOS), the virtual SIM, SMS/USSD/call details and the safety rules; the
+firmware-side DSP/TPU parts and the debugging entries about the cell are kept only as history (marked).
+
 * The bridge speaks **QMI over the Qualcomm IPC router** (`AF_MSM_IPC` = 27), the same transport the vendor RIL
   daemon uses. No AT port, no rild socket is needed.
 * **Speech never passes through EL71**: the host's voice path (modem vocoder ↔ ADSP ↔ codec) is switched on with the
@@ -19,35 +21,20 @@ It assumes you know the runner (DESIGN.md, README-phone.md). Dates refer to the 
 * The virtual SIM answers the firmware's SIM driver API (HLE hooks); its home network is copied from the host modem,
   so EL71 is "at home" on a cell named after the real operator.
 
-Switches: `--sim`, `--cell`, `--modem` (§6). All off by default.
+Switches: `--sim`, `--modem` (§6); GSM is on with either of them (`EL71_GSM=off`: stock stack, no network).
 
-## 1. Data flow and file map
-
-```
- EL71 firmware (sw45)                       runner (host process on the phone)                  host phone
- ┌──────────────┐  shared RAM F6001000      ┌───────────────────────┐   VnBox mailbox   ┌──────────────┐  QMI   ┌───────┐
- │ MMI / CC / MM│  + COM_STATUS F6000024    │ src/gsm/vdsp.c        │ ◄──────────────► │ src/gsm/     │ ◄────► │ modem │
- │ RR / L2      │ ◄──────────────────────► │  fake DSP + cell       │  (CC events,     │  modem.c     │ IPC    │(MPSS) │
- │ L1 (ARM)     │  pipe-0 commands,         │ src/gsm/vnet.inc      │   SMS TPDUs)     │  voicepath.c │ router └───────┘
- │ SIM driver   │  TPU INT0/INT1 (tpu.c)    │  LAPDm/LU/CC/SMS/USSD │                  │ tools/phone/ │
- └──────┬───────┘                           └───────────────────────┘                  │  voice.sh    │──► ALSA mixer +
-        │ HLE slots 284/285                  src/dev/simdd.c → src/gsm/simcard.c        └──────────────┘    PCM 34 (voice)
-        └──────────────────────────────────► (GSM 11.11 card core: gsm-sim-fs.c from pmb887x-emu)
-```
+## 1. File map
 
 | file | role |
 |---|---|
-| `runner/src/gsm/vdsp.c`, `include/vdsp.h` | fake DSP (FC_INIT, CCH_RX/TX, RACH, TCH/F FACCH/SACCH), BCCH/CCCH content, bridge glue (calls, SMS), L1 slot-setter HLE stub |
-| `runner/src/gsm/vnet.inc`, `vnbox.h` | network side of the cell (from gsmnet `dspfake/src/vnet.c`, GPL-2.0+) |
-| `runner/src/gsm/modem.c`, `include/modem.h` | QMI client: status polling, call control, SMS send/ack, event queue |
+| `runner/src/gsm/gsmhle.c`, `gsmrr.c`, `gbstrace.c`, `include/gsmhle.h` | stack cut at the RR SAP (docs/GSM-HLE.md) |
+| `runner/src/gsm/gsmnet.c`, `vnet.inc`, `vnbox.h` | L3 network side (from gsmnet `dspfake/src/vnet.c`, GPL-2.0+) + bridge glue (calls, SMS, USSD) |
+| `runner/src/gsm/modem.c`, `include/modem.h` | QMI client: status polling, call control, SMS send/ack, USSD, event queue |
 | `runner/src/gsm/voicepath.c`, `tools/phone/voice.sh` | host call audio on/off |
 | `runner/src/gsm/simcard.c`, `include/simcard.h`, `gsm-sim-fs.c`, `gsm-test-algorithm.c`, `compat/` | virtual GSM 11.11 card |
 | `runner/src/dev/simdd.c` | HLE of the firmware's SIM driver API |
-| `runner/src/dev/baseband.c` | DSP stub: passes pipe-0 commands and COM_STATUS to vdsp |
-| `runner/src/dev/tpu.c` | TPU frame model incl. INT1 and the in-frame counter the L1 checks |
-| `runner/tests/test_gsm.c` | card + QMI parser tests |
-| `patches/hle.tsv` rows 284–286 | SIM driver hooks, tolerant L1 slot setter |
-| `research/B-insn-sites.tsv` rows flagged `gsm-assert-scan` | assert sites of the L1/RR code (svc 2/3) |
+| `runner/tests/test_gsm.c`, `test_gsmhle.c` | card, QMI parser, RR-SAP tests |
+| `patches/hle.tsv` rows 284/285 (SIM driver), 303–305 (PostMsg, L2 request entries) | |
 
 ## 2. The firmware side (Siemens EL71 sw45)
 
@@ -61,36 +48,9 @@ Everything below is EL71v45-specific; for another Siemens firmware find the equi
 * A card without PIN makes the firmware ask "Please confirm switch on" at every start (normal Siemens behaviour;
   OK continues, no answer = switch-off after ~45 s).
 
-### 2.2 DSP interface used by the fake DSP (EL71 L1, mask ROM 0801)
-* pipe-0 command word `F600100A` (+ args `100C..1018`), the stub acks with `-cmd`.
-* measurements `F6001180..118E`: bit 15 = consumed (the L1 ORs it in). **The L1 accepts a sample only near its AGC
-  target** (word >> 2 ≈ 237 ± 48, RF conversion `A0B227D6`); a constant level elsewhere makes RR lose the cell
-  (repeated FC_INIT). Keep the word at the target (`0x3B4`).
-* FC_INIT (1): busy bits `0x18` in COM_STATUS → FCCH result `10B2..10BA` → SCH result `10C6..10E6`
-  (`10E4/10E6` = BSIC/T1/T2/T3' octets; the FN is taken from the L1's own counters `A8EA29D0`).
-* CCH_RX (7): busy `0x20` → block `11B6..11CC`, status `11B4`. Idle: channel type in args `1016/1018`; dedicated:
-  FN mod 51 in `1006`. CCH_TX (8): uplink block `119A..11B0`. RACH: `1196` = RA, `1190` = 1 (polled per frame).
-* TCH/F (9): uplink block `123A..1250` with `1238` = 1 for FACCH; downlink FACCH `1288..129E` + `1286`/`1282`;
-  SACCH/T `12A4..12BA` + `12A2`. Serving-cell level `1114` drives the EL71 signal bars (`0x41D` = full).
-* Reference for all of it: the real DSP code in pmb887x-emu on qemu's own cell, `-debug-channels log=dsp,io=dsp`
-  (one boot + one call; the qemu cell in relay mode without a relay answers calls itself).
-
-### 2.3 Frame timing (TPU) — the fragile part
-* INT0 = frame start (also the OS tick), INT1 = in-frame interrupt whose handler `A0984E2E` runs the L1's
-  "next-frame actions" (slot `A8EF3F94`, setter `A0A6FD22`).
-* The handler checks the TPU counter (INT1 ≤ c ≤ INT1+900, ≥ 2000 afterwards); the frame code wants
-  `counter + 100 ≤ next INT1`; the frame-handler end guard (`A0984EEA`) wants the counter ≤ `0x876`. The model
-  returns INT1+150 from the INT1 IRQ entry until the next INT0 acknowledge, else a small number.
-* When the host delays the runner's main thread (CPU load, ELF autostart, ringtone, memory trim), frame HISRs can run
-  back to back and the setter would SExit ("slot set twice").
-* Since 2026-12-10 the TPU model delivers frames **in order**: INT0(k) → (the frame code calls the slot setter) →
-  INT1(k) → INT0(k+1), each only after the previous one was acknowledged, queued frames 1 ms apart, nothing dropped
-  (backlog up to 512 frames = 2.4 s). INT1 waits for the setter at most 3 ms after the INT0 ack (idle frames set no
-  slot). Active only while both INT0 and INT1 run with their requests enabled. hle.tsv slot 286 (tolerant setter)
-  stays as a logged safety net (`L1 slot set twice`), and should not trigger any more.
-* The fake DSP's TCH side (TCH blocks, FACCH, SACCH) steps with the **L1's own frame number**, not its own host
-  timer: after a stall the two caught up at different speeds, the SACCH positions drifted, and the L1 dropped the
-  call by radio link timeout ~6 s later (§10.8). Calls now survive 0.15/0.5/1.5 s stalls on the PC.
+### 2.2–2.3 (removed 2026-12-11) DSP block interface and TPU frame timing of the virtual cell
+The fake DSP and the TPU INT0/INT1 frame ordering are gone with the virtual cell; the L1 never runs now (TPU INT1 0,
+no resyncs).
 
 ### 2.4 Instruction census
 L1/RR code that never ran before (no radio) contains ~1400 Thumb asserts (`svc 2/3` before `blx A0C18BC8/C50/C48`)
@@ -144,7 +104,7 @@ pattern. Then adapt the addresses in `simdd.c`, `vdsp.c` (`L1FN`, slot hook), `t
 2. **Bridge status** (`--modem on,log`): log shows `QMI bridge up`, SIM state, PLMN, dBm, masked IMSI/ICCID.
 3. **SIM** (`--sim on,imsi=modem`): EL71 boots without "Insert SIM"; runner log `PowerOnCard … virtual card`,
    APDUs, `home network = the Nokia's`.
-4. **Cell camping** (`--cell on`): `FC_INIT #1` ~6 s after boot, CCH_RX blocks, RACH + LU after the switch-on OK, idle
+4. **Camping** (old: `--cell on`; now automatic at the RR SAP, docs/GSM-HLE.md §8): `FC_INIT #1` ~6 s after boot, CCH_RX blocks, RACH + LU after the switch-on OK, idle
    shows the operator name; stays camped > 2 min (check on the PC first, §7).
 5. **MO call** (test number only, `--modem on,calls,allow=<test number>,voice=<path>`): `EL71 dials`, modem states
    4 → 1 → 5 (alerting) → 3 (conversation), `TCH/F on`, `call audio on`, EL71 shows connected, hang-up both ways.
@@ -236,39 +196,32 @@ pattern. Then adapt the addresses in `simdd.c`, `vdsp.c` (`L1FN`, slot hook), `t
 ## 6. Runner flags and test knobs
 * `--sim off|on[,imsi=modem|15 digits][,adn=modem][,iccid=][,msisdn=][,spn=][,pin=][,file=PATH]` — `file=` keeps
   contacts/SMS/LOCI, `adn=modem` copies the real SIM's contacts (read only) into empty records.
-* `--cell off|on[,plmn=MCCMNC][,lac=][,ci=][,name=][,loop]` — without `plmn=` the cell follows the modem's network;
-  `loop` = no modem, the cell answers every call itself, echoes SMS and plays a pretend USSD network (`*121#` = a
-  menu: `1` balance, `2` a Cyrillic second menu, `0` back/exit; `*122#` = a one-frame menu; any other code = a final
-  answer) (PC tests).
+* `--cell ...`: removed 2026-12-11 (accepted and ignored with a warning, so old start scripts still run).
 * `--modem off|on[,calls][,answer][,sms][,ussd|ussd=CODE[:CODE]][,allow=NUMBER][,voice=PATH][,log][,poll=S]` —
   `allow=` restricts outgoing calls and SMS to one test number (never incoming ones), `ussd=` restricts USSD
   requests to the listed codes (menu answers are not filtered).
-* Env knobs (tests only): `EL71_CELL_LEVEL` (measurement word), `EL71_CELL_RX114` (serving level word 1114),
-  `EL71_CELL_RX114_SWEEP=S:v1,v2,...` (after S s, each value 20 s; 0x041D..0x0402 did not change the bars,
-  0x0200 and lower lost the cell), `EL71_CELL_SIGQ=N` (signal icon value, §5.1b), `EL71_CELL_POWER=N` (RamNet
-  power byte; no effect on the icon), `EL71_DSPA_CMDLOG=1` (all DSP audio commands: volume / hands-free),
-  `EL71_CELL_MT=S` (loop: the cell calls EL71 after S s), `EL71_CELL_USSD_MT=S` (loop: a network-initiated
-  USSD menu after S s), `EL71_CELL_STALL_MS` (stall the main thread at CONNECT),
-  `EL71_DSP_CMDLOG=N` (log DSP commands), `EL71_TPU_TRACE=1`, `EL71_PMIC_REG05`.
+* Env knobs (tests only): `EL71_GSM=off` (stock stack, no network), `EL71_GSM_LOOP=1` (no modem: the L3 network
+  answers every call itself, echoes SMS and plays a pretend USSD network: `*121#` = a menu with `1` balance, `2` a
+  Cyrillic second menu, `0` back/exit; `*122#` a one-frame menu; any other code a final answer),
+  `EL71_GSM_MT=S` (loop: it calls EL71 after S s), `EL71_GSM_USSD_MT=S` (a network-initiated USSD menu),
+  `EL71_GSM_STALL_MS` (stall thread F at CONNECT), `EL71_GBS_TRACE=1|2|3` (GBS message tracer),
+  `EL71_DSPA_CMDLOG=1` (DSP audio commands: volume / hands-free), `EL71_PMIC_REG05`. Scenario command `waitmt [S]`
+  waits for an incoming call to be presented to EL71.
 
 ## 7. PC testing (qemu-arm)
-`tools/run-pc.sh SCENARIO OUT -- --sim on --cell on,plmn=99999,loop` with an image built from the current
+`EL71_GSM_LOOP=1 tools/run-pc.sh SCENARIO OUT -- --sim on` with an image built from the current
 `patches/hle.tsv` (`tools/mkimage.py --out-dir DIR`, run with `IMAGE=DIR/el71-native.bin HLE=<that hle.tsv>`).
 Scenario keys: `lsoft` (confirm switch on, New SMS, Options), digits (`long 2` = the digit in a text editor),
-`star`, `hash`, `green`, `red`. Expect: FC_INIT #1 ~6 s, LU at
-~25 s (after the OK), loop call connects 4 s after dialling, SMS echo arrives ~4 s after sending. Without a modem the
+`star`, `hash`, `green`, `red` (at idle `red` opens EL71's power-off menu: do not press it there). Expect: LU right
+after the switch-on OK, loop call connects 4 s after dialling, SMS echo arrives ~4 s after sending. Without a modem the
 bridge's QMI socket fails cleanly ("no MSM IPC router").
 
 ## 8. Known issues
-* Stalls longer than the 2.4 s frame backlog still lose frames (logged as `INT0 backlog full`).
-* "No network" while the Nokia modem is searching is not shown (the cell stays on the air); the bars drop to 1.
-* Call waiting / a second call / conference are not bridged: a second incoming call during a call is ignored by
-  the cell (the caller hears ringing until the network gives up). Hold/retrieve of the one call is bridged
-  (MANAGE_CALLS sups type 3, not yet tried live).
 * "Please confirm switch on" with a PIN-less card (firmware behaviour).
-* Manual network search lists the cell as "cc… nc…" when the firmware has no name for that PLMN (the idle name comes
-  from MM INFORMATION / EF SPN).
+* RR's other outputs are not emulated: network search list, "No network" while the modem has no service (the bars
+  drop to 1), cell broadcast, NITZ (docs/GSM-HLE.md §8.4).
 * No ACDB calibration for call audio.
+* Call waiting / conference are not bridged (not needed by the user, 2026-12-11).
 
 ## 9. Safety rules for live tests
 * Real calls and SMS cost money and reach real people: only a test number agreed with the phone owner, enforce it
@@ -283,7 +236,7 @@ bridge's QMI socket fails cleanly ("no MSM IPC router").
 Each entry: symptom → log lines → hypotheses dropped → tools → root cause and fix. Log lines are runner log lines
 (`run.log`); `<test number>` stands for the agreed test number.
 
-### 10.1 L1 never searches / camps, then loses the cell
+### (history, virtual cell removed 2026-12-11) 10.1 L1 never searches / camps, then loses the cell
 * Symptom: no `vdsp FC_INIT #1` at all; later FC_INIT came but RR repeated it every few seconds (`FC_INIT #2..#n`),
   the idle screen never showed the operator.
 * Logs: `EL71_DSP_CMDLOG=200` shows pipe-0 commands; with no measurement words only "idle" commands appear. After the
@@ -296,7 +249,7 @@ Each entry: symptom → log lines → hypotheses dropped → tools → root caus
   (−125 dBm) was outside and made RR drop the cell.
 * Fix: measurement words constant at `0x3B4`; bars via `1114` only (`EL71_CELL_LEVEL`, `EL71_CELL_RX114`).
 
-### 10.2 "slot set twice" SExit at a0a6fd32 (TPU frame interrupts)
+### (history, virtual cell removed 2026-12-11) 10.2 "slot set twice" SExit at a0a6fd32 (TPU frame interrupts)
 * Symptom: EL71 stops with a firmware exit at boot under load, on TCH setup, on incoming ring.
 * Logs: `STOP: ... a0a6fd32`, before it `irq` lines with several INT0 in a row; `EL71_TPU_TRACE=1` showed two frame
   HISRs without the INT1 handler between them.
@@ -370,7 +323,7 @@ Each entry: symptom → log lines → hypotheses dropped → tools → root caus
 * Live (2026-12-09): two free balance/info codes gave final answers (150 and 32 characters); the modem answered
   ORIG_USSD with TLV 0x12 (USS info) and 0x16 (UTF-16), then a USSD release indication.
 
-### 10.8 Calls dropped ~6 s after a host stall (frames in order, TCH on the L1 clock)
+### (history, virtual cell removed 2026-12-11) 10.8 Calls dropped ~6 s after a host stall (frames in order, TCH on the L1 clock)
 * Symptom: on the phone, calls dropped when thread F stalled (memory trim, ringtone, ELF start); on the PC the same
   with `EL71_CELL_STALL_MS=150` (stall at CONNECT): `TCH/F off (L1 back to control channels)`, `cell E 03` ~5.7 s
   after the stall; a firmware warning `svc 3 ... at a0b1dda4` (an L1 queue count > 2) right after it.

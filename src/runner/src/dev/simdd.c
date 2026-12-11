@@ -18,6 +18,7 @@
 #include "log.h"
 #include "simcard.h"
 #include "modem.h"
+#include "gsmhle.h"
 #include <time.h>
 
 #define SIMDD          0xA8E35D00u
@@ -137,6 +138,7 @@ static void hle_simdd_power_on(cpu_regs_t *r)
             else LOGW("sim", "adn=modem: the real SIM's phonebook could not be read");
         }
     }
+    if (gsmhle_on()) gsmrr_sim_power_on();      /* EL71_GSM=hle: LOCI = the host RR's cell (gsm/gsmrr.c) */
     uint8_t a[33];
     unsigned n = simcard_reset(a, max && max < sizeof a ? max : sizeof a);
     for (unsigned i = 0; i < n; i++) wr(atr + i, 1, a[i]);

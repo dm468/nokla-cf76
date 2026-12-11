@@ -151,6 +151,15 @@ static struct {
     uint32_t junk[SCCU_IO_SIZE / 4];
 } sccu;
 
+/* power diagnostics: does the firmware try L1 deep sleep (SCCU sleep timer / UC sleep)?  Printed at exit. */
+static uint64_t sccu_n_refen, sccu_n_slpen, sccu_n_ucslp, sccu_max_tdmini;
+static void sccu_stats(void)
+{
+    LOGI("sccu", "sleep use: calibrations %llu, sleep timer starts %llu (longest TDMINI %llu ticks), UC sleep commands %llu",
+         (unsigned long long)sccu_n_refen, (unsigned long long)sccu_n_slpen, (unsigned long long)sccu_max_tdmini,
+         (unsigned long long)sccu_n_ucslp);
+}
+
 static uint32_t sccu_nqtz(void) { uint32_t n = sccu.nqtz & SCCU_NQTZ_NQTZ; return n ? n : 1; }
 static void sccu_freq(void) { sccu.timer_freq = FRTC_HZ / sccu_nqtz(); }
 static uint64_t sccu_counter(bool real)
@@ -247,8 +256,12 @@ static void sccu_write(void *o, uint32_t off, uint32_t val, unsigned size)
             sccu.slpctrl &= ~SCCU_SLPCTRL_SLPEN;
             sccu_active();
         }
-        if ((val & SCCU_SLPCTRL_REFEN) && !(st & SCCU_SLPCTRL_REFEN)) sccu_calibrate();   /* emu: after ~37 ms */
-        if ((val & SCCU_SLPCTRL_SLPEN) && !sccu.enabled) sccu_start_sleep();
+        if ((val & SCCU_SLPCTRL_REFEN) && !(st & SCCU_SLPCTRL_REFEN)) { sccu_n_refen++; sccu_calibrate(); }   /* emu: after ~37 ms */
+        if ((val & SCCU_SLPCTRL_SLPEN) && !sccu.enabled) {
+            sccu_n_slpen++;
+            if (sccu.tdmini > sccu_max_tdmini) sccu_max_tdmini = sccu.tdmini;
+            sccu_start_sleep();
+        }
         if (val & SCCU_SLPCTRL_SLPSTP) {
             sccu.timer_cnt = (uint32_t)sccu_counter(false);
             sccu.start = 0;
@@ -266,6 +279,7 @@ static void sccu_write(void *o, uint32_t off, uint32_t val, unsigned size)
         /* emu completes after 3 RTC cycles (~92 us); here at once: register reads back 0 */
         if (cmd & (SCCU_SCCTRL_UCWUP | SCCU_SCCTRL_SSCRST)) sccu_active();
         else if (cmd & SCCU_SCCTRL_UCSLP) {
+            sccu_n_ucslp++;
             sccu.sccuclksta &= ~(SCCU_SCCUCLKSTA_CPUCLK | SCCU_SCCUCLKSTA_GSMCLK);
             sccu.sccumsta = SCCU_SCCUMSTA_TCXO_OFF;
         }
@@ -580,6 +594,7 @@ static int sys_init(void)
     if (mmio_map(PMB8876_SCU_BASE, SCU_IO_SIZE, &scu_ops, NULL, "scu")) return -1;
     if (mmio_map(PMB8876_CGU_BASE, CGU_IO_SIZE, &cgu_ops, NULL, "cgu")) return -1;
     if (mmio_map(PMB8876_SCCU_BASE, SCCU_IO_SIZE, &sccu_ops, NULL, "sccu")) return -1;
+    at_exit_hook(sccu_stats);
     return 0;
 }
 

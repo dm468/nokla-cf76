@@ -1,5 +1,7 @@
 /* vnet.inc - copied from gsmnet/dspfake/src/vnet.c (GPL-2.0-or-later, ran on a real EL71 2026-11-21/22) and included
- * by vdsp.c.  Changes: MM INFORMATION from the operator name (vn_mm_info, vdsp.c) instead of "Virtual Network".
+ * by gsm/gsmnet.c (until 2026-12-11 by vdsp.c).  Changes: MM INFORMATION from the operator name (vn_mm_info) instead of "Virtual Network";
+ * the type of number of the called/calling party BCD numbers is kept ('+' <-> 0x91, vn_bcd_number_*), up to 20
+ * digits; ALERTING carries progress indicator #8 when the far end's network gives the ring-back in band.
  * Original comment:
  * vnet.c - the dedicated side of the virtual cell (included by vcell.c after bts_qemu.c): LAPDm on SDCCH/4 sub 0
  * with SAPI 0 (RR/MM) and SAPI 3 (SMS). MM: LOCATION UPDATING -> accept + MM INFORMATION (name "Virtual Network"),
@@ -71,7 +73,7 @@ typedef struct {
     uint8_t cc_tev;            /* CT_* at cc_t */
     uint32_t cc_t;
     uint8_t cc_nlen;
-    char cc_num[13];           /* MO: called number, MT: calling number */
+    char cc_num[VNB_NUM_MAX];  /* MO: called number, MT: calling number (['+'] digits, see vnbox.h) */
     bool tch;                  /* the phone is on our TCH/F (vcell.c makes the TCH bursts) */
     bool tch_go;               /* ASSIGNMENT COMMAND went out on the SDCCH: switch after that block */
     uint8_t facch_n;           /* FACCH blocks since the last LAPDm frame (pacing, see vn_facch_tx) */
@@ -341,7 +343,7 @@ static void vn_l3_mm_rr(VNet *n, const uint8_t *m, size_t len) {
         gsm_bts_encode_lai(&acc[2]);
         n->mode = VN_LU;
         vn_queue(n, 0, acc, sizeof(acc));
-        vn_mm_info(n);                                    /* network name (vdsp.c: the real operator) */
+        vn_mm_info(n);                                    /* network name (gsmnet.c: the real operator) */
         vn_release(n);
     } else if (pd == GSM48_PD_MM && mt == 0x24) {           /* CM SERVICE REQUEST */
         static const uint8_t acc[] = { GSM48_PD_MM, 0x21 };
@@ -535,18 +537,73 @@ static void vn_cc_assign(VNet *n) {
         vn_queue(n, 0, ac, sizeof(ac));
 }
 
+/* (el71-native) GSM 04.08 10.5.4.7 / 10.5.4.9 called / calling party BCD number, IE contents (after the length):
+ * octet 3 = ext bit + type of number + numbering plan, [octet 3a when ext = 0: presentation/screening], BCD digits
+ * (low nibble first, 0xF filler).  Text form: ['+'] digits "0-9*#abc"; '+' <-> type international (0x91), anything
+ * else is sent as 0x81 (unknown, ISDN plan) and read back without '+'.  No country or prefix rules; at most
+ * VNB_NUM_DIGITS digits.  encode returns the IE contents length (octet 3 + BCD), decode the text length. */
+unsigned vn_bcd_number_encode(const char *num, unsigned len, uint8_t *out, unsigned max) {
+    static const char dig[] = "0123456789*#abc";
+    unsigned o = 0, nd = 0, i = 0;
+    uint8_t half = 0;
+    if (max < 1)
+        return 0;
+    if (len && num[0] == '+') {
+        out[o++] = 0x91;
+        i = 1;
+    } else {
+        out[o++] = 0x81;
+    }
+    for (; i < len && nd < VNB_NUM_DIGITS; i++) {
+        char ch = num[i] >= 'A' && num[i] <= 'C' ? (char) (num[i] + 32) : num[i];
+        const char *c = ch ? strchr(dig, ch) : NULL;
+        if (!c)
+            continue;                                       /* not a BCD digit */
+        uint8_t d = (uint8_t) (c - dig);
+        if (nd & 1) {
+            out[o++] = (uint8_t) (half | d << 4);
+        } else {
+            if (o >= max)
+                break;
+            half = d;
+        }
+        nd++;
+    }
+    if (nd & 1)
+        out[o++] = (uint8_t) (half | 0xF0);
+    return o;
+}
+
+unsigned vn_bcd_number_decode(const uint8_t *v, unsigned l, char *out, unsigned max) {
+    unsigned k = 1, o = 0, nd = 0;
+    if (l < 1 || max < 1)
+        return 0;
+    if (!(v[0] & 0x80))
+        k = 2;                                              /* octet 3a follows */
+    if (((v[0] >> 4) & 7) == 1)
+        out[o++] = '+';
+    for (; k < l; k++) {
+        uint8_t d[2] = { (uint8_t) (v[k] & 15), (uint8_t) (v[k] >> 4) };
+        for (int j = 0; j < 2; j++)
+            if (d[j] < 15 && o < max && nd < VNB_NUM_DIGITS) {
+                out[o++] = "0123456789*#abc"[d[j]];
+                nd++;
+            }
+    }
+    return nd ? o : 0;                                      /* no digits: no number (not a bare '+') */
+}
+
 /* PAGING RESPONSE for an MT call: SETUP (speech, full rate; calling party number) */
 static void vn_cc_mt_setup(VNet *n) {
-    uint8_t ie[4 + 3 + 7], o = 0, i;
+    uint8_t ie[3 + 2 + 1 + VNB_NUM_DIGITS / 2], o = 0;
     n->cc_ti = 0x00;                                        /* network TI 0, flag 0: the MS answers with 0x8. */
     ie[o++] = 0x04; ie[o++] = 1; ie[o++] = 0xA0;            /* bearer capability: speech, full rate only */
-    if (n->cc_nlen) {
-        uint8_t nb = (uint8_t) ((n->cc_nlen + 1) / 2);
-        ie[o++] = 0x5C; ie[o++] = (uint8_t) (1 + nb); ie[o++] = 0x81;   /* calling party: unknown / ISDN */
-        for (i = 0; i < nb; i++) {
-            uint8_t lo = (uint8_t) (n->cc_num[2 * i] - '0');
-            uint8_t hi = 2 * i + 1 < n->cc_nlen ? (uint8_t) (n->cc_num[2 * i + 1] - '0') : 15;
-            ie[o++] = (uint8_t) ((lo & 15) | hi << 4);
+    if (n->cc_nlen) {                                       /* calling party: 0x91 international / 0x81 */
+        unsigned k = vn_bcd_number_encode(n->cc_num, n->cc_nlen, &ie[o + 2], (unsigned) sizeof(ie) - o - 2);
+        if (k > 1) {
+            ie[o++] = 0x5C;
+            ie[o++] = (uint8_t) k;
+            o = (uint8_t) (o + k);
         }
     }
     vn_cc_send(n, 0x05, ie, o);
@@ -603,15 +660,8 @@ static void vn_l3_cc(VNet *n, const uint8_t *m, size_t len) {
             }
             if (i + 1 >= len || i + 2 + m[i + 1] > len)
                 break;
-            if (iei == 0x5E && m[i + 1] >= 2) {             /* called party BCD number */
-                size_t k;
-                for (k = i + 3; k < i + 2 + m[i + 1] && n->cc_nlen < sizeof(n->cc_num); k++) {
-                    uint8_t d[2] = { (uint8_t) (m[k] & 15), (uint8_t) (m[k] >> 4) };
-                    for (int j = 0; j < 2 && n->cc_nlen < sizeof(n->cc_num); j++)
-                        if (d[j] < 15)
-                            n->cc_num[n->cc_nlen++] = "0123456789*#abc"[d[j]];
-                }
-            }
+            if (iei == 0x5E && m[i + 1] >= 2)               /* called party BCD number (TON kept: '+') */
+                n->cc_nlen = (uint8_t) vn_bcd_number_decode(&m[i + 2], m[i + 1], n->cc_num, sizeof(n->cc_num));
             i += 2 + m[i + 1];
         }
         vn_cc_send(n, 0x02, 0, 0);                          /* CALL PROCEEDING */
@@ -716,7 +766,11 @@ static void vn_cc_far(VNet *n, uint8_t ev, uint8_t cause, const char *num, uint8
             break;
         case VNB_CC_ALERT:
             if (n->cc == CC_MO_PROC) {
-                vn_cc_send(n, 0x01, 0, 0);                  /* ALERTING (the phone plays its own ring-back) */
+                /* ALERTING: the phone plays its own ring-back; with cause 1 (remote alerting: the network's
+                 * ring-back / announcement in band) progress indicator #8 (GSM coding, public network, in-band
+                 * information available) so it listens to the line instead */
+                static const uint8_t pi8[] = { 0x1E, 2, 0xE2, 0x88 };
+                vn_cc_send(n, 0x01, cause == 1 ? pi8 : 0, cause == 1 ? sizeof(pi8) : 0);
                 n->cc = CC_MO_DELIV;
             }
             break;
@@ -739,7 +793,7 @@ static void vn_cc_poll(VNet *n) {
     while (b->dn_r != b->dn_w) {
         const VnbCc *e = &b->dn[b->dn_r % VNB_CC_N];
         uint8_t ev = e->ev, cause = e->cause, len = e->len < sizeof(e->num) ? e->len : sizeof(e->num);
-        char num[13];
+        char num[VNB_NUM_MAX];
         memcpy(num, e->num, len);
         b->dn_r = (uint8_t) (b->dn_r + 1);
         if (ev != VNB_CC_SETUP && !n->cc_bridge)

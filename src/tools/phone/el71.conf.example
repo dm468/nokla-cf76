@@ -1,0 +1,46 @@
+# EL71 settings: copy to /data/local/el71n/el71.conf, uncomment what you need.
+# One EL71_NAME=value per line; applied at the next EL71 start.
+
+# Nokia "Menu" key: overlay (default: game overlay if installed, else left soft key) | lsoft | music
+#EL71_MENU_KEY=lsoft
+
+# Xbox gamepad: 0 = off; seconds the backlight stays on after pad input (0 = off)
+#EL71_PAD=0
+#EL71_PAD_LIGHT_S=30
+# left stick also moves like the d-pad: 0 = off
+#EL71_PAD_STICK=0
+# key map, e.g. A=OK,B=RSOFT,LB=VOL_DOWN (or a file: /data/local/el71n/pad.map)
+#EL71_PAD_MAP=
+
+# EL71 Bluetooth: off = no Bluetooth in EL71 (KaiOS keeps the controller)
+#EL71_BT=off
+
+# Internet for EL71 apps: 0 = off
+#EL71_NET=0
+
+# Java: side volume keys change the game's volume while a Java game is shown: 0 = off
+#EL71_JAVA_VOLKEYS=0
+
+# Camera picture rotation: 0 / 90 / 180 / 270
+#EL71_CAM_ROT=90
+# Camera photo at the largest size (1280x1024 in the EL71 settings): the EL71 saves the Nokia camera's own full-size
+# JPEG (2592x1944, hardware encoder) as its imgNNN.jpg, in the folder set in the EL71 camera settings.
+# 0 = the EL71 encodes its 1280x1024 picture itself (as a real EL71); JPEG quality of the Nokia picture
+#EL71_CAM_FULL=0
+#EL71_CAM_FULL_Q=95
+
+# GPU path / ELF sound path / runner services for ELFs: 0 = off
+#EL71_GPU=0
+#EL71_PCMOUT=0
+#EL71_RSVC=0
+
+# Overlay screenshots/videos folder on the Nokia
+#EL71_OVL_DIR=/data/media/0/EL71
+
+# Memory card 4:\ as Linux files (runner dev/mmc_fs.c): the firmware's file operations on 4:\ go straight to the
+# card's FAT partition mounted by the kernel's vfat (private mount namespace of the runner's helper "el71-sdfs";
+# synced + unmounted when EL71 exits or the runner dies).  Default on.  0 = emergency fallback: the firmware's own
+# card driver + FAT over the emulated card (no HLE, slow).  Format card in EL71 is refused in Linux file mode.
+#EL71_MMC_FS=0
+# log every 4:\ file operation of the firmware (debug)
+#EL71_MMC_FS_LOG=1

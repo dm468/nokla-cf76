@@ -7,6 +7,7 @@
  *   shot NAME           DIR/NN-NAME.png of the latest frame (NN = shot counter, like run.py)
  *   flip open|close     slider/flip switch (input.h switch_event SW_SLIDER, 1 = open)
  *   waitframe [S]       wait for the next display_frame_done (default 10 s, real time)
+ *   waitmt [S]          EL71_GSM=hle: wait until an incoming call is presented to EL71 (default 60 s)
  *   log TEXT            write TEXT to the runner log
  *   peek ADDR [N]       log N (default 16, <= 64) bytes of guest memory at hex ADDR (debugging)
  *   quit [CODE]         stop the runner (end of file = quit 0)
@@ -108,6 +109,15 @@ static void *scn_thread(void *arg)
         }
         LOGI("scn", "[%.1fs] line %d: %s%s%s%s%s", at, line, w[0], w[1] ? " " : "", w[1] ? w[1] : "", w[2] ? " " : "", w[2] ? w[2] : "");
         if (!strcmp(w[0], "wait")) wait_s(w[1] ? atof(w[1]) : 1);
+        else if (!strcmp(w[0], "waitmt")) {      /* EL71_GSM=hle: until an incoming call is presented (or S s) */
+            extern unsigned gsmrr_mt_setups(void) __attribute__((weak));
+            static unsigned seen;
+            uint64_t end = host_now_ns() + (uint64_t)((w[1] ? atof(w[1]) : 60) * 1e9);
+            while (host_now_ns() < end && !(gsmrr_mt_setups && gsmrr_mt_setups() > seen)) wait_s(0.2);
+            if (gsmrr_mt_setups) seen = gsmrr_mt_setups();
+            if (host_now_ns() >= end) { LOGW("scn", "waitmt: timeout, no incoming call: scenario ends here"); code = 4; break; }
+            LOGI("scn", "waitmt: incoming call presented");
+        }
         else if (!strcmp(w[0], "key") || !strcmp(w[0], "long")) {
             int c = key_or_warn(w[1], line);
             if (c < 0) continue;

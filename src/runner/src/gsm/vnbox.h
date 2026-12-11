@@ -22,7 +22,10 @@ enum { VNB_MT_NONE, VNB_MT_PAGING, VNB_MT_DELIVERED, VNB_MT_FAILED };
 /* call control between the cell and the bridge (stage 5a): event rings, single writer / single reader each.
  * Writer: if (uint8_t)(w - r) < VNB_CC_N, fill e[w % VNB_CC_N], then w++. Reader: while (r != w) take e[r % N], r++.
  * up = cell -> bridge (this phone's side of the call), dn = bridge -> cell (the far end).
- * SETUP: num = called number (up) / calling number (dn); DISC: cause (GSM 04.08 cause value, e.g. 16 normal). */
+ * SETUP: num = called number (up) / calling number (dn); DISC: cause (GSM 04.08 cause value, e.g. 16 normal).
+ * (el71-native) num: ASCII digits (0-9 * # a b c), a leading '+' = type of number international (BCD TON/NPI 0x91;
+ * without it 0x81 unknown/ISDN), up to VNB_NUM_DIGITS digits (the GSM 04.08 called/calling party IE limit).
+ * ALERT: cause = 1 when the far end's network gives the ring-back / announcement in band (remote alerting). */
 #define VNB_CC_N 4
 #define VNB_TR_N 16
 #define VNB_SP_N 64             /* downlink speech ring: 64 frames = 1.28 s */
@@ -30,9 +33,11 @@ enum { VNB_MT_NONE, VNB_MT_PAGING, VNB_MT_DELIVERED, VNB_MT_FAILED };
 #define VNB_SU_N 32             /* uplink speech ring: this phone's encoded speech, 32 frames = 640 ms */
 enum { VNB_CC_SETUP = 1, VNB_CC_ALERT, VNB_CC_CONNECT, VNB_CC_DISC,
        VNB_CC_DTMF_START, VNB_CC_DTMF_STOP, VNB_CC_HOLD, VNB_CC_RETRIEVE };   /* (el71-native) DTMF: num[0] = the digit (IA5), up ring only */
+#define VNB_NUM_DIGITS 20
+#define VNB_NUM_MAX (VNB_NUM_DIGITS + 1)   /* digits + an optional leading '+' */
 typedef struct {
     uint8_t ev, cause, len;
-    char num[13];              /* ASCII digits, len of them */
+    char num[VNB_NUM_MAX];     /* ['+'] ASCII digits, len chars (no NUL) */
 } VnbCc;
 
 /* bridge mailbox; a writer fills the data first and bumps its seq last, the reader copies and sets its ack = seq */

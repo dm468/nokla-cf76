@@ -44,6 +44,8 @@ typedef struct modem_call {
     char number[33];                /* remote party (may be empty: withheld) */
     uint8_t pi;                     /* presentation indicator: 0 allowed, 1 restricted, 2 unavailable */
     uint16_t end_reason;            /* QMI call end reason of an ending call (0 = none given) */
+    uint8_t alerting;               /* QMI alerting type + 1: 0 not given, 1 local (the phone makes the ring-back),
+                                       2 remote (ring-back / announcement from the network, in band) */
 } modem_call_t;
 
 /* QMI VOICE call end reason -> GSM 04.08 CC cause for EL71's DISCONNECT, *name = its name (for the log) */
@@ -69,6 +71,7 @@ typedef struct modem_event {
 } modem_event_t;
 
 void modem_get_status(modem_status_t *out);
+int qmi_parse_sig_info(const uint8_t *p, size_t n, modem_status_t *s);   /* NAS 0x4F (tests) */
 /* pop one event (status change / call list change / incoming SMS); false = none */
 bool modem_poll_event(modem_event_t *ev);
 
@@ -108,6 +111,8 @@ unsigned qmi_put_tlv(uint8_t *p, uint8_t type, const void *v, unsigned len);
 void qmi_parse_serving_system(const uint8_t *p, size_t n, modem_status_t *s);
 void qmi_parse_plmn_name(const uint8_t *p, size_t n, modem_status_t *s);
 void qmi_parse_card_status(const uint8_t *p, size_t n, modem_status_t *s);
+/* call list: info_tlv {n, {id, state, type, dir, mode, mpty, als}}, num_tlv {n, {id, pi, len, number}}, and the
+ * alerting type at num_tlv + 2 {n, {id, type}} (indication 0x01/0x10/0x12, GET_ALL_CALL_INFO 0x10/0x11/0x13) */
 int  qmi_parse_calls(const uint8_t *p, size_t n, uint8_t info_tlv, uint8_t num_tlv, modem_call_t *c, int max);
 int  qmi_parse_mt_sms(const uint8_t *p, size_t n, uint32_t *tid, uint8_t *ack_needed, uint8_t *pdu, unsigned *len);
 int  modem_bars(int rssi_dbm);

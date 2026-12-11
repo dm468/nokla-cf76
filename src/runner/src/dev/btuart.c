@@ -107,18 +107,33 @@ static void pad_acl(const uint8_t *a, unsigned n)
 static const btpad_io_t pad_io = { pad_cmd, pad_acl };
 
 /* ------------------------------------------------------------------ host -> guest queue */
+bool pm_lean_ticks(void);
 static void q_put(const uint8_t *b, unsigned n)
 {
     pthread_mutex_lock(&q_mu);
     if (q_n + n <= sizeof q) { memcpy(q + q_n, b, n); q_n += n; }
     else LOGW("bt", "rx queue full, %u bytes dropped", n);
     pthread_mutex_unlock(&q_mu);
+    if (u.tick && pm_lean_ticks()) htimer_post(u.tick);   /* power: F drains it now (the tick runs at 1 ms only while data moves) */
+}
+
+/* power: 1 ms drain while anything is queued or waits in the FIFO, else a 100 ms safety tick (q_put posts the
+ * tick from the reader thread, so idle BT costs 10 wake-ups/s instead of 1000) */
+#define BT_TICK_FAST_NS 1000000ull
+#define BT_TICK_IDLE_NS 100000000ull
+bool pm_lean_ticks(void);
+static uint64_t tick_period;
+static void tick_rate(bool busy)
+{
+    uint64_t p = busy || !pm_lean_ticks() ? BT_TICK_FAST_NS : BT_TICK_IDLE_NS;   /* GSM on: as before */
+    if (p != tick_period) { tick_period = p; htimer_periodic(u.tick, p); }
 }
 
 /* link state for the Nokia outer-display status screen (sublcd.c): ACL handles from Connection Complete /
  * Disconnection Complete events, chip "on" from the BTSB script start (FF36) while the USART baud generator runs */
 static uint16_t acl_h[8];
 static volatile int acl_n, chip_up;
+int bt_links(void) { return acl_n > 0; }   /* power (dev/pm.c): a Bluetooth link is up */
 
 static void track_links(const uint8_t *e, unsigned n)
 {
@@ -456,6 +471,10 @@ static void tick(void *o)
     }
     if (moved) u.rx_bytes += moved;
     if (u.rx_n) rx_update();
+    pthread_mutex_lock(&q_mu);
+    bool busy = q_n || u.rx_n || fake_inq_end;
+    pthread_mutex_unlock(&q_mu);
+    tick_rate(busy);
 }
 
 static uint32_t u_read(void *o, uint32_t off, unsigned size)
@@ -619,7 +638,7 @@ static int bt_init(void)
     if (backend == 1 && btpad_init(&pad_io)) btpad_start();   /* bonded BLE gamepad (EL71_PAD) */
     if (backend) {
         u.tick = htimer_new("bt", tick, NULL);
-        htimer_periodic(u.tick, 1000000ull);
+        tick_rate(true);
     }
     LOGI("bt", "USART1 BT bridge: backend %s", backend == 1 ? "smd (Pronto)" : backend == 2 ? "fake" : "none");
     return 0;

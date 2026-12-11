@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <time.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
@@ -168,7 +169,7 @@ int evdev_feed(int role, unsigned code, int value, uint64_t now)
 
 /* ---------------- devices ---------------- */
 #define MAXDEV 8
-static struct evdev_dev { int fd, role, grabbed; char path[64], name[64]; } devs[MAXDEV];
+static struct evdev_dev { int fd, role, grabbed, ep; char path[64], name[64]; } devs[MAXDEV];
 static int ndev;
 
 static int bit_set(const uint8_t *bits, unsigned n) { return (bits[n / 8] >> (n % 8)) & 1; }
@@ -224,19 +225,33 @@ static void add_dev(const char *path)
 static void drop_dev(int i, const char *why)
 {
     LOGW("evdev", "%s \"%s\": %s, closed", devs[i].path, devs[i].name, why);
-    close(devs[i].fd);
+    close(devs[i].fd);           /* also leaves the epoll set */
     devs[i].fd = -1;
+    devs[i].ep = 0;
 }
 
+void pm_activity(const char *why);
+
+/* epoll with EPOLLWAKEUP (power, dev/pm.c): while a key / flip event that woke the suspended system waits to be
+ * read, the kernel keeps a wakeup source for this reader, so the system cannot suspend again before the key reaches
+ * EL71 (needs CAP_BLOCK_SUSPEND: root; ignored otherwise) */
 static void *evdev_thread(void *arg)
 {
     (void)arg;
-    struct pollfd p[MAXDEV];
     uint64_t fired_at = 0;
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) { LOGE("evdev", "epoll_create1: %s", strerror(errno)); return NULL; }
     for (;;) {
-        int n = 0, map_i[MAXDEV];
+        int n = 0;
         for (int i = 0; i < ndev; i++)
-            if (devs[i].fd >= 0) { p[n].fd = devs[i].fd; p[n].events = POLLIN; p[n].revents = 0; map_i[n++] = i; }
+            if (devs[i].fd >= 0) {
+                n++;
+                if (!devs[i].ep) {
+                    struct epoll_event ev = { .events = EPOLLIN | EPOLLWAKEUP, .data.u32 = (uint32_t)i };
+                    if (epoll_ctl(ep, EPOLL_CTL_ADD, devs[i].fd, &ev) == 0) devs[i].ep = 1;
+                    else LOGW("evdev", "%s: epoll_ctl: %s", devs[i].path, strerror(errno));
+                }
+            }
         int to = -1;
         uint64_t now = host_now_ns();
         if (!fired && evdev_tick(now, &to)) fired_at = now;
@@ -250,18 +265,23 @@ static void *evdev_thread(void *arg)
             to = 200;
         }
         if (n == 0 && to < 0) to = 1000;
-        int r = poll(p, n, to);
-        if (r < 0 && errno != EINTR) { LOGE("evdev", "poll: %s", strerror(errno)); return NULL; }
+        struct epoll_event evs[MAXDEV];
+        int r = epoll_wait(ep, evs, MAXDEV, to);
+        if (r < 0 && errno != EINTR) { LOGE("evdev", "epoll_wait: %s", strerror(errno)); return NULL; }
         if (r <= 0) continue;
-        for (int j = 0; j < n; j++) {
-            struct evdev_dev *d = &devs[map_i[j]];
-            if (p[j].revents & (POLLERR | POLLHUP | POLLNVAL)) { drop_dev(map_i[j], "hangup"); continue; }
-            if (!(p[j].revents & POLLIN)) continue;
+        pm_activity("key");                           /* before the read: the kernel's wakeup source still holds */
+        for (int j = 0; j < r; j++) {
+            int i = (int)evs[j].data.u32;
+            if (i < 0 || i >= ndev) continue;
+            struct evdev_dev *d = &devs[i];
+            if (d->fd < 0) continue;
+            if (evs[j].events & (EPOLLERR | EPOLLHUP)) { drop_dev(i, "hangup"); continue; }
+            if (!(evs[j].events & EPOLLIN)) continue;
             struct input_event ev[32];
             ssize_t k = read(d->fd, ev, sizeof ev);
             if (k < 0) {
                 if (errno == EAGAIN || errno == EINTR) continue;
-                drop_dev(map_i[j], strerror(errno));
+                drop_dev(i, strerror(errno));
                 continue;
             }
             now = host_now_ns();

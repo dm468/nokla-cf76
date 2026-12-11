@@ -1,4 +1,4 @@
-# INTEGRATION stability run (tools/integ-phone-test.sh integ-long.inj NAME 2400): user launch path (el71d /start),
+# INTEGRATION stability run (tools/integ-phone-test.sh integ-long.inj NAME 2400): user launch path (el71.sh start, as the KaiOS app),
 # ~30 min of navigation: menus, settings-like submenus, media player, browser bookmark (internet), long '#'
 # (long '*' = Silent toggle -> vibra), flip close/open; then EL71 switch-off with the red key.  Keypad lock (kept in
 # user.work): released by holding '#' once after boot; afterwards the run never sits in idle (auto keylock) - pauses dwell in the main menu.

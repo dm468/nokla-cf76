@@ -1,5 +1,5 @@
 #!/bin/sh
-# integ-phone-test.sh INJ OUTNAME [MAX_S] — INTEGRATION run (copy of m2l-phone-test.sh, longer) on the phone (run under flock .phone.lock):
+# integ-phone-test.sh INJ OUTNAME [MAX_S] — INTEGRATION run on the phone (run under flock .phone.lock):
 # start the evinj test keyboard with scn/INJ (waits for the runner log), then start EL71 mode EXACTLY as the KaiOS
 # app does (the api-daemon service El71 runs this line through su; el71d is gone), wait until KaiOS is back (the scenario switches EL71
 # off with the red key), pull logs + fb0 read-backs to out/phone-OUTNAME/.

@@ -25,6 +25,7 @@ xbox_hook_fn input_get_xbox_hook(void) { return xbox_hook; }
 void input_set_ovl_alive(ovl_alive_fn fn) { ovl_alive = fn; }
 ovl_alive_fn input_get_ovl_alive(void) { return ovl_alive; }
 
+void input_wake(void);
 static void push(int kind, int code, int val)
 {
     while (__atomic_exchange_n(&q_lock, 1, __ATOMIC_ACQUIRE)) ;
@@ -34,7 +35,12 @@ static void push(int kind, int code, int val)
         __atomic_store_n(&q_head, h + 1, __ATOMIC_RELEASE);
     } else LOGW("input", "queue full, event dropped");
     __atomic_store_n(&q_lock, 0, __ATOMIC_RELEASE);
+    input_wake();
 }
+
+/* power: a queued event wakes the consumer at once (dev/keypad.c posts its poll timer to thread F), so F does not
+ * have to drain the queue every 10 ms; weak no-op without a keypad model */
+__attribute__((weak)) void input_wake(void) {}
 
 void key_event(int code, int down) { push(0, code, down); }
 void switch_event(int sw, int state) { push(1, sw, state); }

@@ -280,6 +280,7 @@ static struct {
     int mirror, fps, bl_cur, bench;     /* mirror mode: frame limit, backlight value written last, EL71_SUBLCD_BENCH */
     volatile int exiting;
     volatile int flip_closed;
+    volatile int ringing;                  /* EL71_GSM=hle: an incoming call rings: stay lit (sublcd_ring) */
     uint16_t canvas[SUBLCD_W * SUBLCD_H];
     uint16_t src[LCD_W * LCD_H];        /* mirror: EL71 frame snapshot */
     sublcd_info_t shown;
@@ -327,6 +328,10 @@ static void poke(char c)
 }
 
 void sublcd_key(void) { poke('k'); }
+/* GSM (gsm/gsmrr.c): an incoming call rings (1: on and kept on) / stopped ringing (0: normal timeout from now);
+ * an incoming SMS wakes it like a key */
+void sublcd_ring(int on) { s.ringing = on; poke('k'); }
+void sublcd_sms(void) { poke('k'); }
 void sublcd_flip(int closed) { s.flip_closed = closed; poke(closed ? 'c' : 'o'); }
 
 static void gather(sublcd_info_t *in)
@@ -551,8 +556,8 @@ static void *sublcd_thread(void *arg)
             if (!s.lit) set_lit(1, c ? "charger plugged" : "charger unplugged");
             off_at = now + on_ns;
         }
-        if (key) {
-            if (!s.lit) set_lit(1, "key");
+        if (key || s.ringing) {
+            if (!s.lit) set_lit(1, s.ringing ? "incoming call" : "key");
             off_at = now + on_ns;
         }
         if (s.lit && now >= off_at) { set_lit(0, "timeout"); continue; }
@@ -651,9 +656,9 @@ static void *mirror_thread(void *arg)
             else mirror_power(0, "flip open", &seen);
         }
         if (!closed) { poll(&p, 1, 1000); continue; }
-        if (key) {
+        if (key || s.ringing) {
             off_at = now + on_ns;
-            if (!s.lit) { mirror_power(1, "key", &seen); last_push = host_now_ns(); }
+            if (!s.lit) { mirror_power(1, s.ringing ? "incoming call" : "key", &seen); last_push = host_now_ns(); }
         }
         if (s.lit && now >= off_at) { mirror_power(0, "timeout", &seen); continue; }
         if (!s.lit) { poll(&p, 1, 1000); continue; }

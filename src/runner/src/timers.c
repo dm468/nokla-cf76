@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <time.h>
 #include "timers.h"
 #include "log.h"
@@ -13,7 +14,8 @@ struct htimer {
     void *opaque;
     uint64_t deadline, period;
     bool active;
-    uint64_t fired;
+    uint64_t fired, mon_fired;
+    volatile int posted;        /* htimer_post() from another thread: run cb at F's next safe point */
     struct htimer *next_all;
 };
 static htimer_t *all;
@@ -21,6 +23,9 @@ static htimer_t *all;
 /* M1-T5: --vtime time base (irqdeliver.c) and "deadline list changed" notification for thread H */
 uint64_t vtime_now_ns(void);
 __attribute__((weak)) void timers_on_change(void) {}
+/* power: wake thread F from another thread (irqdeliver.c: kick flag + SIGRTMIN); weak no-op for unit tests */
+__attribute__((weak)) void timers_wake_f(void) {}
+static volatile int posted_any;
 
 uint64_t host_now_ns(void)
 {
@@ -77,10 +82,22 @@ uint64_t timers_next_deadline(void)
     return d;
 }
 
+void htimer_post(htimer_t *t)
+{
+    __atomic_store_n(&t->posted, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&posted_any, 1, __ATOMIC_SEQ_CST);
+    timers_wake_f();
+}
+
+bool timers_posted(void) { return __atomic_load_n(&posted_any, __ATOMIC_SEQ_CST) != 0; }
+
 int timers_run_due(void)
 {
     uint64_t now = host_now_ns();
     int n = 0;
+    if (__atomic_exchange_n(&posted_any, 0, __ATOMIC_SEQ_CST))
+        for (htimer_t *t = all; t; t = t->next_all)
+            if (__atomic_exchange_n(&t->posted, 0, __ATOMIC_SEQ_CST)) { t->fired++; n++; t->cb(t->opaque); }
     for (htimer_t *t = all; t; t = t->next_all) {
         if (!t->active || t->deadline > now) continue;
         if (t->period) t->deadline += t->period;   /* keeps phase; a late timer fires again on the next call */
@@ -91,4 +108,22 @@ int timers_run_due(void)
     }
     if (n) timers_on_change();
     return n;
+}
+
+/* power census (EL71_TIMER_STATS=1, irqdeliver.c monitor): the busiest timers since the last call */
+int timers_census(char *buf, int len, double secs)
+{
+    int o = 0;
+    buf[0] = 0;
+    for (int k = 0; k < 8; k++) {
+        htimer_t *best = NULL;
+        uint64_t bn = 0;
+        for (htimer_t *t = all; t; t = t->next_all)
+            if (t->fired - t->mon_fired > bn) { bn = t->fired - t->mon_fired; best = t; }
+        if (!best) break;
+        if (o < len) o += snprintf(buf + o, (size_t)(len - o), "%s%s %.0f/s", o ? ", " : "", best->name, bn / secs);
+        best->mon_fired = best->fired;
+    }
+    for (htimer_t *t = all; t; t = t->next_all) t->mon_fired = t->fired;
+    return o;
 }

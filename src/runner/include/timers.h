@@ -21,6 +21,12 @@ void htimer_stop(htimer_t *t);
 bool htimer_active(const htimer_t *t);
 void htimer_free(htimer_t *t);
 
+/* Any thread: run t's callback on thread F at its next safe point (wakes F: idle waits end).  The timer's own
+ * deadline is not changed.  Lets devices with host reader threads block instead of polling with a short tick. */
+void htimer_post(htimer_t *t);
+bool timers_posted(void);
+int  timers_census(char *buf, int len, double secs);   /* "name N/s, ..." busiest timers since the last call */
+
 uint64_t timers_next_deadline(void);   /* UINT64_MAX if none */
 int  timers_run_due(void);             /* thread F only; returns callbacks run */
 /* Periodic timers that fell behind fire once per call and keep their phase (ticks accumulate, no loss). */
