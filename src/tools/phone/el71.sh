@@ -39,14 +39,22 @@ if [ -f $P/el71.conf ]; then
         esac
     done < $P/el71.conf
 fi
-# extra ELF/Java heap outside the firmware's 16 MB (runner dev/exthp.c; the image must carry patches/exthp.tsv rows):
-# one pool of at most 87 MB (two windows 47 + 40 MB); the Java heap is one block of it (<= 45 MB, window 1).
-# Split in $P/mem.conf (MEM_ELF, MEM_JAVA in MB; 'card mem set ELF JAVA', app «Доп. ОЗУ»), default 86 + 0 (Java keeps its own 3.5 MB heap);
-# the file $P/NO_EXTHEAP (or EL71_EXTHEAP_MB=0) turns it off
-MEM_ELF=86; MEM_JAVA=0
+# extra ELF/Java heap outside the firmware's 16 MB (runner dev/exthp.c; README-phone.md «Память для эльфов»).
+# EL71_EXTHEAP_MODE (el71.conf): big (default) = ELFs get all free Nokia RAM minus EL71_EXTHEAP_RESERVE_MB (48) for
+# Linux, EL71_EXTHEAP_MB is only the on switch there (87 = size if the runner has to fall back to the windows), an
+# optional cap EL71_EXTHEAP_MAX_MB; windows = the old pool of at most 87 MB (two windows 47 + 40 MB), EL71_EXTHEAP_MB = size.
+# The Java heap (EL71_JAVAHEAP_MB, 0 = the firmware's own 3.5 MB) is one block of the same heap.
+# $P/mem.conf ('card mem set ...', app «Доп. ОЗУ»): MEM_JAVA (MB), MEM_CAP (MB, 0 = none; big only), MEM_ELF
+# (MB, windows only); the file $P/NO_EXTHEAP (or EL71_EXTHEAP_MB=0) turns it off
+MEM_ELF=86; MEM_JAVA=0; MEM_CAP=0
 [ -f $P/mem.conf ] && . $P/mem.conf
 if [ -z "${EL71_EXTHEAP_MB:-}" ]; then
-    T=$((MEM_ELF + MEM_JAVA)); [ $MEM_JAVA -gt 0 ] && T=$((T + 1)); [ $T -gt 87 ] && T=87
+    if [ "${EL71_EXTHEAP_MODE:-big}" = windows ]; then
+        T=$((MEM_ELF + MEM_JAVA)); [ $MEM_JAVA -gt 0 ] && T=$((T + 1)); [ $T -gt 87 ] && T=87
+    else
+        T=87
+        [ $MEM_CAP -gt 0 ] && [ -z "${EL71_EXTHEAP_MAX_MB:-}" ] && export EL71_EXTHEAP_MAX_MB=$MEM_CAP
+    fi
     EL71_EXTHEAP_MB=$T; EL71_JAVAHEAP_MB=${EL71_JAVAHEAP_MB:-$MEM_JAVA}
 fi
 if [ -f $P/NO_EXTHEAP ]; then EL71_EXTHEAP_MB=0; EL71_JAVAHEAP_MB=0; fi
@@ -402,22 +410,41 @@ card)
         esac
         if [ -f $P/DSP_LLE ]; then echo "dsp on"; else echo "dsp off"; fi
         ;;
-    mem)    # extra ELF/Java RAM (flag $P/NO_EXTHEAP = off; split in $P/mem.conf; app «Доп. ОЗУ»); next EL71 start
+    mem)    # extra ELF/Java RAM (flag $P/NO_EXTHEAP = off; $P/mem.conf; app «Доп. ОЗУ»); next EL71 start
+        # big mode: set JAVA [cap CAP] (old form 'set ELF JAVA': ELF ignored); windows mode: set ELF JAVA (or set JAVA)
+        ME=86; MJ=0; MC=0
+        [ -f $P/mem.conf ] && { MEM_ELF=86; MEM_JAVA=0; MEM_CAP=0; . $P/mem.conf; ME=$MEM_ELF; MJ=$MEM_JAVA; MC=$MEM_CAP; }
+        MM=big; [ "${EL71_EXTHEAP_MODE:-big}" = windows ] && MM=windows
         case "${3:-get}" in
         on) rm -f $P/NO_EXTHEAP ;;
         off) touch $P/NO_EXTHEAP ;;
         set)
-            E=${4:-}; J=${5:-}
-            case "$E$J" in ''|*[!0-9]*) echo "error: card mem set ELF_MB JAVA_MB"; exit 1 ;; esac
-            [ $J -le 45 ] || { echo "error: Java at most 45 MB"; exit 1; }
-            [ $((E + J)) -le 86 ] || { echo "error: ELF + Java at most 86 MB"; exit 1; }
-            [ $((E + J)) -gt 0 ] || { echo "error: 0 + 0: use 'card mem off'"; exit 1; }
-            printf 'MEM_ELF=%s\nMEM_JAVA=%s\n' $E $J > $P/mem.conf.tmp && mv -f $P/mem.conf.tmp $P/mem.conf ;;
+            E=$ME; J=${4:-}; C=$MC
+            case "${5:-}" in
+            cap) C=${6:-} ;;
+            '') ;;
+            *) E=$4; J=$5 ;;                     # old form ELF JAVA
+            esac
+            case "$E$J$C" in *[!0-9]*) echo "error: card mem set JAVA_MB [cap CAP_MB] (or ELF_MB JAVA_MB)"; exit 1 ;; esac
+            case "$J" in '') echo "error: card mem set JAVA_MB [cap CAP_MB]"; exit 1 ;; esac
+            E=$((E + 0)); J=$((J + 0)); C=$((C + 0))
+            if [ $MM = windows ]; then
+                [ $J -le 45 ] || { echo "error: Java at most 45 MB (windows mode)"; exit 1; }
+                [ $((E + J)) -le 86 ] || { echo "error: ELF + Java at most 86 MB (windows mode)"; exit 1; }
+                [ $((E + J)) -gt 0 ] || { echo "error: 0 + 0: use 'card mem off'"; exit 1; }
+            else
+                [ $J -le 64 ] || { echo "error: Java at most 64 MB"; exit 1; }
+                # the Java heap is one block of the capped heap (a refused block = Java cannot start): room for ELFs too
+                [ $C = 0 ] || [ $C -ge $((J + 16)) ] || { echo "error: cap at least Java + 16 MB"; exit 1; }
+            fi
+            printf 'MEM_ELF=%s\nMEM_JAVA=%s\nMEM_CAP=%s\n' $E $J $C > $P/mem.conf.tmp && mv -f $P/mem.conf.tmp $P/mem.conf
+            ME=$E; MJ=$J; MC=$C ;;
         get) ;;
-        *) echo "error: card mem [on|off|set ELF JAVA]"; exit 1 ;;
+        *) echo "error: card mem [on|off|set JAVA [cap CAP]]"; exit 1 ;;
         esac
-        ME=86; MJ=0; [ -f $P/mem.conf ] && { . $P/mem.conf; ME=$MEM_ELF; MJ=$MEM_JAVA; }
-        if [ -f $P/NO_EXTHEAP ]; then echo "mem off elf=$ME java=$MJ"; else echo "mem on elf=$ME java=$MJ"; fi
+        # «mem on|off mode=big|windows java=N cap=N elf=N» (big: ELFs get all free RAM, cap 0 = none; windows: elf = size)
+        if [ -f $P/NO_EXTHEAP ]; then S=off; else S=on; fi
+        echo "mem $S mode=$MM java=$MJ cap=$MC elf=$ME"
         ;;
     gsm)    # SIM/calls/SMS/USSD through the Nokia modem: on (default) | off (flag $P/NO_GSM; app «Связь»); next EL71 start
         case "${3:-get}" in
@@ -437,7 +464,7 @@ card)
         esac
         if [ -f $P/NO_CABLE ]; then echo "cable off"; else echo "cable auto"; fi
         ;;
-    *) echo "error: card get|patch ...|roots|ls DIR|set ON MB PATH|create [force]|source [image|sd]|sd|dsp [on|off]|mem [on|off|set ELF JAVA]|cable [auto|off]|gsm [on|off]"; exit 1 ;;
+    *) echo "error: card get|patch ...|roots|ls DIR|set ON MB PATH|create [force]|source [image|sd]|sd|dsp [on|off]|mem [on|off|set JAVA [cap CAP]]|cable [auto|off]|gsm [on|off]"; exit 1 ;;
     esac
     ;;
 pad-pair)

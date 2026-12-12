@@ -3,7 +3,7 @@
 // the Nokia's internal storage and a mounted microSD), "Кабель: авто/выкл" = the EL71 data cable (card('cable auto|off'),
 // flag NO_CABLE: авто = plugged only while a PC program is connected to it, выкл = never; a plugged cable locks the vibra),
 // "Патчи прошивки" (patches.js: VKP from GitHub, ticked ones applied by the runner at the next start),
-// "DSP: замена/настоящий" (card('dsp on|off'), flag DSP_LLE) and "Доп. ОЗУ: вкл/выкл" (card('mem on|off'), flag NO_EXTHEAP).  All calls go to the api-daemon remote service "El71" (root,
+// "DSP: замена/настоящий" (card('dsp on|off'), flag DSP_LLE) and "Доп. ОЗУ" (card('mem on|off|set JAVA cap CAP'), flag NO_EXTHEAP + mem.conf).  All calls go to the api-daemon remote service "El71" (root,
 // /data/local/service/api-daemon/remote/El71, installed by tools/el71-phone.sh install) — the way OStore calls
 // Sideload.  KaiOS stops while EL71 runs; exit = switch EL71 off (hold the red key), KaiOS comes back by itself.
 // The text panel at the bottom scrolls by itself when its text is longer (and with * / #).  Overlay files moved to the
@@ -98,7 +98,7 @@ function go(s) { scr = s; if (scr.sel >= scr.items.length) scr.sel = 0; render()
 
 // ---- main
 var patchOn = 0;      // ticked firmware patches (patches.js, card('patch status'))
-var mainSel = 0, cardLine = '', cableMode = '', dspMode = '', gsmMode = '', memMode = '', memElf = 86, memJava = 0;   // sound always on, microphone on (no switches: user 2026-12-07)
+var mainSel = 0, cardLine = '', cableMode = '', dspMode = '', gsmMode = '', memMode = '', memElf = 86, memJava = 0, memCap = 0, memWin = false;   // sound always on, microphone on (no switches: user 2026-12-07)
 function mainScreen() {
   var c = kv(cardLine);
   var ct = 'Карта памяти' + (c.on === '1' ? (c.src === 'sd' ? ': microSD' + (c.sd === '1' ? ' ' + c.sd_mb + ' МБ' : ' (нет)') :
@@ -109,7 +109,7 @@ function mainScreen() {
             { t: 'Кабель: ' + (cableMode === 'off' ? 'выкл' : 'авто'), k: 'cable' },
             { t: 'Связь (SIM Nokia): ' + (gsmMode === 'off' ? 'выкл' : 'вкл'), k: 'gsm' },
             { t: 'DSP: ' + (dspMode === 'on' ? 'настоящий' : 'замена'), k: 'dsp' },
-            { t: 'Доп. ОЗУ: ' + (memMode === 'off' ? 'выкл' : 'эльфам ' + memElf + ', Java ' + memJava + ' МБ'), k: 'mem' },
+            { t: 'Доп. ОЗУ: ' + memText(), k: 'mem' },
             { t: 'Патчи прошивки' + (patchOn ? ': включено ' + patchOn : ''), k: 'patch' }],
     onSel: function (it) {
       mainSel = scr.sel;
@@ -123,7 +123,9 @@ function mainScreen() {
       else if (it.k === 'dsp') show('Звук. замена — свой MIDI, мало CPU; настоящий — эмуляция DSP, родной звук, ~75 % ядра.' + NEXT);
       else if (it.k === 'patch') show('Патчи (VKP) с GitHub siemens-mobile-hacks для EL71v45: отметьте нужные, они применятся ' +
         'при следующем запуске EL71.\nOK — список.');
-      else if (it.k === 'mem') show('ОЗУ сверх 16 МБ: эльфам и Java (вместе до 86, Java до 45 МБ).\nOK — настроить (со след. запуска).');
+      else if (it.k === 'mem') show((memWin ? 'Режим windows: эльфам и Java вместе до 86 МБ, Java до 45 МБ.' :
+        'Эльфам — вся свободная ОЗУ Nokia (минус запас 48 МБ для Linux). Размер кучи Java задаётся отдельно.') +
+        '\nOK — настроить (со след. запуска).');
       else show('Диск 4:\\ EL71: файл-образ или сама microSD Nokia.\nOK — настройки.');
     },
     onKey: function (key, it) {
@@ -176,50 +178,74 @@ function parseModes(out) {
   if ((m = /cable (auto|off)/.exec(out || ''))) cableMode = m[1];
   if ((m = /dsp (on|off)/.exec(out || ''))) dspMode = m[1];
   if ((m = /gsm (on|off)/.exec(out || ''))) gsmMode = m[1];
-  if ((m = /mem (on|off) elf=(\d+) java=(\d+)/.exec(out || ''))) { memMode = m[1]; memElf = +m[2]; memJava = +m[3]; }
+  if ((m = /mem (on|off) mode=(\w+) java=(\d+) cap=(\d+) elf=(\d+)/.exec(out || ''))) {
+    memMode = m[1]; memWin = m[2] === 'windows'; memJava = +m[3]; memCap = +m[4]; memElf = +m[5];
+  }
 }
 
-// ---- extra RAM: one pool of at most 86 MB, Java heap is one block of it (<= 45 MB)
-var MEM_STEPS = [0, 4, 8, 16, 24, 32, 40, 45, 50, 60, 70, 80, 86];
+// ---- extra RAM (el71.sh card mem; runner dev/exthp.c).  Mode big (default): ELFs get all free Nokia RAM minus a
+// reserve for Linux, optional cap; the Java heap is one block of it.  Mode windows (EL71_EXTHEAP_MODE=windows in
+// el71.conf): the old pool of at most 86 MB split between ELFs and Java (<= 45 MB).
+var JAVA_STEPS = [0, 4, 8, 16, 24, 32], CAP_STEPS = [0, 32, 64, 128];
+var WIN_STEPS = [0, 4, 8, 16, 24, 32, 40, 45, 50, 60, 70, 80, 86];
+var JAVA_TESTED = 16;
 var ms = null;
-function memStep(v, dir, max) {
+function memText() {
+  if (memMode === 'off') return 'выкл';
+  if (memWin) return 'эльфам ' + memElf + ', Java ' + memJava + ' МБ';
+  return (memCap ? 'до ' + memCap + ' МБ' : 'вся свободная') + ', Java ' + (memJava || '3,5') + ' МБ';
+}
+function memStep(steps, v, dir, max) {
   var i, n = v;
-  if (dir > 0) { for (i = 0; i < MEM_STEPS.length; i++) if (MEM_STEPS[i] > v) { n = MEM_STEPS[i]; break; } }
-  else { for (i = MEM_STEPS.length - 1; i >= 0; i--) if (MEM_STEPS[i] < v) { n = MEM_STEPS[i]; break; } }
+  if (dir > 0) { for (i = 0; i < steps.length; i++) if (steps[i] > v) { n = steps[i]; break; } }
+  else { for (i = steps.length - 1; i >= 0; i--) if (steps[i] < v) { n = steps[i]; break; } }
   return Math.max(0, Math.min(n, max));
 }
+function capOk(cap, java) { return !cap || cap >= java + 16; }   // el71.sh: cap >= Java + 16 MB
+function capStep(v, dir, java) {
+  var n = v;
+  do { var p = n; n = memStep(CAP_STEPS, n, dir, 128); if (n === p) return v; } while (!capOk(n, java));
+  return n;
+}
 function memScreen() {
-  ms = { on: memMode !== 'off', elf: memElf, java: memJava, sel: 0 };
+  ms = { on: memMode !== 'off', elf: memElf, java: memJava, cap: memCap, sel: 0 };
   memDraw();
 }
 function memDraw() {
+  var items = [{ t: 'Доп. ОЗУ: ' + (ms.on ? 'ВКЛ' : 'выкл'), k: 'on' }];
+  if (memWin) items.push({ t: 'Эльфам: ◀ ' + ms.elf + ' МБ ▶', k: 'elf' });
+  items.push({ t: 'Java: ◀ ' + (ms.java ? ms.java + ' МБ' + (!memWin && ms.java > JAVA_TESTED ? ' (?)' : '') : '3,5 МБ (родная)') + ' ▶', k: 'java' });
+  if (!memWin) items.push({ t: 'Эльфам: ◀ ' + (ms.cap ? 'до ' + ms.cap + ' МБ' : 'без огранич.') + ' ▶', k: 'cap' });
+  items.push({ t: 'Сохранить', k: 'save' });
   go({
-    sel: ms.sel, sk: ['Сохранить', 'ВЫБОР', 'Назад'],
-    items: [
-      { t: 'Доп. ОЗУ: ' + (ms.on ? 'ВКЛ' : 'выкл'), k: 'on' },
-      { t: 'Эльфам: ◀ ' + ms.elf + ' МБ ▶', k: 'elf' },
-      { t: 'Java: ◀ ' + ms.java + ' МБ ▶', k: 'java' },
-      { t: 'Сохранить', k: 'save' }
-    ],
+    sel: ms.sel, sk: ['Сохранить', 'ВЫБОР', 'Назад'], items: items,
     onSel: function (it) {
       ms.sel = scr.sel;
       var t;
       if (it.k === 'on') t = 'OK — включить / выключить доп. ОЗУ.\nвыкл — только родные 16 МБ EL71.';
       else if (it.k === 'elf') t = '◀ ▶ — память для эльфов (malloc).\nСвободно в общем пуле: ' + (86 - ms.java) + ' МБ.';
-      else if (it.k === 'java') t = '◀ ▶ — размер кучи Java (0 = родные 3,5 МБ). До 45 МБ.\nБольше 16 МБ не проверялось: если Java ' +
-        'начнёт падать, верните 16.';
+      else if (it.k === 'java') t = '◀ ▶ — размер кучи Java (0 = родные 3,5 МБ). До ' + (memWin ? 45 : 32) + ' МБ.' +
+        (memWin ? '' : ' Берётся из той же памяти, что у эльфов.') + '\nБольше ' + JAVA_TESTED + ' МБ не проверялось: ' +
+        'если Java начнёт падать, верните ' + JAVA_TESTED + '.';
+      else if (it.k === 'cap') t = '◀ ▶ — потолок памяти эльфов (вместе с Java). Без ограничения — вся свободная ОЗУ Nokia ' +
+        'минус 48 МБ для Linux.' + (ms.java ? '\nНе меньше Java + 16 МБ.' : '');
       else t = 'Сохранить (действует со следующего запуска EL71).';
-      show(t + '\n\nИтого: эльфам ' + ms.elf + ' МБ + Java ' + ms.java + ' МБ = ' + (ms.elf + ms.java) + ' из 86 МБ.', false);
+      show(t + (memWin ? '\n\nИтого: эльфам ' + ms.elf + ' МБ + Java ' + ms.java + ' МБ = ' + (ms.elf + ms.java) + ' из 86 МБ.' : ''), false);
     },
     onKey: function (key, it) {
       if (key === 'Back') { mainScreen(); return; }
       if (key === 'SoftLeft') { memSave(); return; }
-      if (it.k === 'elf' && (key === 'ArrowRight' || key === 'ArrowLeft')) {
-        ms.elf = memStep(ms.elf, key === 'ArrowRight' ? 1 : -1, 86 - ms.java); memDraw(); return;
+      var dir = key === 'ArrowRight' ? 1 : key === 'ArrowLeft' ? -1 : 0;
+      if (dir && it.k === 'elf') { ms.elf = memStep(WIN_STEPS, ms.elf, dir, 86 - ms.java); memDraw(); return; }
+      if (dir && it.k === 'java') {
+        if (memWin) ms.java = memStep(WIN_STEPS, ms.java, dir, Math.min(45, 86 - ms.elf));
+        else {
+          ms.java = memStep(JAVA_STEPS, ms.java, dir, 32);
+          if (!capOk(ms.cap, ms.java)) ms.cap = 0;
+        }
+        memDraw(); return;
       }
-      if (it.k === 'java' && (key === 'ArrowRight' || key === 'ArrowLeft')) {
-        ms.java = memStep(ms.java, key === 'ArrowRight' ? 1 : -1, Math.min(45, 86 - ms.elf)); memDraw(); return;
-      }
+      if (dir && it.k === 'cap') { ms.cap = capStep(ms.cap, dir, ms.java); memDraw(); return; }
       if (key !== 'Enter') return;
       if (it.k === 'on') { ms.on = !ms.on; memDraw(); }
       else if (it.k === 'save') memSave();
@@ -228,16 +254,19 @@ function memDraw() {
 }
 function memSave() {
   if (busy) return;
-  if (ms.on && ms.elf + ms.java === 0) { show('Эльфам и Java по 0 МБ: выключите доп. ОЗУ.', true); return; }
+  if (ms.on && memWin && ms.elf + ms.java === 0) { show('Эльфам и Java по 0 МБ: выключите доп. ОЗУ.', true); return; }
   busy = true;
   show('Сохранение…');
-  var p = ms.on ? card('mem set ' + ms.elf + ' ' + ms.java).then(function () { return card('mem on'); }) : card('mem off');
+  var set = memWin ? 'mem set ' + ms.elf + ' ' + ms.java : 'mem set ' + ms.java + ' cap ' + ms.cap;
+  var p = ms.on ? card(set).then(function (out) {
+    return out.indexOf('error') >= 0 ? out : card('mem on');
+  }) : card('mem off');
   p.then(function (out) {
     busy = false;
     if (out.indexOf('error') >= 0) { show(out.replace(/^error: /, 'Ошибка: '), true); return; }
     parseModes(out);
     mainScreen();
-    show('Сохранено: ' + (memMode === 'off' ? 'доп. ОЗУ выкл' : 'эльфам ' + memElf + ' МБ, Java ' + memJava + ' МБ') +
+    show('Сохранено: ' + (memMode === 'off' ? 'доп. ОЗУ выкл' : memText()) +
       '.\nДействует со следующего запуска EL71.', false);
   }, function (e) { busy = false; fail(e); });
 }
