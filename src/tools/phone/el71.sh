@@ -312,6 +312,10 @@ stop)
         # raw microSD still taken from KaiOS (runh.sh killed before its restore): mount it again
         [ -f $OUT/sd.held ] && sh $P/sd.sh giveback $OUT >> $OUT/wrapper.log 2>&1
     fi
+    # Wi-Fi adb guard of a killed runner (dev/pm.c: tcp 5555 refused while EL71 sleeps): open again
+    for t in iptables ip6tables; do
+        while $t -w -D INPUT -p tcp --dport 5555 -j REJECT --reject-with tcp-reset 2>/dev/null; do :; done
+    done
     echo el71n > /sys/power/wake_unlock 2>/dev/null
     echo "el71: stopped, $(kaios)"
     ;;

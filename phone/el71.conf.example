@@ -14,6 +14,9 @@
 
 # Power: the Nokia sleeps (system suspend) while EL71 idles with the screen off; 0 = stay awake the whole session
 #EL71_SUSPEND=0
+# While EL71 sleeps (no USB), Wi-Fi adb (tcp 5555) is refused: a PC's "adb connect" would wake the Nokia every
+# second; 0 = keep Wi-Fi adb open while asleep
+#EL71_PM_ADB_PORT=0
 
 # Crash: memory dumps (out/el71/crash-<time>.ram.gz, a few MB each) kept next to the crash reports; 0 = no dump
 #EL71_CRASH_DUMPS=2

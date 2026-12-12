@@ -28,6 +28,8 @@
  * wake alarm, charger plug / unplug (power_supply uevent on a netlink socket in thread "pm", EPOLLWAKEUP).
  * GPS (dev/gps.c): an open ELF GPS session is NOT a busy condition; set_held() stops the GNSS engine (gps_pm_idle)
  * right before it releases the wakelock and starts it again when EL71 is busy again.
+ * Wi-Fi adb (adb_guard below): while EL71 idles and no USB host is connected, TCP to adbd (EL71_PM_ADB_PORT, 5555)
+ * is refused, so a PC's "adb connect" session (1-s TCP keepalives = a wake-up a second) cannot keep the phone awake.
  * Stats line every 60 s and at exit: holds, releases, held time, wake events, wake alarms, resumes / suspended time. */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -45,6 +47,8 @@
 #include <linux/genetlink.h>
 #include <dirent.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <spawn.h>
 #include "dev.h"
 #include "log.h"
 #include "timers.h"
@@ -88,6 +92,9 @@ static struct {
 static int env_int(const char *n, int d);
 static void wifi_filters_want(bool on);
 static void wifi_filters(bool on);
+static void adb_guard_want(bool on);
+static void adb_guard(bool on);
+static bool usb_host_connected(void);
 bool pm_enabled(void) { return pm.on; }
 /* any thread: the system may suspend now (EL71 idle, session lock released) — e.g. gsm/modem.c stops its polls */
 bool pm_idle(void) { return pm.on && __atomic_load_n(&pm.held, __ATOMIC_SEQ_CST) == 0; }
@@ -216,6 +223,7 @@ static void tick(void *o)
     if (b) pm.last_busy = now;
     pm.busy_bits = b;
     set_held(b || now - pm.last_busy < (uint64_t)pm.grace_s * 1000000000ull, b);
+    adb_guard_want(pm.held == 0 && !usb_host_connected());
     arm_alarm();
 }
 
@@ -306,28 +314,111 @@ static int wpa_cmd(const char *cmd)
 
 static pthread_mutex_t wf_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wf_cv = PTHREAD_COND_INITIALIZER;
-static int wf_want = -1;
+static int wf_want = -1, ag_want = -1;
 static void wifi_filters(bool on);
-/* thread "pm-wifi": applies the RX filter state set_held() asks for (wpa_supplicant round trips stay off thread F) */
+/* thread "pm-wifi": applies the RX filter state set_held() asks for and the adb guard tick() asks for
+ * (wpa_supplicant round trips and iptables runs stay off thread F) */
 static void *wifi_thread(void *arg)
 {
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&wf_mu);
-        while (wf_want < 0) pthread_cond_wait(&wf_cv, &wf_mu);
-        int w = wf_want;
-        wf_want = -1;
+        while (wf_want < 0 && ag_want < 0) pthread_cond_wait(&wf_cv, &wf_mu);
+        int w = wf_want, a = ag_want;
+        wf_want = ag_want = -1;
         pthread_mutex_unlock(&wf_mu);
-        wifi_filters(w);
+        if (w >= 0) wifi_filters(w);
+        if (a >= 0) adb_guard(a);
     }
     return NULL;
 }
 static void wifi_filters_want(bool on)
 {
+    if (!env_int("EL71_PM_WIFI_FILTER", 1)) return;
     pthread_mutex_lock(&wf_mu);
     wf_want = on;
     pthread_cond_signal(&wf_cv);
     pthread_mutex_unlock(&wf_mu);
+}
+
+/* adb over Wi-Fi while EL71 idles (phone night 2026-12-11/12, logs-user/1212-0931): the PC's adb server kept its
+ * "adb connect 192.168.1.100:5555" transport open all night; adb sets TCP keepalive with a 1-s idle/interval on it,
+ * every probe is unicast to the phone, and WoWLAN "any" wakes for it -> ~1 wake-up a second, 8.5 h long
+ * (dmesg: every resume preceded by "RX Data frame is UC ... src addr 192.168.1.111", the PC; good hour = right after
+ * the adb server restart dropped that transport).  So while EL71 idles and no USB host is connected (USB connected =
+ * no suspend anyway, and USB adb stays the way in), the runner inserts an iptables rule that answers TCP to the adb
+ * port with a reset: the next keepalive kills the PC's connection, adb's few reconnect attempts are refused, and the
+ * PC stops sending.  Busy EL71 (key, flip, call...) / USB / exit = rule removed, "adb connect" works again.
+ * PC test 2026-12-12: the rule turns the adb transport "offline" at once; adb retries every ~3 s and drops the
+ * device after ~63 s (20 refused connects), then the PC sends nothing more.
+ * EL71_PM_ADB_PORT=0 = off (Wi-Fi adb keeps working while idle, each keepalive wakes the phone). */
+static int adb_port(void) { static int p = -2; if (p == -2) p = env_int("EL71_PM_ADB_PORT", 5555); return p; }
+static bool usb_host_connected(void)
+{
+    if (adb_port() <= 0 || pm_test_no_ext) return true;          /* (guard off: never asked for) */
+    static int force = -1;                                      /* EL71_PM_ADB_GUARD=force: also with USB (tests) */
+    if (force < 0) force = getenv("EL71_PM_ADB_GUARD") && !strcmp(getenv("EL71_PM_ADB_GUARD"), "force");
+    if (force) return false;
+    static int fails;
+    char b[16] = "";
+    int fd = open("/sys/class/android_usb/android0/state", O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, b, sizeof b - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n <= 0) return ++fails > 3;                             /* no such file (PC): treat as connected = no guard */
+    b[n] = 0;
+    return !strncmp(b, "CONFIGURED", 10);
+}
+static void adb_guard_want(bool on)
+{
+    static int last = -1;
+    if (adb_port() <= 0 || (int)on == last) return;
+    last = on;
+    pthread_mutex_lock(&wf_mu);
+    ag_want = on;
+    pthread_cond_signal(&wf_cv);
+    pthread_mutex_unlock(&wf_mu);
+}
+/* run iptables / ip6tables with the guard rule: op "-C" check, "-I" insert, "-D" delete; exit status (-1: no binary) */
+static int ipt(const char *bin, const char *op)
+{
+    char port[12];
+    snprintf(port, sizeof port, "%d", adb_port());
+    char *argv[] = { (char *)bin, (char *)"-w", (char *)op, (char *)"INPUT", (char *)"-p", (char *)"tcp", (char *)"--dport", port,
+                     (char *)"-j", (char *)"REJECT", (char *)"--reject-with", (char *)"tcp-reset", NULL };
+    if (access(bin, X_OK)) return -1;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    extern char **environ;
+    pid_t p;
+    int st = -1;
+    /* posix_spawn (vfork-like), as gsm/voicepath.c: a fork() of the whole runner stalls the guest */
+    if (posix_spawn(&p, bin, &fa, NULL, argv, environ) == 0 && waitpid(p, &st, 0) == p && WIFEXITED(st)) st = WEXITSTATUS(st);
+    else st = -1;
+    posix_spawn_file_actions_destroy(&fa);
+    return st;
+}
+static void adb_guard(bool on)
+{
+    static int logged;
+    static const char *const bins[2] = { "/system/bin/iptables", "/system/bin/ip6tables" };
+    int bad = 0, done = 0;
+    for (int i = 0; i < 2; i++) {
+        if (on) {
+            int c = ipt(bins[i], "-C");
+            if (c < 0) continue;
+            done++;
+            if (c != 0 && ipt(bins[i], "-I")) bad++;
+        } else {
+            for (int k = 0; k < 4 && ipt(bins[i], "-D") == 0; k++) done++;   /* (stale duplicates after a kill -9) */
+        }
+    }
+    if (logged < 40 && (on || done)) {
+        logged++;
+        LOGI("pm", "Wi-Fi adb (tcp %d): %s%s", adb_port(), on ? "refused while EL71 idles (no USB host)" : "allowed again",
+             bad ? " (iptables failed)" : "");
+    }
 }
 
 static void wifi_filters(bool on)
@@ -480,6 +571,7 @@ static void pm_fini(void)
     stats(LOG_INFO);
     if (pm.held != 1 && sysfs_write("wake_lock", pm.wl) == 0) LOGI("pm", "exit: wakelock %s held for the KaiOS restore", pm.wl);
     if (env_int("EL71_PM_WIFI_FILTER", 1)) wifi_filters(false);      /* KaiOS gets its Wi-Fi back unfiltered */
+    if (adb_port() > 0) adb_guard(false);                               /* Wi-Fi adb open again */
 }
 
 /* EL71_PM_DIAG=S: every S seconds, the firmware's own sleep state (idle task pm block SRAM 0x81030, research
@@ -571,7 +663,8 @@ static int pm_init(void)
         if (pm.tfd >= 0) close(pm.tfd);
         pm.tfd = -1;
     }
-    if (env_int("EL71_PM_WIFI_FILTER", 1) && ipc_spawn("pm-wifi", wifi_thread, NULL))
+    if (adb_port() > 0 && !pm_test_no_ext) adb_guard(false);         /* a rule left by a killed runner */
+    if ((env_int("EL71_PM_WIFI_FILTER", 1) || adb_port() > 0) && ipc_spawn("pm-wifi", wifi_thread, NULL))
         LOGW("pm", "pm-wifi thread: %s", strerror(errno));
     if (env_int("EL71_PM_AUTOSLEEP", 1) && ipc_spawn("pm-sleep", autosleep_thread, NULL))
         LOGW("pm", "autosleep thread: %s", strerror(errno));
