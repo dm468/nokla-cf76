@@ -4,5 +4,8 @@ patches/netfw_EL71v45.vkp
 # nokla: joke rename "NOKLA CF76" (manufacturer/model in AT replies and About phone; Java/elfs/V_Klay untouched)
 patches/nokla_EL71v45.vkp
 # SDHC: microSD cards above 2 GB (SDHC, block addressing, CSD v2.0, ACMD41 HCS; size/free in My stuff) —
-# "SDHC memory card support" v1.5 by Evgr, patches.kibab.com id 10541
+# "SDHC memory card support" v1.5 by Evgr, patches.kibab.com id 10541 (already in the user's fullflash: 0 bytes applied)
 patches/sdhc15_EL71v45.vkp
+# ramheap: ElfPack's top-nibble-A "RAM pointer" tests (LGP string A00788D4, picture path A007A978) also accept
+# 80000000-AFFFFFFF = the runner's big ELF heap (dev/exthp.c, EL71_EXTHEAP_MODE=big); neutral without it
+patches/ramheap_EL71v45.vkp

@@ -1,0 +1,10 @@
+;EL71v45 (el71-native image only)
+;ramheap: ElfPack's "is it a RAM pointer" tests also accept the big ELF heap of the runner (80000000-9FFFFFFF)
+;ElfPack treats a value as a char* only when its top nibble is A (lsr #28; cmp #10). The runner's big ELF heap
+;(runner/src/dev/exthp.c, EL71_EXTHEAP_MODE=big) lives at 80100000-9FFFFFFF, so the test becomes
+;"80000000 <= v < B0000000" (sub r0,rX,#0x80000000; cmp r0,#0x30000000; bcs). Values there are never LGP ids or
+;picture numbers (those are < 80000000), so the patch is neutral without the big heap.
+; LGP id or string pointer (GetLangMesIntoWS fallback A08DF41C -> A00788C4): string -> WS
+0788D4: 250EA0E10A0050E30600001A 020145E2030250E30600002A
+; picture number or path (A007A96C, used by the IMGHDR/picture functions): path -> PNG
+07A978: 240EA0E10A0050E30E00001A 020144E2030250E30E00002A

@@ -28,6 +28,7 @@
 #include "flashled.h"
 #include "bootfont.h"
 #include "crashdump.h"
+#include "exthp.h"
 
 int crash_opt_screen;
 
@@ -236,7 +237,7 @@ const char *crash_sym(uint32_t addr, char *buf, size_t n, const char *path)
         snprintf(buf, n, "HLE %s", hle_slot_name((addr - HLE_SLOT_BASE) / 8));
         return buf;
     }
-    if (addr >= SDRAM_BASE && addr < 0xB0000000u) { snprintf(buf, n, "RAM code (ELF or patch)"); return buf; }
+    if ((addr >= SDRAM_BASE && addr < 0xB0000000u) || exthp_owns(addr)) { snprintf(buf, n, "RAM code (ELF or patch)"); return buf; }
     if (host_pc(addr)) { snprintf(buf, n, "runner code"); return buf; }
     if (addr < FLASH_BASE || addr >= FLASH_BASE + FLASH_SIZE) return buf;
     FILE *f = fopen(path ? path : syms_path(), "r");

@@ -33,6 +33,7 @@
 #include "display.h"
 #include "rsvc.h"
 #include "gps.h"
+#include "exthp.h"
 
 #define SWILIB_PTR 0xA8F6A490u          /* ElfPack: RAM library table (0 = flash A0074000) */
 #define RSVC_SLOT  422                  /* free (gpu 420, pcmout 421, exthp 410..414, hostnet 400..402, runner 496..511) */
@@ -46,6 +47,7 @@ static uint64_t n_calls;
 bool rsvc_rd(uint32_t a, uint32_t n)
 {
     if (!n) return true;
+    if (exthp_owns(a) && exthp_owns(a + n - 1) && a + n - 1 >= a) return mem_readable(a, n);   /* big ELF heap 8../9.. */
     if (a < FLASH_BASE || a >= 0xB0000000u || n > 0xB0000000u - a) return false;
     return mem_readable(a, n);
 }
@@ -53,6 +55,7 @@ bool rsvc_rd(uint32_t a, uint32_t n)
 bool rsvc_wr(uint32_t a, uint32_t n)
 {
     if (!n) return true;
+    if (exthp_owns(a) && exthp_owns(a + n - 1) && a + n - 1 >= a) return mem_writable(a, n);  /* big ELF heap */
     if (a < SDRAM_BASE || a >= 0xB0000000u || n > 0xB0000000u - a) return false;
     return mem_writable(a, n);
 }

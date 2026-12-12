@@ -438,7 +438,8 @@ static void on_sys(int sig, siginfo_t *si, void *ctx)
 }
 
 /* Safety net for svc the image patches missed (DESIGN §3.4): a syscall whose return address lies in a guest range
- * (low RAM/TCM/HLE slots < 0x10000000, or flash/SDRAM/VM window/flash alias A0000000..B3FFFFFF) traps to SIGSYS
+ * (low RAM/TCM/HLE slots < 0x10000000, the big ELF heap 80100000..9FFFFFFF of dev/exthp.c, or flash/SDRAM/VM window/
+ * flash alias A0000000..B3FFFFFF) traps to SIGSYS
  * (trap.c on_sys); everything else is allowed.  Filtering by guest range (not "runner text only") keeps the
  * vdso syscall fallback and the kernel sigpage working.  TSYNC: all threads (only thread F runs guest code). */
 int trap_install_seccomp(void)
@@ -446,8 +447,8 @@ int trap_install_seccomp(void)
     struct sock_filter flt[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer)),
         BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x10000000u, 0, 3),          /* < 0x10000000 -> trap */
-        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, FLASH_BASE, 0, 1),           /* runner/heap/stacks -> allow */
-        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, FLASH_ALIAS + FLASH_SIZE, 0, 1), /* A0000000..B3FFFFFF -> trap */
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x80000000u, 0, 1),          /* runner/heap/stacks -> allow */
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, FLASH_ALIAS + FLASH_SIZE, 0, 1), /* 80000000..B3FFFFFF -> trap */
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
     };
@@ -456,7 +457,7 @@ int trap_install_seccomp(void)
     int rc = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog);
     if (rc) rc = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog);   /* TSYNC unsupported: thread F only */
     if (rc) LOGW("trap", "seccomp unavailable (%s): svc safety net off", strerror(errno));
-    else LOGI("trap", "seccomp: syscalls from guest ranges (<10000000, A0000000-B3FFFFFF) trap to SIGSYS");
+    else LOGI("trap", "seccomp: syscalls from guest ranges (<10000000, 80000000-B3FFFFFF) trap to SIGSYS");
     return rc;
 }
 

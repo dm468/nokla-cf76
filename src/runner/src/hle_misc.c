@@ -8,6 +8,7 @@
 #include "hle.h"
 #include "log.h"
 #include "el71.h"
+#include "exthp.h"
 
 /* diagnostics: EL71_JVM_STAT=1 -> top (lr, address, opcode, len) of the cache-flush calls + JVM options at exit */
 #define JS 256
@@ -74,7 +75,7 @@ static uint32_t jvm_list_find(const volatile uint32_t *key)
     uint32_t k = *key;
     uint32_t node = *(volatile uint32_t *)(uintptr_t)*(volatile uint32_t *)0xA00BBF34u;
     while (node) {
-        if ((node & 3) || !(node - 0xA0000000u < 0x04000000u || node - 0xA8000000u < 0x06000000u)) {
+        if ((node & 3) || !(node - 0xA0000000u < 0x04000000u || node - 0xA8000000u < 0x06000000u || exthp_owns(node))) {
             jvm_list_bad++;
             return 0;
         }

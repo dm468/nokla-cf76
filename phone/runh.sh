@@ -7,7 +7,8 @@
 #   - detached watchdog wd.sh (own session, survives adb, kill -9 and pkill -f of this script): kills OUR el71run
 #     (out/NAME/runner.pid) after TIMEOUT+60 s and starts composer/b2g if down and no other runner session is left;
 #   - only our own runner is ever killed; KaiOS/backlight are not touched while another el71run session runs;
-#   - memory guard: runner killed if RssAnon+RssShmem > MEMKILL_KB (default 61440) or MemAvailable < MINAVAIL_KB (40960);
+#   - memory guard: runner killed if RssAnon+RssShmem > MEMKILL_KB (default 61440 + the ext heap) or MemAvailable <
+#     MINAVAIL_KB (40960; 20480 with the big ELF heap, which keeps 48 MB itself);
 #   - oom_score_adj of the runner = OOM_ADJ (default 0: KaiOS keeps priority).
 # FB=1 (M2-T4, user-authorised "Siemens session"): stop b2g + vendor.hwcomposer-2-1 (nobody else holds fb0), run the
 #   runner with --fb $FB_ARGS instead of --headless; every scenario shot is followed (~0.5 s later) by a raw read-back
@@ -51,8 +52,15 @@ INJSH=${INJSH:-}
 CRASH_SCREEN=${CRASH_SCREEN:-}
 [ -z "$CRASH_SCREEN" ] && { [ "$NAME" = el71 ] && [ "$FB" = 1 ] && CRASH_SCREEN=1 || CRASH_SCREEN=0; }
 RESTART_MAX=${RESTART_MAX:-3}
-MEMKILL_KB=${MEMKILL_KB:-61440}
-MINAVAIL_KB=${MINAVAIL_KB:-40960}
+# extra ELF heap (runner dev/exthp.c; EL71_EXTHEAP_MB != 0): its memory is RssAnon of the runner too.  windows mode:
+# up to EL71_EXTHEAP_MB more; big mode (EL71_EXTHEAP_MODE unset/big, 2026-12-12): ELFs may take hundreds of MB, the
+# runner itself refuses mallocs below EL71_EXTHEAP_RESERVE_MB (48) of MemAvailable, so only a lower MemAvailable guard
+EXT_KB=0
+if [ "${EL71_EXTHEAP_MB:-0}" != 0 ]; then
+    if [ "${EL71_EXTHEAP_MODE:-big}" = windows ]; then EXT_KB=$((EL71_EXTHEAP_MB * 1024)); else EXT_KB=1048576; fi
+fi
+MEMKILL_KB=${MEMKILL_KB:-$((61440 + EXT_KB))}
+if [ $EXT_KB -ge 1048576 ]; then MINAVAIL_KB=${MINAVAIL_KB:-20480}; else MINAVAIL_KB=${MINAVAIL_KB:-40960}; fi
 BL=/sys/class/leds/lcd-backlight/brightness
 BL0=$(cat $BL)
 if pgrep -x el71run >/dev/null; then echo "runh: el71run already running" >&2; exit 1; fi
