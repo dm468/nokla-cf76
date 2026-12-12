@@ -1,0 +1,14 @@
+;EL71v45 (el71-native image only)
+;opfont: native text renderer A0951A2A (Graphics.drawString/drawChars, system fonts) - left clip edge inside a glyph
+;with a positive x offset (font glyph header byte 3, e.g. 1-2 px for "B", "H", "m"): the firmware skips local_3c
+;bits of the glyph (distance from the pen to the clip edge) but places the glyph at clip_x1 + offset, so the first
+;<offset> columns right of the clip edge are never drawn. Opera Mini renders the next page in vertical strips during
+;its slide animation (setClip strip per frame): every glyph cut by a strip edge lost 1-2 columns, and the cached page
+;image kept them (fixed screen columns without text pixels). Fix: skip = max(0, local_3c - offset), x = true glyph
+;x + skip (helper at A153FE00, free flash); same result as before when the glyph is not cut by the left clip edge.
+; call site: ldr r1,[sp,#36]; ldr r0,[sp,#48]; str r1,[sp,#52]; subs; mov lr,r0; cmp; ble -> ldr r0,=helper; blx r0
+951B2C: 09990C980D91401A864600281BDD 0048804701FE53A1C046C046C046
+; x argument of the blit: ldr r1,[sp,#104] -> ldr r1,[sp,#72] (helper stores the corrected x in the unused r3 slot)
+951B6C: 1A99 1299
+; helper (Thumb): returns to A0951B3A, or to A0951B72 when nothing is left to draw
+153FE00: FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF 09991A9B00290AD05B1A002C02D10B9A002A03DD0B9A891A00DA00215B1812930D910C98401A7346864601DD0A33184742331847

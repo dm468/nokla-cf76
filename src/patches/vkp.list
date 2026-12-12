@@ -9,3 +9,6 @@ patches/sdhc15_EL71v45.vkp
 # ramheap: ElfPack's top-nibble-A "RAM pointer" tests (LGP string A00788D4, picture path A007A978) also accept
 # 80000000-AFFFFFFF = the runner's big ELF heap (dev/exthp.c, EL71_EXTHEAP_MODE=big); neutral without it
 patches/ramheap_EL71v45.vkp
+# opfont: native text renderer A0951A2A lost 1-2 glyph columns at a left clip edge (glyph x offset ignored);
+# visible in Opera Mini (page slide animation renders in vertical strips -> fixed columns without text pixels)
+patches/opfont_EL71v45.vkp
